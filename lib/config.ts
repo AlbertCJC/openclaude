@@ -1,6 +1,5 @@
 import { promises as fs } from 'fs';
 import path from 'path';
-import os from 'os';
 import type { McpServer } from './mcp';
 
 export type Provider = { id: string; name: string; baseURL: string; keyName: string; keysUrl?: string; example: string; local?: boolean };
@@ -43,7 +42,7 @@ export type Config = {
 
 export const DATA = process.env.OPENCLAUDE_DATA || path.join(process.cwd(), 'data');
 const FILE = path.join(DATA, 'config.json');
-const DEFAULTS: Config = { keys: {}, custom: [], model: 'open_router/openrouter/free', workspace: os.homedir(), mode: 'ask', effort: 'medium', mcpServers: {}, hooks: {}, trustedWorkspaces: [], allowBash: [], search: 'auto' };
+const DEFAULTS: Config = { keys: {}, custom: [], model: 'open_router/openrouter/free', workspace: '', mode: 'ask', effort: 'medium', mcpServers: {}, hooks: {}, trustedWorkspaces: [], allowBash: [], search: 'auto' };
 
 export async function loadConfig(): Promise<Config> {
   try { return { ...DEFAULTS, ...JSON.parse(await fs.readFile(FILE, 'utf8')) }; } catch { return { ...DEFAULTS }; }

@@ -1,3 +1,4 @@
+import { unsafeWorkspace } from '@/lib/tools';
 import { loadConfig, saveConfig, mask, PROVIDERS, SEARCH_PROVIDERS, type Config } from '@/lib/config';
 
 const masked = (c: Config) => ({
@@ -14,6 +15,8 @@ export async function GET() {
 export async function PUT(req: Request) {
   const old = await loadConfig();
   const next = (await req.json()) as Config;
+  if (next.workspace !== undefined && next.workspace !== old.workspace && (!next.workspace || unsafeWorkspace(next.workspace)))
+    return Response.json({ error: 'Pick a project folder, not your home folder or a drive root.' }, { status: 400 });
   // Masked values sent back mean "unchanged": map them to the stored key.
   for (const [p, ks] of Object.entries(next.keys ?? {}))
     next.keys[p] = ks.map(k => old.keys[p]?.find(o => mask(o) === k) ?? k).map(k => k.trim()).filter(Boolean);

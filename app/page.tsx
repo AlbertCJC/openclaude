@@ -52,7 +52,9 @@ export default function Page() {
   useEffect(() => { fetch('/api/config').then(r => r.json()).then(setCfg); }, []);
   const save = async (p: Partial<Cfg>) => {
     const r = await fetch('/api/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(p) });
-    setCfg(await r.json());
+    const body = await r.json();
+    if (!r.ok) return setNote(body.error ?? 'Could not save settings.');
+    setCfg(body);
   };
   const providerId = cfg?.model.split('/')[0] ?? '';
   const keyCount = cfg?.keys[providerId]?.length ?? 0;

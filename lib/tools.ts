@@ -2,6 +2,7 @@ import { tool } from 'ai';
 import { z } from 'zod';
 import { promises as fs, realpathSync } from 'fs';
 import path from 'path';
+import os from 'os';
 import net from 'net';
 import { lookup } from 'dns/promises';
 import { exec } from 'child_process';
@@ -12,6 +13,11 @@ export let WORKSPACE = path.resolve(process.env.WORKSPACE || process.cwd());
 export const setWorkspace = (w: string) => { WORKSPACE = path.resolve(w); }; // ponytail: module-global, fine for single-user desktop app
 
 const fold = (p: string) => (process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p);
+/** Home dir or a drive/filesystem root: the path jail would cover far more than one project. */
+export function unsafeWorkspace(p: string) {
+  const r = fold(path.resolve(p));
+  return r === fold(path.resolve(os.homedir())) || r === fold(path.parse(r).root);
+}
 export function isInside(child: string, parent: string) {
   const rel = path.relative(fold(parent), fold(child));
   return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
