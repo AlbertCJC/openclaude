@@ -1,5 +1,5 @@
 // Desktop shell: runs the Next.js server in-process on a free localhost port and opens it in a window.
-const { app, BrowserWindow, shell, Menu, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, shell, Menu, ipcMain, dialog, safeStorage } = require('electron');
 const http = require('http');
 const path = require('path');
 
@@ -40,6 +40,8 @@ async function startServer() {
 }
 
 async function createWindow() {
+  if (safeStorage.isEncryptionAvailable()) // lib/config.ts encrypts stored API keys with this; Next runs in this process
+    globalThis.__ocCrypto = { enc: s => safeStorage.encryptString(s).toString('base64'), dec: b => safeStorage.decryptString(Buffer.from(b, 'base64')) };
   const url = await startServer();
   const win = new BrowserWindow({
     width: 1280, height: 820, title: 'OpenClaude', backgroundColor: '#262624',
