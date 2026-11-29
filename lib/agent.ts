@@ -1,7 +1,7 @@
 import { generateText, isStepCount, tool, type ToolSet } from 'ai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { z } from 'zod';
-import { setWorkspace, tools as baseTools, WRITE_TOOLS } from './tools';
+import { bashAutoAllowed, setWorkspace, tools as baseTools, touchesProtected, WRITE_TOOLS } from './tools';
 import { resolveModel, type Config } from './config';
 import { buildSystem } from './systemPrompt';
 import { getMcp } from './mcp';
@@ -40,12 +40,8 @@ export function approvalPolicy(name: string, input: unknown, c: PolicyCtx) {
   }
   if (!c.isWrite) return undefined;
   if (c.mode === 'plan') return { type: 'denied' as const, reason: 'Plan mode is read-only' };
-  if (name === 'bash') {
-    const cmd = String((input as { command?: string })?.command ?? '').trim();
-    // Allow-listed prefixes only for single commands; chained commands always ask.
-    if (!/[;&|`$<>]/.test(cmd) && (c.allowBash ?? []).some(p => p && (cmd === p || cmd.startsWith(p + ' ')))) return undefined;
-    return 'user-approval' as const;
-  }
+  if (touchesProtected(name, input)) return 'user-approval' as const;
+  if (name === 'bash') return bashAutoAllowed(String((input as { command?: string })?.command ?? ''), c.allowBash) ? undefined : 'user-approval' as const;
   return c.mode === 'auto' ? undefined : 'user-approval' as const;
 }
 
