@@ -40,9 +40,9 @@ async function runHeadless(s: Schedule) {
   const { prepareAgent } = await import('./agent');
   const { saveChat } = await import('./history');
   const c = { ...await loadConfig(), mode: 'auto' as const };
-  const a = await prepareAgent(c, s.prompt);
+  const a = await prepareAgent(c, s.prompt, { headless: true });
   // Headless: no one can approve, so anything that would ask is denied.
-  const tools = Object.fromEntries(Object.entries(a.tools).filter(([n]) => !['ask_user', 'exit_plan_mode'].includes(n)));
+  const tools = Object.fromEntries(Object.entries(a.tools).filter(([n]) => !['ask_user', 'exit_plan_mode'].includes(n) && !n.startsWith('schedule_')));
   let text: string;
   try {
     const r = await generateText({
