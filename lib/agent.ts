@@ -23,8 +23,34 @@ function keyFallbackFetch(keys: string[]): typeof fetch {
   };
 }
 
+/** True when the URL's host literally appears in the user's own prompt. */
+export function hostInPrompt(url: string, prompt: string) {
+  try { const h = new URL(url).hostname.toLowerCase(); return !!h && prompt.toLowerCase().includes(h); } catch { return false; }
+}
+
+type PolicyCtx = Pick<Config, 'mode' | 'allowBash'> & { isWrite: boolean; userPrompt: string; headless?: boolean };
+/** Approval decision after PreToolUse hooks: undefined = run, 'user-approval' = ask, or denied. */
+export function approvalPolicy(name: string, input: unknown, c: PolicyCtx) {
+  // Schedules create unattended persistence: always ask, in every mode (#28).
+  if (name === 'schedule_create' || name === 'schedule_delete') return c.mode === 'plan' ? { type: 'denied' as const, reason: 'Plan mode is read-only' } : 'user-approval' as const;
+  // web_fetch can exfiltrate via the URL (#29): ask in headless runs, and for hosts the user didn't name.
+  if (name === 'web_fetch') {
+    const url = String((input as { url?: string })?.url ?? '');
+    return c.headless || !hostInPrompt(url, c.userPrompt) ? 'user-approval' as const : undefined;
+  }
+  if (!c.isWrite) return undefined;
+  if (c.mode === 'plan') return { type: 'denied' as const, reason: 'Plan mode is read-only' };
+  if (name === 'bash') {
+    const cmd = String((input as { command?: string })?.command ?? '').trim();
+    // Allow-listed prefixes only for single commands; chained commands always ask.
+    if (!/[;&|`$<>]/.test(cmd) && (c.allowBash ?? []).some(p => p && (cmd === p || cmd.startsWith(p + ' ')))) return undefined;
+    return 'user-approval' as const;
+  }
+  return c.mode === 'auto' ? undefined : 'user-approval' as const;
+}
+
 /** Everything a chat turn (interactive or scheduled) needs. Throws a user-facing Error on bad config. */
-export async function prepareAgent(c: Config, userPrompt = '') {
+export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?: boolean } = {}) {
   setWorkspace(c.workspace);
   const { provider, modelId, keys } = resolveModel(c, c.model);
   if (!keys.length && !provider.local) throw new Error(`Add a key for ${provider.name} (${provider.keyName}) in Providers.`);
@@ -34,6 +60,11 @@ export async function prepareAgent(c: Config, userPrompt = '') {
   const providerOptions = c.effort === 'medium' ? {} : { [provider.id]: { reasoningEffort: c.effort } };
 
   const { list_files, read_file, grep, web_fetch, web_search } = baseTools;
+  // Subagent can't ask the user, so it may only fetch hosts the user named (blocks injected exfil URLs).
+  const subagentFetch = { ...web_fetch, execute: async (i: { url: string }, o: Parameters<NonNullable<typeof web_fetch.execute>>[1]) => {
+    if (!hostInPrompt(i.url, userPrompt)) throw new Error('Subagent may only fetch hosts named in the user prompt; fetch it from the main agent instead.');
+    return web_fetch.execute!(i, o);
+  } } as typeof web_fetch;
   const extra = {
     task: tool({
       description: 'Delegate a broad read-only research task to a subagent (list/read/grep/web). Returns only its final answer.',
@@ -41,7 +72,7 @@ export async function prepareAgent(c: Config, userPrompt = '') {
       execute: async ({ prompt }, { abortSignal }) => (await generateText({
         model, providerOptions, abortSignal, stopWhen: isStepCount(15),
         system: `You are a read-only research subagent in workspace ${c.workspace}. Investigate, then reply with a concise conclusion citing path:line.`,
-        prompt, tools: { list_files, read_file, grep, web_fetch, web_search },
+        prompt, tools: { list_files, read_file, grep, web_search, ...(opts.headless ? {} : { web_fetch: subagentFetch }) },
       })).text,
     }),
     skill: tool({
@@ -81,19 +112,11 @@ export async function prepareAgent(c: Config, userPrompt = '') {
     } } as typeof t;
   }
 
-  const isWrite = (name: string) => WRITE_TOOLS.includes(name) || name.startsWith('schedule_') || (name.startsWith('mcp__') && !mcp.readOnly.has(name));
+  const isWrite = (name: string) => WRITE_TOOLS.includes(name) || (name.startsWith('mcp__') && !mcp.readOnly.has(name));
   const toolApproval = async ({ toolCall }: { toolCall: { toolName: string; input: unknown } }) => {
     const pre = await runHooks(hooks, 'PreToolUse', { tool_name: toolCall.toolName, tool_input: toolCall.input }, c.workspace);
     if (pre.blocked) return { type: 'denied' as const, reason: pre.blocked };
-    if (!isWrite(toolCall.toolName)) return undefined;
-    if (c.mode === 'plan') return { type: 'denied' as const, reason: 'Plan mode is read-only' };
-    if (toolCall.toolName === 'bash') {
-      const cmd = String((toolCall.input as { command?: string })?.command ?? '').trim();
-      // Allow-listed prefixes only for single commands; chained commands always ask.
-      if (!/[;&|`$<>]/.test(cmd) && (c.allowBash ?? []).some(p => p && (cmd === p || cmd.startsWith(p + ' ')))) return undefined;
-      return 'user-approval' as const;
-    }
-    return c.mode === 'auto' ? undefined : 'user-approval' as const;
+    return approvalPolicy(toolCall.toolName, toolCall.input, { ...c, isWrite: isWrite(toolCall.toolName), userPrompt, headless: opts.headless });
   };
 
   const promptHook = userPrompt ? await runHooks(hooks, 'UserPromptSubmit', { prompt: userPrompt }, c.workspace) : { blocked: null, context: '' };
