@@ -155,3 +155,52 @@ a { color:var(--accent); }
 .dropup button.on { color:var(--accent); }
 .dropup button.sep { justify-content:flex-start; border-top:1px solid var(--border); border-radius:0 0 8px 8px; margin-top:4px; color:var(--muted); }
 .dropup .pad { padding:8px 10px; }
+.menu { position:absolute; bottom:calc(100% + 6px); z-index:6; }
+.menu.left { right:0; } .menu.right { left:0; }
+.menu-panel { width:290px; max-width:calc(100vw - 32px); background:var(--raise); border:1px solid var(--border-strong); border-radius:12px; padding:5px; display:flex; flex-direction:column; box-shadow:0 8px 24px rgba(0,0,0,.25); outline:0; }
+.menu-sub { position:absolute; bottom:0; width:260px; max-height:360px; overflow:auto; }
+.menu.left .menu-sub { right:calc(100% + 4px); } .menu.right .menu-sub { left:calc(100% + 4px); }
+.menu-title { font-size:12px; color:var(--muted); padding:6px 10px 2px; }
+.menu-row { display:flex; align-items:center; gap:10px; border:0; background:transparent; text-align:left; padding:7px 10px; border-radius:8px; font-size:14px; min-width:0; width:100%; }
+.menu-row:hover, .menu-row:focus-visible, .menu-row.on { background:var(--panel); outline:0; }
+.menu-row:disabled { opacity:.5; }
+.menu-text { display:flex; flex-direction:column; flex:1; min-width:0; line-height:1.35; }
+.menu-desc { font-size:12px; color:var(--muted); }
+.menu-icon { display:inline-flex; color:var(--muted); }
+.menu-hint { font-size:12px; color:var(--muted); white-space:nowrap; }
+.menu-hint.num { min-width:10px; text-align:right; }
+.menu-check { color:var(--accent); flex:none; }
+.menu-sep { height:1px; background:var(--border); margin:4px 6px; }
+.menu-sub input { margin:2px 2px 4px; }
+.menu-switch { margin:0 0 0 auto; accent-color:var(--accent); }
+.menu-sub .pad { padding:8px 10px; }
+
+/* Context meter (composer chip + popover) */
+:root { --ctx-1:#8a8780; --ctx-2:#b9b5aa; --ctx-3:#5a8bb0; --ctx-4:#9b6fb0; --ctx-5:#c96442; --ctx-6:#d9a15a; }
+@media (prefers-color-scheme: dark) { :root { --ctx-1:#8f8d86; --ctx-2:#5e5c57; --ctx-3:#6fa3cc; --ctx-4:#b58ccc; --ctx-5:#d9785a; --ctx-6:#e3b071; } }
+.ctx-chip { font-variant-numeric:tabular-nums; }
+.ctx-chip.warn { color:var(--warn); } .ctx-chip.bad { color:var(--err); }
+.ctx-icon { position:relative; display:inline-flex; }
+.ctx-ring { display:block; }
+.ctx-ring circle { fill:none; stroke-width:2.5; }
+.ctx-track { stroke:var(--border-strong); }
+.ctx-fill { stroke:var(--muted); stroke-linecap:round; transition:stroke-dashoffset .4s ease; }
+.ctx-ring.warn .ctx-fill { stroke:var(--warn); } .ctx-ring.bad .ctx-fill { stroke:var(--err); }
+.ctx-dot { position:absolute; top:-2px; right:-3px; width:6px; height:6px; border-radius:50%; background:var(--accent); border:1px solid var(--bg); }
+.ctx-panel { width:320px; padding:12px; gap:6px; font-size:13px; }
+.ctx-head { display:flex; align-items:baseline; gap:8px; }
+.ctx-head .muted { margin-left:auto; font-size:12px; max-width:170px; }
+.ctx-total { font-variant-numeric:tabular-nums; }
+.ctx-bar { display:flex; height:8px; border-radius:4px; overflow:hidden; background:var(--panel); margin:4px 0 6px; }
+.ctx-bar span { display:block; height:100%; min-width:2px; }
+.ctx-row { display:grid; grid-template-columns:10px 1fr auto 36px; align-items:center; gap:8px; font-variant-numeric:tabular-nums; }
+.ctx-sw { width:10px; height:10px; border-radius:3px; }
+.ctx-sw.free { background:var(--panel); border:1px solid var(--border-strong); }
+.ctx-pct { text-align:right; }
+.ctx-note { font-size:12px; margin-top:4px; }
+.ctx-sum { border-top:1px solid var(--border); padding-top:6px; font-size:12px; }
+.ctx-sumtext { max-height:220px; overflow:auto; white-space:pre-wrap; font-size:12px; background:var(--panel); border-radius:8px; padding:8px; margin:6px 0 0; }
+.linkbtn { border:0; background:none; color:var(--accent); padding:0; font-size:12px; cursor:pointer; }
+.ctx-actions { display:flex; gap:4px; border-top:1px solid var(--border); padding-top:6px; }
+.ctx-actions .menu-row { justify-content:center; font-size:13px; }
+@media (prefers-reduced-motion: reduce) { .ctx-fill { transition:none; } }

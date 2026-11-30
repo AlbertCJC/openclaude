@@ -9,6 +9,7 @@ import { listSkills, loadSkill } from './skills';
 import { CC_NAMES, loadHooks, runHooks } from './hooks';
 import { pluginLayers } from './plugins';
 import { addSchedule, deleteSchedule, listSchedules } from './schedule';
+import { addMemory, embedderFor, KINDS, recall, searchMemory } from './memory';
 
 // Multi-key fallback like free-claude-code: try key 1, then key 2… on auth/rate-limit errors.
 function keyFallbackFetch(keys: string[]): typeof fetch {
@@ -57,17 +58,24 @@ export function approvalPolicy(name: string, input: unknown, c: PolicyCtx) {
   return c.mode === 'auto' ? undefined : 'user-approval' as const;
 }
 
+/** The configured chat model (or embedding model) with multi-key fallback. Throws a user-facing Error when keys are missing. */
+export function makeModel(c: Config, spec = c.model) {
+  const { provider, modelId, keys } = resolveModel(c, spec);
+  if (!keys.length && !provider.local) throw new Error(`Add a key for ${provider.name} (${provider.keyName}) in Providers.`);
+  const p = createOpenAICompatible({ name: provider.id, baseURL: provider.baseURL, fetch: keyFallbackFetch(keys) });
+  return { model: p(modelId), provider, embedding: () => p.embeddingModel(modelId) };
+}
+
 /** Everything a chat turn (interactive or scheduled) needs. Throws a user-facing Error on bad config. */
 export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?: boolean; skill?: string } = {}) {
   setWorkspace(c.workspace);
-  const { provider, modelId, keys } = resolveModel(c, c.model);
-  if (!keys.length && !provider.local) throw new Error(`Add a key for ${provider.name} (${provider.keyName}) in Providers.`);
-
-  const model = createOpenAICompatible({ name: provider.id, baseURL: provider.baseURL, fetch: keyFallbackFetch(keys) })(modelId);
+  const { model, provider } = makeModel(c);
   // ponytail: medium = provider default; some providers reject reasoning_effort on non-reasoning models.
   // OpenAI-compatible APIs top out at 'xhigh' (and many only at 'high'), so max sends xhigh too; per-provider caps if users hit rejections.
   const providerOptions = c.effort === 'medium' ? {} : { [provider.id]: { reasoningEffort: c.effort === 'max' ? 'xhigh' : c.effort } };
 
+  let embedder: ReturnType<typeof embedderFor> | undefined;
+  const embed = () => (embedder ??= embedderFor(c).catch(() => undefined));
   const { list_files, read_file, grep, web_fetch, web_search } = baseTools;
   // Subagent can't ask the user, so it may only fetch hosts the user named (blocks injected exfil URLs).
   const subagentFetch = { ...web_fetch, execute: async (i: { url: string }, o: Parameters<NonNullable<typeof web_fetch.execute>>[1]) => {
@@ -92,6 +100,16 @@ export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?
         allowedTools.push(...skill.allowedTools);
         return text;
       },
+    }),
+    memory_save: tool({
+      description: 'Save a durable fact, decision, preference or todo to long-term memory so future chats can recall it. Keep it one self-contained sentence.',
+      inputSchema: z.object({ text: z.string(), kind: z.enum(KINDS).default('fact') }),
+      execute: async ({ text, kind }) => `Saved memory #${await addMemory(text, { kind, workspace: c.workspace, embed: await embed(), embedModel: c.embeddingModel })}`,
+    }),
+    memory_search: tool({
+      description: 'Search long-term memory (facts from earlier chats in this workspace).',
+      inputSchema: z.object({ query: z.string() }),
+      execute: async ({ query }) => (await searchMemory(query, { workspace: c.workspace, embed: await embed(), k: 10 })).map(m => `#${m.id} [${m.kind}] ${m.text}`).join('\n') || 'No matching memories.',
     }),
     schedule_create: tool({
       description: 'Schedule a prompt to run automatically on a 5-field cron (local time). Runs only while OpenClaude is open; each run saves a new chat.',
@@ -147,5 +165,8 @@ export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?
   if (listed.length) system += `\n\n# Skills\nWhen a task matches one of these, call the skill tool with its name (and args) before acting:\n${listed.map(s => `- ${s.name}: ${s.description}`).join('\n')}`;
   if (promptHook.context) system += `\n\n# Hook context\n${promptHook.context}`;
 
-  return { model, providerOptions, tools: all, toolApproval, system, blocked: promptHook.blocked, mcpStatus: mcp.status };
+  const memories = c.memory === false ? '' : await recall(userPrompt, { workspace: c.workspace, embed: await embed() }).catch(() => '');
+  if (memories) system += `\n\n# Relevant memories (from earlier chats; may be outdated)\n${memories}`;
+
+  return { model, providerOptions, tools: all, toolApproval, system, memories, blocked: promptHook.blocked, mcpStatus: mcp.status };
 }

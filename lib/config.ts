@@ -42,6 +42,10 @@ export type Config = {
   search: SearchProvider;              // auto = first keyed provider, then DuckDuckGo
   plugins: Record<string, Installed>;  // "name@marketplace" -> install dir; enabled = trusted to run its hooks/MCP
   marketplaces: Record<string, { source: string }>; // owner/repo, https git URL or local folder
+  contextWindow?: number;              // tokens; default for models not in contextWindows
+  contextWindows?: Record<string, number>; // per model; halved automatically when a model rejects a prompt as too long
+  embeddingModel?: string;             // "<provider-id>/<model-id>"; enables vector memory search
+  memory?: boolean;                    // long-term memory recall/extraction (default on)
 };
 
 export const DATA = process.env.OPENCLAUDE_DATA || path.join(process.cwd(), 'data');
@@ -66,5 +70,8 @@ export function resolveModel(c: Config, model: string) {
   if (!p) throw new Error(`Unknown provider in model "${model}". Use <provider-id>/<model-id>.`);
   return { provider: p, modelId: model.slice(i + 1), keys: (c.keys[p.id] ?? []).filter(Boolean) };
 }
+
+export const DEFAULT_WINDOW = 32000;
+export const windowFor = (c: Config, model = c.model) => c.contextWindows?.[model] ?? c.contextWindow ?? DEFAULT_WINDOW;
 
 export const mask = (k: string) => (k.length > 8 ? `${k.slice(0, 4)}…${k.slice(-4)}` : '••••');
