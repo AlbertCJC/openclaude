@@ -24,8 +24,8 @@ const eslintConfig = [
     ],
   },
   {
-    // Electron main process is CommonJS on purpose.
-    files: ["electron/**/*.js"],
+    // CommonJS on purpose: Electron main process, the npx launcher, and scripts inside bundled skills.
+    files: ["electron/**/*.js", "bin/**/*.js", "skills/**/*.js"],
     rules: { "@typescript-eslint/no-require-imports": "off" },
   },
 ];
