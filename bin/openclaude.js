@@ -13,6 +13,8 @@ const { authorized } = require('../electron/auth');
 process.env.OPENCLAUDE_DATA ||= path.join(os.homedir(), '.openclaude'); // never inside the npx cache
 process.env.OPENCLAUDE_APP ||= path.join(__dirname, '..'); // bundled skills/ live next to the app
 process.env.NODE_ENV = 'production';
+process.env.WORKSPACE ||= process.cwd(); // lib/tools.ts defaults the workspace to cwd; keep the user's folder
+process.chdir(path.join(__dirname, '..')); // Next resolves .next against cwd and breaks when cwd is on another drive
 const TOKEN = crypto.randomBytes(32).toString('hex');
 const PORT = Number(process.env.PORT) || 0;
 const STATE = path.join(process.env.OPENCLAUDE_DATA, 'server.json'); // {pid, url} of the running background server
