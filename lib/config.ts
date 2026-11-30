@@ -65,13 +65,31 @@ export const DATA = process.env.OPENCLAUDE_DATA || path.join(process.cwd(), 'dat
 const FILE = path.join(DATA, 'config.json');
 const DEFAULTS: Config = { keys: {}, custom: [], model: 'open_router/openrouter/free', workspace: os.homedir(), mode: 'ask', effort: 'medium', mcpServers: {}, hooks: {}, trustedWorkspaces: [], allowBash: [], search: 'auto' };
 
+// API keys are stored as "enc:<base64>" when the Electron main process provides safeStorage (electron/main.js).
+// ponytail: outside Electron (next dev, tests) keys stay plaintext; an enc: key there is kept as-is, unusable but not lost.
+type KeyCrypto = { enc(s: string): string; dec(b64: string): string };
+const keyCrypto = () => (globalThis as { __ocCrypto?: KeyCrypto }).__ocCrypto;
+const ENC = 'enc:';
+const mapKeys = (keys: Config['keys'], f: (k: string) => string) => Object.fromEntries(Object.entries(keys ?? {}).map(([p, ks]) => [p, ks.map(f)]));
+const decrypt = (k: string) => {
+  const kc = keyCrypto();
+  if (!k.startsWith(ENC) || !kc) return k;
+  try { return kc.dec(k.slice(ENC.length)); } catch { return k; }
+};
+
 export async function loadConfig(): Promise<Config> {
-  try { return { ...DEFAULTS, ...JSON.parse(await fs.readFile(FILE, 'utf8')) }; } catch { return { ...DEFAULTS }; }
+  let raw: Partial<Config>;
+  try { raw = JSON.parse(await fs.readFile(FILE, 'utf8')); } catch { return { ...DEFAULTS }; }
+  const c: Config = { ...DEFAULTS, ...raw, keys: mapKeys(raw.keys ?? {}, decrypt) };
+  if (keyCrypto() && Object.values(raw.keys ?? {}).flat().some(k => !k.startsWith(ENC))) await saveConfig(c); // migrate plaintext keys
+  return c;
 }
 
 export async function saveConfig(c: Config) {
+  const kc = keyCrypto();
+  const keys = kc ? mapKeys(c.keys, k => (k.startsWith(ENC) ? k : ENC + kc.enc(k))) : c.keys;
   await fs.mkdir(DATA, { recursive: true });
-  await fs.writeFile(FILE, JSON.stringify(c, null, 2), { mode: 0o600 });
+  await fs.writeFile(FILE, JSON.stringify({ ...c, keys }, null, 2), { mode: 0o600 });
 }
 
 export const allProviders = (c: Config) => [...PROVIDERS, ...c.custom];
