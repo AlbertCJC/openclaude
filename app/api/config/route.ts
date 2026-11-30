@@ -17,7 +17,8 @@ export async function PUT(req: Request) {
   // Masked values sent back mean "unchanged": map them to the stored key.
   for (const [p, ks] of Object.entries(next.keys ?? {}))
     next.keys[p] = ks.map(k => old.keys[p]?.find(o => mask(o) === k) ?? k).map(k => k.trim()).filter(Boolean);
-  const c: Config = { ...old, ...next };
+  // Plugins and marketplaces change only through /api/plugins (a stale Settings form must not revert them).
+  const c: Config = { ...old, ...next, plugins: old.plugins, marketplaces: old.marketplaces };
   await saveConfig(c);
   return Response.json(masked(c));
 }

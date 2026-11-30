@@ -1,7 +1,27 @@
 {
-  "name": "openclaude",
+  "name": "@albertcjc/openclaude",
   "version": "0.1.0",
-  "private": true,
+  "bin": {
+    "openclaude": "bin/openclaude.js"
+  },
+  "files": [
+    "bin/",
+    "scripts/dev-bg.mjs",
+    "electron/auth.js",
+    ".next/",
+    "!.next/cache/",
+    "!.next/diagnostics/",
+    "public/",
+    "skills/",
+    "THIRD_PARTY_NOTICES.md",
+    "next.config.mjs"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "next dev --turbopack -H 127.0.0.1",
     "build": "next build --turbopack",
@@ -11,7 +31,7 @@
     "desktop:build": "next build && electron .",
     "dist": "next build && electron-builder --win",
     "typecheck": "tsc --noEmit",
-    "test": "tsx scripts/check-jail.mjs && tsx scripts/check-chat.ts && tsx scripts/selfcheck.ts"
+    "test": "tsx scripts/check-jail.mjs && tsx scripts/check-chat.ts && tsx scripts/selfcheck.ts && tsx scripts/check-plugins.ts"
   },
   "dependencies": {
     "@ai-sdk/mcp": "^2.0.105",
@@ -53,6 +73,7 @@
       "app/**",
       "lib/**",
       "public/**",
+      "skills/**",
       "next.config.*",
       "package.json"
     ],
@@ -62,7 +83,8 @@
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "include": "electron/installer.nsh"
     }
   },
   "license": "MIT",

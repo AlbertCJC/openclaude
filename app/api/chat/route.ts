@@ -26,7 +26,8 @@ export async function POST(req: Request) {
   const last = messages.at(-1);
   const prompt = last?.role === 'user' ? last.parts.map(p => (p.type === 'text' ? p.text : '')).join('') : '';
   let a;
-  try { a = await prepareAgent(c, prompt); } catch (e) { return new Response((e as Error).message, { status: 400 }); }
+  const skill = last?.role === 'user' ? (last.metadata as { skill?: string } | undefined)?.skill : undefined; // grants that skill's allowed-tools this turn
+  try { a = await prepareAgent(c, prompt, { skill }); } catch (e) { return new Response((e as Error).message, { status: 400 }); }
   if (a.blocked) return new Response(`Blocked by UserPromptSubmit hook: ${a.blocked}`, { status: 400 });
 
   const result = streamText({

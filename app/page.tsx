@@ -6,10 +6,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
-  AppWindow, ArrowUp, Bot, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, Folder, Globe, ListTodo, LoaderCircle,
+  AppWindow, ArrowUp, Bot, Check, ChevronDown, ChevronRight, ChevronUp, Circle, CircleDot, Copy, Download, FileText, Folder, Globe, ListTodo, LoaderCircle,
   Mic, MoreHorizontal, PanelLeft, PanelRightClose, Pin, PinOff, Trash2, Plus, Search, Settings as Gear, Square, SquarePen, Terminal, Wrench, X,
 } from 'lucide-react';
-import type { Cfg } from './Providers';
+import { EFFORTS, type Cfg, type Effort } from './Providers';
 import { Settings, type SettingsTab } from './Settings';
 import { COMMANDS, PROMPTS, parseCommand, type Command } from '@/lib/commands';
 
@@ -20,9 +20,9 @@ const TOOL_ICON: Record<string, typeof Wrench> = {
   bash: Terminal, bash_output: Terminal, kill_job: Terminal, notebook_edit: FileText, diagnostics: Search, skill: Wrench, web_fetch: Globe, web_search: Search, create_artifact: AppWindow, todo_write: ListTodo, task: Bot,
 };
 const MODES = { ask: 'Ask', auto: 'Auto', plan: 'Plan' } as const;
+const HISTORY_KEY = 'oc_history';
+const loadHistory = (): string[] => { try { return JSON.parse(localStorage.getItem(HISTORY_KEY) ?? '[]'); } catch { return []; } };
 const NEXT_MODE = { ask: 'auto', auto: 'plan', plan: 'ask' } as const;
-const NEXT_EFFORT = { low: 'medium', medium: 'high', high: 'low' } as const;
-const cap = (s: string) => s[0].toUpperCase() + s.slice(1);
 
 type Artifact = { id: string; title: string; html: string };
 type ChatMeta = { id: string; title: string; updated: number; workspace?: string; pinned?: boolean };
@@ -42,6 +42,18 @@ export default function Page() {
   const toggleGroup = (g: string) => setClosedGroups(l => { const n = l.includes(g) ? l.filter(x => x !== g) : [...l, g]; ls.set('side.closed', JSON.stringify(n)); return n; });
   const [q, setQ] = useState('');
   const [rowMenu, setRowMenu] = useState<string | null>(null);
+  const [pop, setPop] = useState<'model' | 'effort' | null>(null);
+  const [modelQ, setModelQ] = useState('');
+  const popRef = useRef<HTMLDivElement>(null);
+  const hist = useRef({ i: -1, draft: '' });
+  useEffect(() => {
+    if (!pop) return;
+    const close = (e: MouseEvent | KeyboardEvent) => {
+      if (e instanceof KeyboardEvent ? e.key === 'Escape' : !popRef.current?.contains(e.target as Node)) setPop(null);
+    };
+    document.addEventListener('mousedown', close); document.addEventListener('keydown', close);
+    return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', close); };
+  }, [pop]);
   const searchRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     const k = (e: KeyboardEvent) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setCollapsed(false); setTimeout(() => searchRef.current?.focus()); } };
@@ -70,8 +82,8 @@ export default function Page() {
   const refreshChats = () => fetch('/api/chats').then(r => r.json()).then(setChats).catch(() => {});
   useEffect(() => { refreshChats(); }, []);
   useEffect(() => {
-    fetch('/api/skills').then(r => r.json()).then((l: { name: string; description: string }[]) =>
-      setSkills(l.filter(x => !COMMANDS.some(c => c.name === x.name)).map(x => ({ name: x.name, desc: x.description || 'Skill', skill: true })))).catch(() => {});
+    fetch('/api/skills').then(r => r.json()).then((l: { name: string; description: string; source: string; argHint?: string }[]) =>
+      setSkills(l.filter(x => !COMMANDS.some(c => c.name === x.name)).map(x => ({ name: x.name, args: x.argHint, desc: x.description || 'Skill', skill: true, source: x.source })))).catch(() => {});
   }, [cfg?.workspace]);
   const allCommands = useMemo(() => [...COMMANDS, ...skills], [skills]);
   const transport = useMemo(() => new DefaultChatTransport({ api: '/api/chat', body: () => ({ chatId: chatIdRef.current }) }), []);
@@ -134,19 +146,21 @@ export default function Page() {
   }, [busy, compacting, messages, setMessages]);
 
   const slashQuery = /^\/\S*$/.test(input) ? input.slice(1) : null;
-  const menu = slashQuery === null ? [] : allCommands.filter(c => c.name.startsWith(slashQuery));
+  const menu = slashQuery === null ? [] : allCommands.filter(c => c.name.startsWith(slashQuery) || !!c.name.split(':')[1]?.startsWith(slashQuery));
 
   const runCommand = (name: string, arg: string) => {
     setNote('');
     if (name === 'plan' || name === 'auto' || name === 'ask') return save({ mode: name });
     if (name === 'model') return arg ? save({ model: arg }) : setNote(`Model: ${cfg?.model}. Usage: /model <provider/model>`);
-    if (name === 'effort') return ['low', 'medium', 'high'].includes(arg) ? save({ effort: arg as Cfg['effort'] }) : setNote('Usage: /effort low|medium|high');
+    if (name === 'effort') return arg in EFFORTS ? save({ effort: arg as Effort }) : setNote(`Usage: /effort ${Object.keys(EFFORTS).join('|')}`);
     if (name === 'clear') return newChat();
     if (name === 'help') return setNote(allCommands.map(c => `/${c.name}${c.args ? ' ' + c.args : ''} — ${c.desc}`).join('\n'));
     if (name === 'resume') { refreshChats(); return setResumeOpen(true); }
     if (name === 'rename') { if (!arg) return setNote('Usage: /rename <title>'); setTitle(arg); if (messages.length) fetch('/api/chats', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: chatId, title: arg, updated: Date.now(), messages }) }).then(refreshChats); return; }
     if (name === 'cost') return status_('cost').then(u => setNote(`This conversation: ${u.input.toLocaleString()} input + ${u.output.toLocaleString()} output tokens.`));
     if (name === 'mcp') return status_('mcp').then(st => setNote(Object.keys(st).length ? Object.entries(st).map(([n, v]) => `${n}: ${v}`).join('\n') : 'No MCP servers. Add them in Settings → MCP servers.'));
+    if (name === 'plugin') return fetch('/api/plugins').then(r => r.json()).then(({ installed }: { installed: { id: string; enabled: boolean; skills?: number; error?: string }[] }) =>
+      setNote(installed.length ? installed.map(p => `${p.enabled ? '●' : '○'} ${p.id}${p.error ? ` — error: ${p.error}` : ` — ${p.skills} skill folder(s)`}`).join('\n') + '\n\nManage in Settings → Plugins.' : 'No plugins. Browse and install them in Settings → Plugins.'));
     if (name === 'tasks') return status_('jobs').then((l: any[]) => setNote(l.length ? l.map(j => `${j.id} [${j.status}] ${j.command}`).join('\n') : 'No background jobs.'));
     if (name === 'schedule') return status_('schedules').then((l: any[]) => setNote(l.length ? l.map(x => `${x.id}  ${x.cron}  ${x.prompt}`).join('\n') + '\n\nAsk me to create or delete schedules.' : 'No schedules. Ask me e.g. "every weekday at 9, summarize git log".'));
     if (name === 'permissions') {
@@ -163,14 +177,33 @@ export default function Page() {
     sendMessage({ text: PROMPTS[name] + (arg ? `\n\n${arg}` : '') });
   };
 
+  // The server expands the skill (arguments, !`cmd` output); the turn then gets that skill's allowed-tools.
+  const runSkill = (name: string, arg: string) => fetch('/api/skills', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, args: arg }) })
+    .then(async r => (r.ok ? sendMessage({ text: `/${name}${arg ? ' ' + arg : ''}\n\n${(await r.json()).text}`, metadata: { skill: name } }) : setNote(await r.text())));
+
   const submit = (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!input.trim() || busy) return;
     const cmd = parseCommand(input, allCommands);
-    if (cmd?.skill) sendMessage({ text: `Use the "${cmd.name}" skill.${cmd.arg ? `\n\n${cmd.arg}` : ''}` });
+    if (cmd?.skill) runSkill(cmd.name, cmd.arg);
     else if (cmd) runCommand(cmd.name, cmd.arg);
     else sendMessage({ text: input });
+    const h = loadHistory().filter(x => x !== input);
+    try { localStorage.setItem(HISTORY_KEY, JSON.stringify([...h, input].slice(-50))); } catch { /* private mode: history just won't persist */ }
+    hist.current = { i: -1, draft: '' };
     setInput('');
+  };
+  // Shell-style recall (#50): ↑ on the first line / ↓ on the last line walk sent messages; past the newest restores the draft.
+  const recall = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    const t = e.currentTarget, h = loadHistory(), { i, draft } = hist.current;
+    const up = e.key === 'ArrowUp';
+    if (up ? t.selectionStart > (t.value.indexOf('\n') + 1 || Infinity) - 1 : t.selectionEnd < t.value.lastIndexOf('\n') + 1) return;
+    const next = up ? (i === -1 ? h.length - 1 : i - 1) : (i === -1 ? -1 : i + 1);
+    if (up ? next < 0 || !h.length : i === -1) return;
+    e.preventDefault();
+    if (next >= h.length) { hist.current = { i: -1, draft: '' }; setInput(draft); return; }
+    hist.current = { i: next, draft: i === -1 ? t.value : draft };
+    setInput(h[next]);
   };
   const attach = async (f?: File) => {
     if (!f) return;
@@ -188,7 +221,8 @@ export default function Page() {
     r.start();
   };
   const pickFolder = async () => {
-    const dir = window.desktop ? await window.desktop.pickFolder() : prompt('Workspace folder path', cfg?.workspace);
+    const dir = window.desktop ? await window.desktop.pickFolder()
+      : await fetch('/api/pick-folder', { method: 'POST' }).then(r => r.ok ? r.json().then(j => j.dir) : prompt('Workspace folder path', cfg?.workspace));
     if (dir) save({ workspace: dir });
   };
   const all = cfg ? [...cfg.catalog, ...cfg.custom] : [];
@@ -258,7 +292,7 @@ export default function Page() {
       </aside>
 
       <main className="chat">
-        {view === 'settings' && cfg ? <Settings cfg={cfg} onSave={save} models={models} modelErr={modelErr} tab={settingsTab} setTab={setSettingsTab} />
+        {view === 'settings' && cfg ? <Settings cfg={cfg} onSave={save} models={models} modelErr={modelErr} tab={settingsTab} setTab={setSettingsTab} onClose={() => setView('chat')} />
         : view === 'artifacts' ? (
           <div className="msgs">
             <h2>Artifacts in this chat</h2>
@@ -369,13 +403,13 @@ export default function Page() {
               {menu.map((c, j) => (
                 <button type="button" role="option" aria-selected={j === menuIdx % menu.length} key={c.name}
                   className={j === menuIdx % menu.length ? 'on' : ''} onMouseDown={e => { e.preventDefault(); setInput(`/${c.name}${c.args ? ' ' : ''}`); }}>
-                  <b>/{c.name}</b>{c.args && <span className="muted"> {c.args}</span>}<span className="muted desc">{c.desc}</span>
+                  <b>/{c.name}</b>{c.args && <span className="muted"> {c.args}</span>}<span className="muted desc">{c.source && c.source !== 'user' && `${c.source} · `}{c.desc.length > 140 ? c.desc.slice(0, 140) + '…' : c.desc}</span>
                 </button>
               ))}
             </div>
           )}
           <div className="box">
-            <textarea aria-label="Message" value={input} onChange={e => { setInput(e.target.value); setMenuIdx(0); }} placeholder="Describe a task or ask a question" rows={1}
+            <textarea aria-label="Message" value={input} onChange={e => { setInput(e.target.value); setMenuIdx(0); hist.current.i = -1; }} placeholder="Describe a task or ask a question" rows={1}
               onKeyDown={e => {
                 if (menu.length) {
                   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setMenuIdx(n => (n + (e.key === 'ArrowDown' ? 1 : menu.length - 1)) % menu.length); return; }
@@ -383,6 +417,7 @@ export default function Page() {
                   if (e.key === 'Tab' || (e.key === 'Enter' && input !== `/${c.name}`)) { e.preventDefault(); setInput(`/${c.name}${c.args ? ' ' : ''}`); return; }
                   if (e.key === 'Escape') { setInput(''); return; }
                 }
+                if (e.key === 'ArrowUp' || e.key === 'ArrowDown') return recall(e);
                 if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
               }} />
             <div className="row">
@@ -400,10 +435,39 @@ export default function Page() {
               <button type="button" className="chip" onClick={pickFolder} title={cfg.workspace}><Folder size={14} /><span className="ellipsis">{folderName || 'Open folder'}</span></button>
               <span style={{ flex: 1 }} />
               {needsKey && <button type="button" className="chip warn" onClick={() => openSettings('providers')}>Add API key</button>}
-              <button type="button" className="chip" title="Model (opens Settings)" onClick={() => openSettings('model')}><span className="ellipsis">{cfg.model.split('/').at(-1)}</span></button>
-              <button type="button" className="chip" title="Reasoning effort (click to change)" onClick={() => save({ effort: NEXT_EFFORT[cfg.effort] })}>
-                <span className="muted">{cap(cfg.effort)}</span>
-              </button>
+              <div className="popwrap" ref={pop === 'model' ? popRef : undefined}>
+                <button type="button" className="chip" title="Model" aria-haspopup="menu" aria-expanded={pop === 'model'} onClick={() => { setModelQ(''); setPop(pop === 'model' ? null : 'model'); }}>
+                  <span className="ellipsis">{cfg.model.split('/').at(-1)}</span><ChevronUp size={13} />
+                </button>
+                {pop === 'model' && (
+                  <div className="dropup" role="menu">
+                    {models.length > 8 && <input autoFocus placeholder="Filter models" aria-label="Filter models" value={modelQ} onChange={e => setModelQ(e.target.value)} onKeyDown={e => e.key === 'Escape' && setPop(null)} />}
+                    <div className="dropup-list">
+                      {models.filter(m => m.toLowerCase().includes(modelQ.toLowerCase())).map(m => (
+                        <button key={m} role="menuitemradio" aria-checked={m === cfg.model} className={m === cfg.model ? 'on' : ''} onClick={() => { setPop(null); save({ model: m }); }}>
+                          <span className="ellipsis">{m.split('/').slice(1).join('/')}</span>{m === cfg.model && <Check size={14} />}
+                        </button>
+                      ))}
+                      {!models.length && <span className="muted pad">{modelErr ? `Model list unavailable: ${modelErr}` : 'No models listed'}</span>}
+                    </div>
+                    <button role="menuitem" className="sep" onClick={() => { setPop(null); openSettings('model'); }}><Gear size={14} /> Provider and model settings</button>
+                  </div>
+                )}
+              </div>
+              <div className="popwrap" ref={pop === 'effort' ? popRef : undefined}>
+                <button type="button" className="chip" title="Reasoning effort" aria-haspopup="menu" aria-expanded={pop === 'effort'} onClick={() => setPop(pop === 'effort' ? null : 'effort')}>
+                  <span className="muted">{EFFORTS[cfg.effort] ?? cfg.effort}</span><ChevronUp size={13} className="muted" />
+                </button>
+                {pop === 'effort' && (
+                  <div className="dropup narrow" role="menu">
+                    {(Object.keys(EFFORTS) as Effort[]).map(x => (
+                      <button key={x} role="menuitemradio" aria-checked={x === cfg.effort} className={x === cfg.effort ? 'on' : ''} onClick={() => { setPop(null); save({ effort: x }); }}>
+                        {EFFORTS[x]}{x === cfg.effort && <Check size={14} />}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
               <button type="button" className={`chip mode-${cfg.mode}`} title="Permission mode (click to change)" onClick={() => save({ mode: NEXT_MODE[cfg.mode] })}>{MODES[cfg.mode]}</button>
               <span className="status" aria-label={busy ? 'Working' : 'Idle'}>{busy ? <LoaderCircle size={16} className="spin" /> : <Circle size={14} />}</span>
             </div>

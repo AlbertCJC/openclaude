@@ -49,7 +49,7 @@ async function main() {
 
   await fs.mkdir(path.join(ws, '.claude', 'skills', 'hello'), { recursive: true });
   await fs.writeFile(path.join(ws, '.claude', 'skills', 'hello', 'SKILL.md'), '---\nname: hello\ndescription: "Say hi"\n---\nSay hi.');
-  const sk = (await listSkills(ws)).find(s => s.name === 'hello');
+  const sk = (await listSkills({ workspace: ws, plugins: {} })).find(s => s.name === 'hello');
   assert.strictEqual(sk?.description, 'Say hi');
 
   const blocked = await runHooks({ PreToolUse: [{ matcher: 'bash', command: 'node -e "process.stderr.write(\'no bash\');process.exit(2)"' }] }, 'PreToolUse', { tool_name: 'bash' }, ws);

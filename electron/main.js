@@ -11,6 +11,7 @@ const TOKEN = crypto.randomBytes(32).toString('hex'); // per launch; handed to t
 
 const dev = !app.isPackaged && process.env.NODE_ENV !== 'production';
 process.env.OPENCLAUDE_DATA = app.getPath('userData'); // config.json with API keys lives here, per-user
+process.env.OPENCLAUDE_APP ||= path.join(__dirname, '..'); // bundled skills/ live next to the app
 
 // GUI apps have no console on Windows: mirror logs to <userData>/main.log.
 const LOG = path.join(app.getPath('userData'), 'main.log');
