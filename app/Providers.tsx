@@ -1,2 +1,0 @@
-export type Provider = { id: string; name: string; baseURL: string; keyName: string; keysUrl?: string; example: string; local?: boolean };
-export type Cfg = { keys: Record<string, string[]>; custom: Provider[]; model: string; workspace: string; mode: 'ask' | 'auto' | 'plan'; effort: 'low' | 'medium' | 'high'; mcpServers: Record<string, unknown>; hooks: Record<string, unknown[]>; trustedWorkspaces: string[]; allowBash: string[]; search: 'auto' | 'brave' | 'tavily' | 'duckduckgo'; catalog: Provider[]; searchCatalog: Provider[] };

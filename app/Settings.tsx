@@ -1,7 +1,7 @@
 'use client';
 import { useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Cpu, KeyRound, Plug, Search, ShieldCheck, Trash, Webhook } from 'lucide-react';
-import type { Cfg, Provider } from './Providers';
+import type { Cfg, Provider } from '@/lib/config';
 
 const TABS = [
   { id: 'model', label: 'Model', icon: Cpu },

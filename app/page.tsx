@@ -9,7 +9,7 @@ import {
   AppWindow, ArrowUp, Bot, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, Folder, Globe, ListTodo, LoaderCircle,
   Mic, MoreHorizontal, PanelLeft, PanelRightClose, Pin, PinOff, Trash2, Plus, Search, Settings as Gear, Square, SquarePen, Terminal, Wrench, X,
 } from 'lucide-react';
-import type { Cfg } from './Providers';
+import type { Cfg } from '@/lib/config';
 import { Settings, type SettingsTab } from './Settings';
 import { COMMANDS, PROMPTS, parseCommand, type Command } from '@/lib/commands';
 

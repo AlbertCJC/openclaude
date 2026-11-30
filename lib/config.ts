@@ -41,6 +41,9 @@ export type Config = {
   search: SearchProvider;              // auto = first keyed provider, then DuckDuckGo
 };
 
+// What GET /api/config sends the client: the config plus the provider catalogs.
+export type Cfg = Config & { catalog: Provider[]; searchCatalog: Provider[] };
+
 const str = z.record(z.string(), z.string());
 const ProviderSchema = z.object({
   id: z.string().regex(/^[a-z0-9_]+$/), name: z.string(), baseURL: z.string().regex(/^https?:\/\//), keyName: z.string(),

@@ -3,7 +3,6 @@ import { convertToModelMessages, createUIMessageStreamResponse, isStepCount, str
 import { loadConfig } from '@/lib/config';
 import { prepareAgent } from '@/lib/agent';
 import { addUsage } from '@/lib/history';
-import { ensureScheduler } from '@/lib/schedule';
 
 export const maxDuration = 300;
 
@@ -22,7 +21,6 @@ export async function POST(req: Request) {
     USED_APPROVALS.add(p.approval.id);
   }
   const c = await loadConfig();
-  ensureScheduler();
   const last = messages.at(-1);
   const prompt = last?.role === 'user' ? last.parts.map(p => (p.type === 'text' ? p.text : '')).join('') : '';
   let a;
