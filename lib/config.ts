@@ -1,6 +1,6 @@
 import { promises as fs } from 'fs';
 import path from 'path';
-import os from 'os';
+import { z } from 'zod';
 import type { McpServer } from './mcp';
 import type { Installed } from './plugins';
 
@@ -48,18 +48,59 @@ export type Config = {
   memory?: boolean;                    // long-term memory recall/extraction (default on)
 };
 
+// What GET /api/config sends the client: the config plus the provider catalogs.
+export type Cfg = Config & { catalog: Provider[]; searchCatalog: Provider[] };
+
+const str = z.record(z.string(), z.string());
+const ProviderSchema = z.object({
+  id: z.string().regex(/^[a-z0-9_]+$/), name: z.string(), baseURL: z.string().regex(/^https?:\/\//), keyName: z.string(),
+  keysUrl: z.string().optional(), example: z.string(), local: z.boolean().optional(),
+}).strict();
+const McpSchema = z.union([
+  z.object({ command: z.string().min(1), args: z.array(z.string()).optional(), env: str.optional() }).strict(),
+  z.object({ url: z.string().regex(/^https?:\/\//), headers: str.optional() }).strict(),
+]);
+/** What PUT /api/config accepts: any subset of Config, nothing else. */
+export const ConfigPatch = z.object({
+  keys: z.record(z.string(), z.array(z.string())), custom: z.array(ProviderSchema), model: z.string(), workspace: z.string(),
+  mode: z.enum(['ask', 'auto', 'plan']), effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']), mcpServers: z.record(z.string(), McpSchema),
+  hooks: z.record(z.string(), z.array(z.unknown())), trustedWorkspaces: z.array(z.string()), allowBash: z.array(z.string()),
+  search: z.enum(['auto', 'brave', 'tavily', 'duckduckgo']),
+  contextWindow: z.number().int().min(1000), contextWindows: z.record(z.string(), z.number().int().min(1000)), embeddingModel: z.string(), memory: z.boolean(),
+}).partial().strict();
+/** Fields that let the agent run commands or send keys elsewhere: only the desktop confirm dialog may change them. */
+export const PROTECTED = ['hooks', 'allowBash', 'trustedWorkspaces', 'mcpServers', 'custom'] as const;
+
 export const DATA = process.env.OPENCLAUDE_DATA || path.join(process.cwd(), 'data');
 const FILE = path.join(DATA, 'config.json');
-const DEFAULTS: Config = { keys: {}, custom: [], model: 'open_router/openrouter/free', workspace: os.homedir(), mode: 'ask', effort: 'medium', mcpServers: {}, hooks: {}, trustedWorkspaces: [], allowBash: [], search: 'auto', plugins: {},
+const DEFAULTS: Config = { keys: {}, custom: [], model: 'open_router/openrouter/free', workspace: '', mode: 'ask', effort: 'medium', mcpServers: {}, hooks: {}, trustedWorkspaces: [], allowBash: [], search: 'auto', plugins: {},
   marketplaces: { 'anthropic-agent-skills': { source: 'anthropics/skills' }, 'claude-plugins-official': { source: 'anthropics/claude-plugins-official' } } };
 
+// API keys are stored as "enc:<base64>" when the Electron main process provides safeStorage (electron/main.js).
+// ponytail: outside Electron (next dev, tests) keys stay plaintext; an enc: key there is kept as-is, unusable but not lost.
+type KeyCrypto = { enc(s: string): string; dec(b64: string): string };
+const keyCrypto = () => (globalThis as { __ocCrypto?: KeyCrypto }).__ocCrypto;
+const ENC = 'enc:';
+const mapKeys = (keys: Config['keys'], f: (k: string) => string) => Object.fromEntries(Object.entries(keys ?? {}).map(([p, ks]) => [p, ks.map(f)]));
+const decrypt = (k: string) => {
+  const kc = keyCrypto();
+  if (!k.startsWith(ENC) || !kc) return k;
+  try { return kc.dec(k.slice(ENC.length)); } catch { return k; }
+};
+
 export async function loadConfig(): Promise<Config> {
-  try { return { ...DEFAULTS, ...JSON.parse(await fs.readFile(FILE, 'utf8')) }; } catch { return { ...DEFAULTS }; }
+  let raw: Partial<Config>;
+  try { raw = JSON.parse(await fs.readFile(FILE, 'utf8')); } catch { return { ...DEFAULTS }; }
+  const c: Config = { ...DEFAULTS, ...raw, keys: mapKeys(raw.keys ?? {}, decrypt) };
+  if (keyCrypto() && Object.values(raw.keys ?? {}).flat().some(k => !k.startsWith(ENC))) await saveConfig(c); // migrate plaintext keys
+  return c;
 }
 
 export async function saveConfig(c: Config) {
+  const kc = keyCrypto();
+  const keys = kc ? mapKeys(c.keys, k => (k.startsWith(ENC) ? k : ENC + kc.enc(k))) : c.keys;
   await fs.mkdir(DATA, { recursive: true });
-  await fs.writeFile(FILE, JSON.stringify(c, null, 2), { mode: 0o600 });
+  await fs.writeFile(FILE, JSON.stringify({ ...c, keys }, null, 2), { mode: 0o600 });
 }
 
 export const allProviders = (c: Config) => [...PROVIDERS, ...c.custom];

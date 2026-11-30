@@ -31,7 +31,7 @@
     "desktop:build": "next build && electron .",
     "dist": "next build && electron-builder --win",
     "typecheck": "tsc --noEmit",
-    "test": "tsx scripts/check-jail.mjs && tsx scripts/check-chat.ts && tsx scripts/check-context.ts && tsx scripts/check-memory.ts && tsx scripts/selfcheck.ts && tsx scripts/check-plugins.ts"
+    "test": "tsx scripts/check-keys.ts && tsx scripts/check-jail.mjs && tsx scripts/check-config.ts && tsx scripts/check-chat.ts && tsx scripts/check-context.ts && tsx scripts/check-memory.ts && tsx scripts/selfcheck.ts && tsx scripts/check-plugins.ts"
   },
   "dependencies": {
     "@ai-sdk/mcp": "^2.0.105",

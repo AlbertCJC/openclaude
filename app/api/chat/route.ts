@@ -3,7 +3,6 @@ import { createUIMessageStream, createUIMessageStreamResponse, isStepCount, stre
 import { loadConfig, saveConfig, windowFor, type Config } from '@/lib/config';
 import { prepareAgent } from '@/lib/agent';
 import { addUsage, loadChat } from '@/lib/history';
-import { ensureScheduler } from '@/lib/schedule';
 import { fitContext, learnOverhead, OVERFLOW, trimStep, type CtxStats } from '@/lib/context';
 
 export const maxDuration = 300;
@@ -31,7 +30,6 @@ export async function POST(req: Request) {
     USED_APPROVALS.add(p.approval.id);
   }
   let c = await loadConfig();
-  ensureScheduler();
   const last = messages.at(-1);
   const prompt = last?.role === 'user' ? last.parts.map(p => (p.type === 'text' ? p.text : '')).join('') : '';
   let a;
