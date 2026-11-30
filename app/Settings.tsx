@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Cpu, KeyRound, Package, Plug, Search, ShieldCheck, Trash, Webhook, X } from 'lucide-react';
 import type { Cfg, Provider } from '@/lib/config';
 import { EFFORTS } from './Providers';
+import type { ModelGroup } from './api/models/route';
 
 const TABS = [
   { id: 'model', label: 'Model', icon: Cpu },
@@ -14,9 +15,9 @@ const TABS = [
 ] as const;
 export type SettingsTab = typeof TABS[number]['id'];
 
-type Props = { cfg: Cfg; onSave: (c: Partial<Cfg>) => Promise<boolean>; models: string[]; modelErr: string; tab: SettingsTab; setTab: (t: SettingsTab) => void; onClose: () => void };
+type Props = { cfg: Cfg; onSave: (c: Partial<Cfg>) => Promise<boolean>; groups: ModelGroup[]; tab: SettingsTab; setTab: (t: SettingsTab) => void; onClose: () => void };
 
-export function Settings({ cfg, onSave, models, modelErr, tab, setTab, onClose }: Props) {
+export function Settings({ cfg, onSave, groups, tab, setTab, onClose }: Props) {
   return (
     <div className="settings">
       <nav className="settabs" aria-label="Settings sections">
@@ -27,7 +28,7 @@ export function Settings({ cfg, onSave, models, modelErr, tab, setTab, onClose }
       </nav>
       <div className="setbody">
         <button type="button" className="iconbtn ghost setclose" onClick={onClose} aria-label="Close settings" title="Close settings"><X size={18} /></button>
-        {tab === 'model' && <ModelTab cfg={cfg} onSave={onSave} models={models} modelErr={modelErr} />}
+        {tab === 'model' && <ModelTab cfg={cfg} onSave={onSave} groups={groups} />}
         {tab === 'providers' && <ProvidersTab cfg={cfg} onSave={onSave} />}
         {tab === 'mcp' && <JsonTab key="mcp" title="MCP servers" value={cfg.mcpServers}
           hint={<>Same shape as Claude Code&apos;s .mcp.json &quot;mcpServers&quot;: {'{"name": {"command": "npx", "args": [...]}}'} or {'{"name": {"url": "https://…"}}'}</>}
@@ -42,26 +43,28 @@ export function Settings({ cfg, onSave, models, modelErr, tab, setTab, onClose }
   );
 }
 
-function ModelTab({ cfg, onSave, models, modelErr }: { cfg: Cfg; onSave: Props['onSave']; models: string[]; modelErr: string }) {
-  const all = [...cfg.catalog, ...cfg.custom];
+function ModelTab({ cfg, onSave, groups }: { cfg: Cfg; onSave: Props['onSave']; groups: ModelGroup[] }) {
   const providerId = cfg.model.split('/')[0];
   const [model, setModel] = useState(cfg.model);
+  const group = groups.find(g => g.id === providerId);
+  const modelRef = useRef<HTMLInputElement>(null);
   return (
     <section className="setsec">
       <h3>Model</h3>
       <label className="field">Provider
         <select value={providerId} onChange={e => {
-          const m = `${e.target.value}/` + (all.find(p => p.id === e.target.value)?.example.split('/').slice(1).join('/') ?? '');
-          setModel(m); onSave({ model: m });
+          const first = groups.find(g => g.id === e.target.value)?.models[0];
+          if (first) { setModel(first); onSave({ model: first }); } else { setModel(`${e.target.value}/`); modelRef.current?.focus(); }
         }}>
-          {all.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+          {!group && <option value={providerId}>{providerId} (no key)</option>}
+          {groups.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}
         </select>
       </label>
       <label className="field">Model
-        <input list="models" className="mono" value={model} onChange={e => setModel(e.target.value)} onBlur={() => model !== cfg.model && onSave({ model })} />
-        <datalist id="models">{models.map(m => <option key={m} value={m} />)}</datalist>
+        <input ref={modelRef} list="models" className="mono" value={model} onChange={e => setModel(e.target.value)} onBlur={() => /^[^/]+\/.+/.test(model) && model !== cfg.model && onSave({ model })} />
+        <datalist id="models">{group?.models.map(m => <option key={m} value={m} />)}</datalist>
       </label>
-      <span className="muted">{modelErr ? `Model list unavailable: ${modelErr}` : `${models.length} models available`}</span>
+      <span className="muted">{!groups.length ? 'Add an API key in Providers & keys to list models.' : group?.error ? `Model list unavailable: ${group.error}` : `${group?.models.length ?? 0} models available`}</span>
       <label className="field">Reasoning effort
         <select value={cfg.effort} onChange={e => onSave({ effort: e.target.value as Cfg['effort'] })}>
           {Object.entries(EFFORTS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}

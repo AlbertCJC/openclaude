@@ -16,6 +16,7 @@ import { Settings, confirmEnable, type InstalledPlugin, type SettingsTab } from 
 import { Menu, type MenuItem } from './Menu';
 import { ContextMeter } from './ContextMeter';
 import type { CtxStats } from '@/lib/context';
+import type { ModelGroup } from './api/models/route';
 import { COMMANDS, parseCommand, type Command } from '@/lib/commands';
 
 declare global { interface Window { desktop?: { pickFolder: () => Promise<string | null>; confirmConfig: (p: Partial<Cfg>) => Promise<Cfg | null> } } }
@@ -78,8 +79,7 @@ export default function Page() {
     const k = (e: KeyboardEvent) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setCollapsed(false); setTimeout(() => searchRef.current?.focus()); } };
     window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k);
   }, []);
-  const [models, setModels] = useState<string[]>([]);
-  const [modelErr, setModelErr] = useState('');
+  const [modelGroups, setModelGroups] = useState<ModelGroup[] | null>(null); // models from providers with a key (or a running local server)
   useEffect(() => { fetch('/api/config').then(r => r.json()).then(setCfg); }, []);
   /** Saves a config patch; false when cancelled or rejected (the reason is shown). */
   const save = async (p: Partial<Cfg>): Promise<boolean> => {
@@ -109,10 +109,13 @@ export default function Page() {
   };
   const providerId = cfg?.model.split('/')[0] ?? '';
   const keyCount = cfg?.keys[providerId]?.length ?? 0;
+  // Refetch when a key or custom provider is added or removed.
+  const keySig = cfg ? [...Object.entries(cfg.keys).filter(([, ks]) => ks.length).map(([p, ks]) => `${p}:${ks.length}`), ...cfg.custom.map(p => `${p.id}@${p.baseURL}`)].sort().join() : null;
   useEffect(() => {
-    if (!providerId) return;
-    fetch(`/api/models?provider=${encodeURIComponent(providerId)}`).then(r => r.json()).then(d => { setModels(d.models); setModelErr(d.error ?? ''); });
-  }, [providerId, keyCount]);
+    if (keySig === null) return;
+    fetch('/api/models').then(r => r.json()).then(d => setModelGroups(d.groups ?? [])).catch(() => setModelGroups([]));
+  }, [keySig]);
+  const usable = new Set(modelGroups?.map(g => g.id));
 
   const [chatId, setChatId] = useState(newId);
   const chatIdRef = useRef(chatId);
@@ -291,18 +294,27 @@ export default function Page() {
   const folderName = lastSeg(cfg?.workspace);
   const needsKey = !!cfg && keyCount === 0 && !all.find(p => p.id === providerId)?.local;
   const modelItems: MenuItem[] = !cfg ? [] : [
-    ...[cfg.model, ...recent.filter(m => m !== cfg.model)].slice(0, 4).map((m, i) => ({ label: shortModel(m), checked: m === cfg.model, num: i + 1, onSelect: () => { setPop(null); pickModel(m); } })),
+    ...[cfg.model, ...recent.filter(m => m !== cfg.model && (!modelGroups || usable.has(m.split('/')[0])))].slice(0, 4).map((m, i) => ({ label: shortModel(m), checked: m === cfg.model, num: i + 1, onSelect: () => { setPop(null); pickModel(m); } })),
     { sep: true },
     { label: 'Effort', right: EFFORTS[cfg.effort] ?? cfg.effort, sub: (Object.keys(EFFORTS) as Effort[]).map(x => ({ label: EFFORTS[x], checked: x === cfg.effort, onSelect: () => { setPop(null); save({ effort: x }); } })) },
     { label: 'More models', sub: <>
       <input placeholder="Filter models" aria-label="Filter models" value={modelQ} onChange={e => setModelQ(e.target.value)} />
       <div className="dropup-list">
-        {models.filter(m => m.toLowerCase().includes(modelQ.toLowerCase())).map(m => (
-          <button key={m} type="button" role="menuitemradio" aria-checked={m === cfg.model} className="menu-row" onClick={() => { setPop(null); pickModel(m); }}>
-            <span className="menu-text"><span className="ellipsis">{shortModel(m)}</span></span>{m === cfg.model && <Check size={15} className="menu-check" />}
-          </button>
-        ))}
-        {!models.length && <span className="muted pad">{modelErr ? `Model list unavailable: ${modelErr}` : 'No models listed'}</span>}
+        {modelGroups === null && <span className="muted pad">Loading models…</span>}
+        {modelGroups?.length === 0 && <button type="button" className="menu-row" onClick={() => { setPop(null); openSettings('providers'); }}><span className="menu-text">Add an API key in Providers to list models</span></button>}
+        {modelGroups?.map(g => {
+          const ms = g.models.filter(m => m.toLowerCase().includes(modelQ.toLowerCase()));
+          if (modelQ && !ms.length) return null;
+          return <div key={g.id} role="group" aria-label={g.name}>
+            <div className="menu-title">{g.name}{!g.error && ` · ${g.models.length}`}</div>
+            {g.error && <span className="muted pad">Model list unavailable: {g.error}</span>}
+            {ms.map(m => (
+              <button key={m} type="button" role="menuitemradio" aria-checked={m === cfg.model} className="menu-row" onClick={() => { setPop(null); pickModel(m); }}>
+                <span className="menu-text"><span className="ellipsis">{shortModel(m)}</span></span>{m === cfg.model && <Check size={15} className="menu-check" />}
+              </button>
+            ))}
+          </div>;
+        })}
       </div>
       <div className="menu-sep" />
       <button type="button" className="menu-row" onClick={() => { setPop(null); openSettings('model'); }}><span className="menu-icon"><Gear size={15} /></span><span className="menu-text">Provider and model settings</span></button>
@@ -390,7 +402,7 @@ export default function Page() {
       </aside>
 
       <main className="chat">
-        {view === 'settings' && cfg ? <Settings cfg={cfg} onSave={save} models={models} modelErr={modelErr} tab={settingsTab} setTab={setSettingsTab} onClose={() => setView('chat')} />
+        {view === 'settings' && cfg ? <Settings cfg={cfg} onSave={save} groups={modelGroups ?? []} tab={settingsTab} setTab={setSettingsTab} onClose={() => setView('chat')} />
         : view === 'artifacts' ? (
           <div className="msgs">
             <h2>Artifacts in this chat</h2>

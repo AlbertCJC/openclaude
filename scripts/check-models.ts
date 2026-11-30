@@ -1,0 +1,54 @@
+// GET /api/models lists models only from providers that have a key (or a local server that answers). Run: npm test
+import assert from 'assert';
+import fs from 'fs';
+import http from 'http';
+import os from 'os';
+import path from 'path';
+import type { AddressInfo } from 'net';
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-models-'));
+process.env.OPENCLAUDE_DATA = dir; // DATA is read at module load
+
+const hits: string[] = [];
+const server = http.createServer((req, res) => {
+  hits.push(req.url!);
+  if (req.url!.startsWith('/bad/')) { res.writeHead(500); return res.end('nope'); }
+  if (req.url!.startsWith('/good/') && req.headers.authorization !== 'Bearer k1') { res.writeHead(401); return res.end(); }
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ data: [{ id: 'zeta' }, { id: 'models/alpha' }] }));
+});
+
+async function main() {
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const prov = (id: string, local = false) => ({ id, name: id.toUpperCase(), baseURL: `${base}/${id}`, keyName: 'K', example: `${id}/x`, ...(local ? { local } : {}) });
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({
+    workspace: dir, model: 'good/zeta',
+    custom: [prov('good'), prov('bad'), prov('nokey'), prov('lan', true)],
+    keys: { good: ['k1'], bad: ['k2'], nokey: [''] },
+  }));
+  const { GET } = await import('../app/api/models/route');
+  // Ignore the built-in Ollama / LM Studio entries: they appear only if one happens to be running on this machine.
+  const get = async (q = '') => ((await (await GET(new Request(`http://x/api/models${q}`))).json()).groups as { id: string; models: string[]; error?: string }[])
+    .filter(x => !['ollama', 'lmstudio'].includes(x.id));
+
+  let g = await get();
+  assert.deepStrictEqual(g.map(x => x.id), ['good', 'bad', 'lan'], JSON.stringify(g));
+  assert.deepStrictEqual(g[0].models, ['good/alpha', 'good/zeta']);
+  assert(g[1].error?.startsWith('500') && !g[1].models.length, JSON.stringify(g[1]));
+  assert(!hits.some(h => h.startsWith('/nokey/')), 'provider without a key was queried');
+
+  const n = hits.filter(h => h.startsWith('/good/')).length;
+  await get();
+  assert.strictEqual(hits.filter(h => h.startsWith('/good/')).length, n, 'not cached');
+  assert.strictEqual(hits.filter(h => h.startsWith('/bad/')).length, 2, 'failures should not be cached');
+  await get('?refresh=1');
+  assert.strictEqual(hits.filter(h => h.startsWith('/good/')).length, n + 1, 'refresh did not refetch');
+
+  g = await get('?provider=good');
+  assert.deepStrictEqual(g.map(x => x.id), ['good']);
+
+  server.close();
+  console.log('models ok');
+}
+main().then(() => process.exit(0), e => { console.error(e); process.exit(1); });
