@@ -110,8 +110,7 @@ async function createWindow() {
     const runs = [...(p.hooks || []).map(h => `hook  ${h}`), ...(p.mcp || []).map(m => `mcp   ${m}`)];
     const detail = runs.length ? `It will run these commands on your computer:
 
-${runs.join('
-')}` : 'It adds skills and commands only (no hooks or MCP servers).';
+${runs.join('\n')}` : 'It adds skills and commands only (no hooks or MCP servers).';
     // Never truncate what the user approves.
     if (detail.length > 4000) throw new Error('Plugin runs too much to confirm here; set it enabled in config.json in the app data folder instead.');
     const { response } = await dialog.showMessageBox(win, {
