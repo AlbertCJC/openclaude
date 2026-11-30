@@ -2,6 +2,7 @@ import { promises as fs } from 'fs';
 import path from 'path';
 import { z } from 'zod';
 import type { McpServer } from './mcp';
+import type { Installed } from './plugins';
 
 export type Provider = { id: string; name: string; baseURL: string; keyName: string; keysUrl?: string; example: string; local?: boolean };
 
@@ -33,12 +34,18 @@ export type Config = {
   model: string;                       // "<provider-id>/<model-id>"
   workspace: string;
   mode: 'ask' | 'auto' | 'plan';
-  effort: 'low' | 'medium' | 'high';
+  effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   mcpServers: Record<string, McpServer>;
   hooks: Record<string, unknown[]>;    // Claude Code settings.json hook format also accepted
   trustedWorkspaces: string[];         // project .claude/settings.json hooks only run here
   allowBash: string[];                 // command prefixes that skip approval
   search: SearchProvider;              // auto = first keyed provider, then DuckDuckGo
+  plugins: Record<string, Installed>;  // "name@marketplace" -> install dir; enabled = trusted to run its hooks/MCP
+  marketplaces: Record<string, { source: string }>; // owner/repo, https git URL or local folder
+  contextWindow?: number;              // tokens; default for models not in contextWindows
+  contextWindows?: Record<string, number>; // per model; halved automatically when a model rejects a prompt as too long
+  embeddingModel?: string;             // "<provider-id>/<model-id>"; enables vector memory search
+  memory?: boolean;                    // long-term memory recall/extraction (default on)
 };
 
 // What GET /api/config sends the client: the config plus the provider catalogs.
@@ -56,16 +63,18 @@ const McpSchema = z.union([
 /** What PUT /api/config accepts: any subset of Config, nothing else. */
 export const ConfigPatch = z.object({
   keys: z.record(z.string(), z.array(z.string())), custom: z.array(ProviderSchema), model: z.string(), workspace: z.string(),
-  mode: z.enum(['ask', 'auto', 'plan']), effort: z.enum(['low', 'medium', 'high']), mcpServers: z.record(z.string(), McpSchema),
+  mode: z.enum(['ask', 'auto', 'plan']), effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']), mcpServers: z.record(z.string(), McpSchema),
   hooks: z.record(z.string(), z.array(z.unknown())), trustedWorkspaces: z.array(z.string()), allowBash: z.array(z.string()),
   search: z.enum(['auto', 'brave', 'tavily', 'duckduckgo']),
+  contextWindow: z.number().int().min(1000), contextWindows: z.record(z.string(), z.number().int().min(1000)), embeddingModel: z.string(), memory: z.boolean(),
 }).partial().strict();
 /** Fields that let the agent run commands or send keys elsewhere: only the desktop confirm dialog may change them. */
 export const PROTECTED = ['hooks', 'allowBash', 'trustedWorkspaces', 'mcpServers', 'custom'] as const;
 
 export const DATA = process.env.OPENCLAUDE_DATA || path.join(process.cwd(), 'data');
 const FILE = path.join(DATA, 'config.json');
-const DEFAULTS: Config = { keys: {}, custom: [], model: 'open_router/openrouter/free', workspace: '', mode: 'ask', effort: 'medium', mcpServers: {}, hooks: {}, trustedWorkspaces: [], allowBash: [], search: 'auto' };
+const DEFAULTS: Config = { keys: {}, custom: [], model: 'open_router/openrouter/free', workspace: '', mode: 'ask', effort: 'medium', mcpServers: {}, hooks: {}, trustedWorkspaces: [], allowBash: [], search: 'auto', plugins: {},
+  marketplaces: { 'anthropic-agent-skills': { source: 'anthropics/skills' }, 'claude-plugins-official': { source: 'anthropics/claude-plugins-official' } } };
 
 // API keys are stored as "enc:<base64>" when the Electron main process provides safeStorage (electron/main.js).
 // ponytail: outside Electron (next dev, tests) keys stay plaintext; an enc: key there is kept as-is, unusable but not lost.
@@ -102,5 +111,8 @@ export function resolveModel(c: Config, model: string) {
   if (!p) throw new Error(`Unknown provider in model "${model}". Use <provider-id>/<model-id>.`);
   return { provider: p, modelId: model.slice(i + 1), keys: (c.keys[p.id] ?? []).filter(Boolean) };
 }
+
+export const DEFAULT_WINDOW = 32000;
+export const windowFor = (c: Config, model = c.model) => c.contextWindows?.[model] ?? c.contextWindow ?? DEFAULT_WINDOW;
 
 export const mask = (k: string) => (k.length > 8 ? `${k.slice(0, 4)}…${k.slice(-4)}` : '••••');

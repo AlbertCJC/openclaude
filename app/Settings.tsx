@@ -1,20 +1,22 @@
 'use client';
-import { useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Cpu, KeyRound, Plug, Search, ShieldCheck, Trash, Webhook } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ChevronDown, ChevronUp, Cpu, KeyRound, Package, Plug, Search, ShieldCheck, Trash, Webhook, X } from 'lucide-react';
 import type { Cfg, Provider } from '@/lib/config';
+import { EFFORTS } from './Providers';
 
 const TABS = [
   { id: 'model', label: 'Model', icon: Cpu },
   { id: 'providers', label: 'Providers & keys', icon: KeyRound },
+  { id: 'plugins', label: 'Plugins', icon: Package },
   { id: 'mcp', label: 'MCP servers', icon: Plug },
   { id: 'hooks', label: 'Hooks', icon: Webhook },
   { id: 'permissions', label: 'Permissions', icon: ShieldCheck },
 ] as const;
 export type SettingsTab = typeof TABS[number]['id'];
 
-type Props = { cfg: Cfg; onSave: (c: Partial<Cfg>) => Promise<boolean>; models: string[]; modelErr: string; tab: SettingsTab; setTab: (t: SettingsTab) => void };
+type Props = { cfg: Cfg; onSave: (c: Partial<Cfg>) => Promise<boolean>; models: string[]; modelErr: string; tab: SettingsTab; setTab: (t: SettingsTab) => void; onClose: () => void };
 
-export function Settings({ cfg, onSave, models, modelErr, tab, setTab }: Props) {
+export function Settings({ cfg, onSave, models, modelErr, tab, setTab, onClose }: Props) {
   return (
     <div className="settings">
       <nav className="settabs" aria-label="Settings sections">
@@ -24,6 +26,7 @@ export function Settings({ cfg, onSave, models, modelErr, tab, setTab }: Props) 
         ))}
       </nav>
       <div className="setbody">
+        <button type="button" className="iconbtn ghost setclose" onClick={onClose} aria-label="Close settings" title="Close settings"><X size={18} /></button>
         {tab === 'model' && <ModelTab cfg={cfg} onSave={onSave} models={models} modelErr={modelErr} />}
         {tab === 'providers' && <ProvidersTab cfg={cfg} onSave={onSave} />}
         {tab === 'mcp' && <JsonTab key="mcp" title="MCP servers" value={cfg.mcpServers}
@@ -33,6 +36,7 @@ export function Settings({ cfg, onSave, models, modelErr, tab, setTab }: Props) 
           hint="Claude Code settings.json &quot;hooks&quot; format (PreToolUse, PostToolUse, UserPromptSubmit). Commands run on your computer; exit code 2 blocks."
           onSave={v => onSave({ hooks: v as Cfg['hooks'] })} />}
         {tab === 'permissions' && <PermissionsTab cfg={cfg} onSave={onSave} />}
+        {tab === 'plugins' && <PluginsTab />}
       </div>
     </div>
   );
@@ -60,7 +64,7 @@ function ModelTab({ cfg, onSave, models, modelErr }: { cfg: Cfg; onSave: Props['
       <span className="muted">{modelErr ? `Model list unavailable: ${modelErr}` : `${models.length} models available`}</span>
       <label className="field">Reasoning effort
         <select value={cfg.effort} onChange={e => onSave({ effort: e.target.value as Cfg['effort'] })}>
-          {['low', 'medium', 'high'].map(x => <option key={x}>{x}</option>)}
+          {Object.entries(EFFORTS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </select>
       </label>
       <label className="field">Web search
@@ -214,6 +218,86 @@ function PermissionsTab({ cfg, onSave }: { cfg: Cfg; onSave: Props['onSave'] }) 
         <div key={x} className="row listrow"><code style={{ flex: 1 }} className="ellipsis">{x}</code>
           <button className="iconbtn" aria-label={`Untrust ${x}`} onClick={() => onSave({ trustedWorkspaces: trusted.filter(y => y !== x) })}><Trash size={15} /></button></div>
       ))}
+    </section>
+  );
+}
+
+export type InstalledPlugin = { id: string; enabled: boolean; name?: string; version?: string; description?: string; compatible?: boolean; ignored?: string[]; skills?: number; hooks?: string[]; mcp?: string[]; error?: string };
+type Market = { name: string; source?: string; cached?: boolean; error?: string; plugins?: { name: string; description?: string; category?: string; supported: boolean; installed: boolean }[] };
+
+/** Enabling a plugin runs its hooks and MCP servers, so show exactly what will run first. */
+export function confirmEnable(p: InstalledPlugin) {
+  const runs = [...(p.hooks ?? []).map(h => `hook  ${h}`), ...(p.mcp ?? []).map(m => `mcp   ${m}`)];
+  return !runs.length || confirm(`Enable ${p.id}? It will run these commands on your computer:\n\n${runs.join('\n')}`);
+}
+
+function PluginsTab() {
+  const [data, setData] = useState<{ installed: InstalledPlugin[]; marketplaces: Market[] } | null>(null);
+  const [busy, setBusy] = useState('');
+  const [err, setErr] = useState('');
+  const [open, setOpen] = useState<string | null>(null);
+  const [q, setQ] = useState('');
+  const [src, setSrc] = useState('');
+  const load = () => fetch('/api/plugins').then(r => r.json()).then(setData).catch(e => setErr(String(e)));
+  useEffect(() => { load(); }, []);
+  const act = async (label: string, body: Record<string, unknown>) => {
+    setBusy(label); setErr('');
+    const r = await fetch('/api/plugins', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(e => new Response(String(e), { status: 500 }));
+    if (!r.ok) setErr(await r.text());
+    await load(); setBusy('');
+  };
+  const enable = (p: InstalledPlugin) => { if (confirmEnable(p)) act(p.id, { action: 'enable', id: p.id }); };
+  if (!data) return <section className="setsec"><h3>Plugins</h3><span className="muted">{err || 'Loading…'}</span></section>;
+  return (
+    <section className="setsec">
+      <h3>Plugins</h3>
+      <span className="muted">Claude Code plugins: skills, commands, hooks and MCP servers in one package. New plugins install disabled; enabling one lets its hooks and MCP servers run commands on your computer.</span>
+      {err && <div className="errtext">{err}</div>}
+      <b>Installed</b>
+      {data.installed.length === 0 && <span className="muted">(none)</span>}
+      {data.installed.map(p => (
+        <div key={p.id} className="prov provbody">
+          <div className="row">
+            <b style={{ flex: 1 }}>{p.id}{p.version && <span className="muted"> v{p.version}</span>}</b>
+            {p.compatible === false ? <span className="muted">Not compatible</span>
+              : <label className="row"><input type="checkbox" checked={p.enabled} disabled={!!busy} onChange={() => (p.enabled ? act(p.id, { action: 'disable', id: p.id }) : enable(p))} /> Enabled</label>}
+            <button className="iconbtn" aria-label={`Uninstall ${p.id}`} disabled={!!busy} onClick={() => confirm(`Uninstall ${p.id}?`) && act(p.id, { action: 'uninstall', id: p.id })}><Trash size={15} /></button>
+          </div>
+          {p.error ? <span className="errtext">{p.error}</span> : <span className="muted">{p.description} · {p.skills} skill folder(s) · {p.hooks?.length ?? 0} hook(s) · {p.mcp?.length ?? 0} MCP server(s)</span>}
+          {!!p.ignored?.length && <span className="muted">Not supported in OpenClaude (ignored): {p.ignored.join(', ')}</span>}
+        </div>
+      ))}
+      <b style={{ marginTop: 16 }}>Marketplaces</b>
+      <input aria-label="Search plugins" placeholder="Search plugins" value={q} onChange={e => setQ(e.target.value)} />
+      {data.marketplaces.map(m => {
+        const list = (m.plugins ?? []).filter(x => !q || `${x.name} ${x.description} ${x.category}`.toLowerCase().includes(q.toLowerCase()));
+        return (
+          <div key={m.name} className="prov">
+            <button className="provhead" onClick={() => setOpen(open === m.name ? null : m.name)}>
+              {open === m.name ? <ChevronUp size={15} /> : <ChevronDown size={15} />}<b>{m.name}</b>
+              <span className="muted">{m.error ? 'error' : m.cached ? `${m.plugins?.length} plugins` : 'not downloaded'}</span>
+            </button>
+            {open === m.name && (
+              <div className="provbody">
+                <div className="row"><code style={{ flex: 1 }} className="ellipsis">{m.source}</code>
+                  <button disabled={!!busy} onClick={() => act(m.name, { action: 'refresh', marketplace: m.name })}>{busy === m.name ? 'Downloading…' : m.cached ? 'Refresh' : 'Download catalog'}</button></div>
+                {m.error && <span className="errtext">{m.error}</span>}
+                {list.map(x => (
+                  <div key={x.name} className="row listrow">
+                    <span style={{ flex: 1 }}><b>{x.name}</b>{x.category && <span className="muted"> · {x.category}</span>}<br /><span className="muted">{x.description}</span></span>
+                    {x.installed ? <span className="muted">Installed</span> : !x.supported ? <span className="muted">Unsupported source</span>
+                      : <button disabled={!!busy} onClick={() => act(`${m.name}/${x.name}`, { action: 'install', marketplace: m.name, name: x.name })}>{busy === `${m.name}/${x.name}` ? 'Installing…' : 'Install'}</button>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })}
+      <form className="row" onSubmit={e => { e.preventDefault(); const v = src.trim(); if (!v) return; act('add', /^[a-z]:\|^\/|^\./i.test(v) && !v.endsWith('.git') ? { action: 'install-local', path: v } : { action: 'add-marketplace', source: v }); setSrc(''); }}>
+        <input aria-label="Marketplace or plugin folder" placeholder="owner/repo, https git URL, or a local plugin folder" className="mono" style={{ flex: 1 }} value={src} onChange={e => setSrc(e.target.value)} />
+        <button type="submit" disabled={!!busy}>{busy === 'add' ? 'Adding…' : 'Add'}</button>
+      </form>
     </section>
   );
 }

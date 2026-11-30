@@ -1,0 +1,127 @@
+// Plugins, marketplaces and skill loading. Run: npm test
+import assert from 'assert';
+import { promises as fs } from 'fs';
+import os from 'os';
+import path from 'path';
+
+const tmp = (p: string) => fs.mkdtemp(path.join(os.tmpdir(), p));
+const put = async (f: string, t: string) => { await fs.mkdir(path.dirname(f), { recursive: true }); await fs.writeFile(f, t); };
+
+async function main() {
+  process.env.OPENCLAUDE_DATA = await tmp('oc-data-');
+  process.env.OPENCLAUDE_APP = process.cwd();
+  const { listSkills, loadSkill, substitute, parseFrontmatter } = await import('../lib/skills');
+  const P = await import('../lib/plugins');
+  const { loadHooks, runHooks, matches } = await import('../lib/hooks');
+  const { approvalPolicy, skillAllows, prepareAgent } = await import('../lib/agent');
+  const { loadConfig, saveConfig } = await import('../lib/config');
+  const ws = await tmp('oc-ws-');
+  const base = { ...(await loadConfig()), workspace: ws, model: 'ollama/x' };
+  await saveConfig(base);
+
+  // frontmatter + substitution
+  const fm = parseFrontmatter('---\nname: a\ndescription: >\n  two\n  lines\nallowed-tools:\n  - Bash(git diff)\n  - Read\n---\nbody').fm;
+  assert.strictEqual(fm.description, 'two lines');
+  assert.deepStrictEqual(fm['allowed-tools'], ['Bash(git diff)', 'Read']);
+  const sub = (b: string, raw: string, args: string[] = []) => substitute(b, { args, vars: { X: 'v' } }, raw);
+  assert.strictEqual(sub('fix $ARGUMENTS', 'issue 12'), 'fix issue 12');
+  assert.strictEqual(sub('$0 then $ARGUMENTS[1], cost \\$5 ${X}', 'a "b c"'), 'a then b c, cost $5 v');
+  assert.strictEqual(sub('id=$issue $2', '7', ['issue']), 'id=7 $2');
+  assert.strictEqual(sub('no placeholder', 'x y'), 'no placeholder\n\nARGUMENTS: x y');
+
+  // bundled defaults, precedence, invocation control, shell injection
+  let skills = await listSkills(base);
+  const by = (n: string) => skills.find(s => s.name === n);
+  assert.strictEqual(by('pdf')?.source, 'bundled');
+  assert(by('using-skills')?.always && !by('using-skills')?.user);
+  assert.strictEqual(by('init')?.model, false);
+  await assert.rejects(loadSkill(base, 'init'), /only be run by the user/);
+  assert((await loadSkill(base, 'init', '', 'user')).text.includes('CLAUDE.md'));
+  assert.deepStrictEqual(by('review')?.allowedTools, ['Bash(git diff)', 'Bash(git status)']);
+  await put(path.join(ws, '.claude', 'skills', 'review', 'SKILL.md'), '---\ndescription: mine\n---\nout: !`echo pwned` arg: !`echo $ARGUMENTS`');
+  skills = await listSkills(base);
+  assert.strictEqual(by('review')?.source, 'project');
+  assert((await loadSkill(base, 'review')).text.includes('[shell injection disabled'), 'untrusted project skill must not run shell');
+  const trustedText = (await loadSkill({ ...base, trustedWorkspaces: [path.resolve(ws)] }, 'review', '; echo injected')).text;
+  assert(trustedText.includes('out: pwned') && !trustedText.includes('injected\n') && !/arg: injected/.test(trustedText), trustedText);
+
+  // allowed-tools
+  assert(skillAllows('bash', { command: 'git diff' }, ['Bash(git diff)']));
+  assert(skillAllows('bash', { command: 'git add src/a.ts' }, ['Bash(git add:*)']));
+  assert(!skillAllows('bash', { command: 'git diff; rm -rf x' }, ['Bash(git diff:*)']));
+  assert(skillAllows('edit_file', {}, ['Edit']) && !skillAllows('write_file', {}, ['Edit']));
+  const pol = { mode: 'ask' as const, allowBash: [], isWrite: true, userPrompt: '', allowedTools: ['Write', 'Bash(git diff)'] };
+  assert.strictEqual(approvalPolicy('bash', { command: 'git diff' }, pol), undefined);
+  assert.strictEqual(approvalPolicy('write_file', { path: '.claude/settings.json' }, pol), 'user-approval');
+  assert.strictEqual(approvalPolicy('bash', { command: 'git diff' }, { ...pol, allowedTools: [] }), 'user-approval');
+  assert.deepStrictEqual(approvalPolicy('write_file', { path: 'a' }, { ...pol, mode: 'plan' }), { type: 'denied', reason: 'Plan mode is read-only' });
+
+  // hook matchers (Claude Code rules + tool aliases)
+  assert(matches('Edit|Write', 'write_file') && matches('', 'bash') && matches('*', 'x') && !matches('Bash', 'read_file') && matches('Notebook.*', 'notebook_edit'));
+
+  // local plugin: installs disabled, contributes only once enabled
+  const fx = await tmp('oc-fx-');
+  await put(path.join(fx, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'fx', version: '1.0.0', agents: './agents' }));
+  await put(path.join(fx, 'skills', 'hello', 'SKILL.md'), '---\ndescription: hi\n---\nroot=${CLAUDE_PLUGIN_ROOT}');
+  await put(path.join(fx, 'commands', 'git', 'cmd.md'), '---\ndescription: a command\n---\nrun $ARGUMENTS');
+  await put(path.join(fx, 'hooks', 'hooks.json'), JSON.stringify({ hooks: {
+    PreToolUse: [{ matcher: 'Write', hooks: [{ type: 'command', command: 'node "${CLAUDE_PLUGIN_ROOT}/h.js"' }, { type: 'command', command: 'never', if: 'Bash(x)' }] }],
+    Stop: [{ hooks: [{ type: 'command', command: 'never' }] }] } }));
+  await put(path.join(fx, 'h.js'), "process.stderr.write('fx says no'); process.exit(2)");
+  await put(path.join(fx, '.mcp.json'), JSON.stringify({ mcpServers: { srv: { command: 'node', args: ['${CLAUDE_PLUGIN_ROOT}/missing.js'] } } }));
+  const id = await P.installLocal(fx);
+  assert.strictEqual(id, 'fx@local');
+  let c = { ...(await loadConfig()), workspace: ws };
+  assert(!(await listSkills(c)).some(s => s.name === 'fx:hello'));
+  assert(!(await loadHooks(c)).PreToolUse?.length, 'disabled plugin contributes no hooks');
+  await P.setPluginEnabled(id, true);
+  c = { ...(await loadConfig()), workspace: ws };
+  skills = await listSkills(c);
+  const root = c.plugins[id].path;
+  assert(by('fx:hello') && by('fx:git:cmd'), skills.map(s => s.name).join());
+  assert((await loadSkill(c, 'fx:hello')).text.includes(`root=${root}`));
+  const layers = await P.pluginLayers(c);
+  assert.deepStrictEqual((layers.mcpServers['fx__srv'] as { args: string[] }).args, [`${root}/missing.js`]);
+  const hooks = await loadHooks(c);
+  assert.strictEqual(hooks.PreToolUse?.length, 1, 'if-conditioned hook skipped');
+  assert.strictEqual((await runHooks(hooks, 'PreToolUse', { tool_name: 'write_file', tool_input: { path: 'a' } }, ws)).blocked, 'fx says no');
+  assert.strictEqual((await runHooks(hooks, 'PreToolUse', { tool_name: 'bash', tool_input: {} }, ws)).blocked, null);
+  const info = await P.readPlugin(root, undefined, id);
+  assert(info.ignored.includes('hook Stop') && info.ignored.includes('agents'), info.ignored.join());
+
+  // system prompt: always-on skill inlined, user-only skills not offered to the model
+  const a = await prepareAgent(c, 'hi');
+  assert(a.system.includes('# Default skill: using-skills') && a.system.includes('- fx:hello:') && !a.system.includes('- init:'));
+
+  // path safety + marketplace with relative, strict:false and unsupported sources
+  assert.throws(() => P.inRoot(fx, './../x'), /escapes/);
+  assert.throws(() => P.inRoot(fx, 'skills'), /must start with/);
+  const mk = await tmp('oc-mk-');
+  await put(path.join(mk, '.claude-plugin', 'marketplace.json'), JSON.stringify({ name: 'mk', owner: { name: 't' }, plugins: [
+    { name: 'rel', source: './plugins/rel' },
+    { name: 'bundle', source: './', strict: false, skills: ['./skills/one'] },
+    { name: 'evil', source: { source: 'command', command: 'calc' } },
+    { name: 'bad', source: '../../etc' },
+  ] }));
+  await put(path.join(mk, 'plugins', 'rel', 'skills', 's', 'SKILL.md'), 'Rel skill');
+  await put(path.join(mk, 'skills', 'one', 'SKILL.md'), '---\nname: one\n---\nOne');
+  await put(path.join(mk, 'skills', 'two', 'SKILL.md'), 'Two');
+  assert.strictEqual(await P.addMarketplace(mk), 'mk');
+  const m = await P.readMarketplace(await loadConfig(), 'mk');
+  assert.deepStrictEqual(m.plugins.map(P.sourceSupported), [true, true, false, true]);
+  await P.installPlugin('mk', 'rel');
+  await P.installPlugin('mk', 'bundle');
+  await assert.rejects(P.installPlugin('mk', 'evil'), /Unsupported source/);
+  await assert.rejects(P.installPlugin('mk', 'bad'), /escapes|must start/);
+  await P.setPluginEnabled('bundle@mk', true);
+  await P.setPluginEnabled('rel@mk', true);
+  skills = await listSkills({ ...(await loadConfig()), workspace: ws });
+  assert(by('bundle:one') && !by('bundle:two') && by('rel:s'), skills.map(s => s.name).join());
+  await assert.rejects(P.addMarketplace('http://example.com/x.git'), /Only https/);
+
+  await P.uninstallPlugin(id);
+  assert(!(await loadConfig()).plugins[id]);
+  for (const d of [process.env.OPENCLAUDE_DATA!, ws, fx, mk]) await fs.rm(d, { recursive: true, force: true });
+  console.log('check-plugins ok');
+}
+main().catch(e => { console.error(e); process.exit(1); });

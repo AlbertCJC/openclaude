@@ -32,6 +32,7 @@ export async function PUT(req: Request) {
   const body = await req.json().catch(() => null);
   if (!body || typeof body !== 'object' || Array.isArray(body)) return Response.json({ error: 'Expected a JSON object' }, { status: 400 });
   delete body.catalog; delete body.searchCatalog; // echoed back by the client, not stored
+  delete body.plugins; delete body.marketplaces; // change only through /api/plugins (a stale Settings form must not revert them)
   const parsed = ConfigPatch.safeParse(body);
   if (!parsed.success) return Response.json({ error: 'Invalid config', issues: parsed.error.issues }, { status: 400 });
   const next = parsed.data as Partial<Config>;

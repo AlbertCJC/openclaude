@@ -1,19 +1,20 @@
-export type Command = { name: string; args?: string; desc: string; skill?: boolean };
+export type Command = { name: string; args?: string; desc: string; skill?: boolean; source?: string };
 
 export const COMMANDS: Command[] = [
   { name: 'plan', desc: 'Plan mode: read-only, then propose a plan' },
   { name: 'auto', desc: 'Auto-edit mode: edits without asking' },
   { name: 'ask', desc: 'Ask before every edit' },
   { name: 'model', args: '<provider/model>', desc: 'Switch model' },
-  { name: 'effort', args: 'low|medium|high', desc: 'Set reasoning effort' },
+  { name: 'effort', args: 'low|medium|high|xhigh|max', desc: 'Set reasoning effort' },
   { name: 'clear', desc: 'Start a new conversation' },
   { name: 'resume', desc: 'Open a previous conversation' },
   { name: 'rename', args: '<title>', desc: 'Rename this conversation' },
-  { name: 'compact', desc: 'Summarize the conversation to save context' },
+  { name: 'compact', desc: 'Summarize older messages now to free context' },
+  { name: 'context', desc: 'Show how full the context window is' },
+  { name: 'memory', args: '[query | forget <id>]', desc: 'List or search long-term memory' },
   { name: 'cost', desc: 'Tokens used in this conversation' },
-  { name: 'init', desc: 'Create a CLAUDE.md for this workspace' },
-  { name: 'review', desc: 'Review uncommitted changes' },
   { name: 'mcp', desc: 'MCP server status' },
+  { name: 'plugin', desc: 'Installed plugins (manage in Settings → Plugins)' },
   { name: 'tasks', desc: 'Background jobs' },
   { name: 'schedule', desc: 'Scheduled prompts' },
   { name: 'permissions', args: '[add|remove <bash prefix>]', desc: 'Bash commands that skip approval' },
@@ -21,11 +22,20 @@ export const COMMANDS: Command[] = [
   { name: 'help', desc: 'List commands' },
 ];
 
-// Commands that just send a prompt to the model.
+// Server-side prompts. (/init and /review are bundled skills in skills/.)
 export const PROMPTS: Record<string, string> = {
-  init: 'Analyze this workspace (stack, commands, architecture, conventions) and write a concise CLAUDE.md at the workspace root. If one exists, improve it instead of replacing it.',
-  review: 'Review the uncommitted changes (run `git diff` and `git diff --staged`). Report bugs, security issues and simplifications, most severe first, with path:line.',
-  compact: 'Summarize this whole conversation for continuation: the goal, decisions made, files changed, current state and next steps. Be complete but concise. Output only the summary.',
+  // Rolling summary prompt used by lib/context.ts (auto-compaction and /compact).
+  compact: `You maintain the running summary of a long coding-agent conversation so work can continue after older messages are dropped.
+Merge <previous_summary> (if any) with the new <conversation> into ONE updated summary. Keep every still-relevant item from the previous summary; drop only what was superseded.
+Use exactly these markdown sections, terse bullets, no preamble:
+## Goal
+## Decisions
+## Files changed
+## Current state
+## Open TODOs
+## Key facts (paths, ids, commands, URLs, versions)
+## User preferences
+Then a line containing only FACTS: followed by up to 8 durable facts worth remembering in future chats, one per line as "- [fact|decision|preference|todo] text". Write "FACTS:" with nothing after it if there are none.`,
 };
 
 export function parseCommand(text: string, all: Command[] = COMMANDS) {

@@ -6,12 +6,17 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
-  AppWindow, ArrowUp, Bot, Check, ChevronDown, ChevronRight, Circle, CircleDot, Copy, Download, FileText, Folder, Globe, ListTodo, LoaderCircle,
+  AppWindow, ArrowUp, Bot, Check, ChevronDown, ChevronRight, ChevronUp, Circle, CircleDot, Copy, Download, FileText, Folder, Globe, ListTodo, LoaderCircle,
   Mic, MoreHorizontal, PanelLeft, PanelRightClose, Pin, PinOff, Trash2, Plus, Search, Settings as Gear, Square, SquarePen, Terminal, Wrench, X,
+  Paperclip, FolderOpen, SquareSlash, Plug,
 } from 'lucide-react';
+import { EFFORTS, type Effort } from './Providers';
 import type { Cfg } from '@/lib/config';
-import { Settings, type SettingsTab } from './Settings';
-import { COMMANDS, PROMPTS, parseCommand, type Command } from '@/lib/commands';
+import { Settings, confirmEnable, type InstalledPlugin, type SettingsTab } from './Settings';
+import { Menu, type MenuItem } from './Menu';
+import { ContextMeter } from './ContextMeter';
+import type { CtxStats } from '@/lib/context';
+import { COMMANDS, parseCommand, type Command } from '@/lib/commands';
 
 declare global { interface Window { desktop?: { pickFolder: () => Promise<string | null>; confirmConfig: (p: Partial<Cfg>) => Promise<Cfg | null> } } }
 // Changing these needs the desktop app's native confirm (see electron/main.js); keep in sync with lib/config.ts PROTECTED.
@@ -21,10 +26,16 @@ const TOOL_ICON: Record<string, typeof Wrench> = {
   list_files: FileText, read_file: FileText, grep: Search, write_file: FileText, edit_file: FileText,
   bash: Terminal, bash_output: Terminal, kill_job: Terminal, notebook_edit: FileText, diagnostics: Search, skill: Wrench, web_fetch: Globe, web_search: Search, create_artifact: AppWindow, todo_write: ListTodo, task: Bot,
 };
-const MODES = { ask: 'Ask', auto: 'Auto', plan: 'Plan' } as const;
+const MODES = {
+  auto: { label: 'Auto', desc: 'Claude handles permission decisions' },
+  ask: { label: 'Manual', desc: 'Always ask before making changes' },
+  plan: { label: 'Plan', desc: 'Create a plan before making changes' },
+} as const;
+const RECENT_KEY = 'oc_recent_models';
+const shortModel = (m: string) => m.split('/').slice(1).join('/');
+const HISTORY_KEY = 'oc_history';
+const loadHistory = (): string[] => { try { return JSON.parse(localStorage.getItem(HISTORY_KEY) ?? '[]'); } catch { return []; } };
 const NEXT_MODE = { ask: 'auto', auto: 'plan', plan: 'ask' } as const;
-const NEXT_EFFORT = { low: 'medium', medium: 'high', high: 'low' } as const;
-const cap = (s: string) => s[0].toUpperCase() + s.slice(1);
 
 type Artifact = { id: string; title: string; html: string };
 type ChatMeta = { id: string; title: string; updated: number; workspace?: string; pinned?: boolean };
@@ -44,6 +55,24 @@ export default function Page() {
   const toggleGroup = (g: string) => setClosedGroups(l => { const n = l.includes(g) ? l.filter(x => x !== g) : [...l, g]; ls.set('side.closed', JSON.stringify(n)); return n; });
   const [q, setQ] = useState('');
   const [rowMenu, setRowMenu] = useState<string | null>(null);
+  const [pop, setPop] = useState<'mode' | 'model' | 'plus' | 'context' | null>(null);
+  const [recent, setRecent] = useState<string[]>([]);
+  useEffect(() => { try { setRecent(JSON.parse(ls.get(RECENT_KEY) ?? '[]')); } catch { /* bad value: start empty */ } }, []);
+  const [plugins, setPlugins] = useState<InstalledPlugin[] | null>(null);
+  const [pluginsRev, setPluginsRev] = useState(0);
+  const loadPlugins = () => fetch('/api/plugins').then(r => r.json()).then(d => setPlugins(d.installed)).catch(() => setPlugins([]));
+  useEffect(() => { if (pop === 'plus') loadPlugins(); }, [pop]);
+  const [modelQ, setModelQ] = useState('');
+  const popRef = useRef<HTMLDivElement>(null);
+  const hist = useRef({ i: -1, draft: '' });
+  useEffect(() => {
+    if (!pop) return;
+    const close = (e: MouseEvent | KeyboardEvent) => {
+      if (e instanceof KeyboardEvent ? e.key === 'Escape' : !popRef.current?.contains(e.target as Node)) setPop(null);
+    };
+    document.addEventListener('mousedown', close); document.addEventListener('keydown', close);
+    return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', close); };
+  }, [pop]);
   const searchRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     const k = (e: KeyboardEvent) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setCollapsed(false); setTimeout(() => searchRef.current?.focus()); } };
@@ -68,6 +97,16 @@ export default function Page() {
       return true;
     } catch (e) { alert(`Settings not saved: ${(e as Error).message}`); return false; }
   };
+  const pickModel = (m: string) => {
+    const next = [m, ...recent.filter(x => x !== m)].slice(0, 4);
+    setRecent(next); ls.set(RECENT_KEY, JSON.stringify(next));
+    save({ model: m });
+  };
+  const togglePlugin = async (p: InstalledPlugin) => {
+    if (!p.enabled && !confirmEnable(p)) return;
+    await fetch('/api/plugins', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: p.enabled ? 'disable' : 'enable', id: p.id }) });
+    await loadPlugins(); setPluginsRev(n => n + 1);
+  };
   const providerId = cfg?.model.split('/')[0] ?? '';
   const keyCount = cfg?.keys[providerId]?.length ?? 0;
   useEffect(() => {
@@ -84,9 +123,9 @@ export default function Page() {
   const refreshChats = () => fetch('/api/chats').then(r => r.json()).then(setChats).catch(() => {});
   useEffect(() => { refreshChats(); }, []);
   useEffect(() => {
-    fetch('/api/skills').then(r => r.json()).then((l: { name: string; description: string }[]) =>
-      setSkills(l.filter(x => !COMMANDS.some(c => c.name === x.name)).map(x => ({ name: x.name, desc: x.description || 'Skill', skill: true })))).catch(() => {});
-  }, [cfg?.workspace]);
+    fetch('/api/skills').then(r => r.json()).then((l: { name: string; description: string; source: string; argHint?: string }[]) =>
+      setSkills(l.filter(x => !COMMANDS.some(c => c.name === x.name)).map(x => ({ name: x.name, args: x.argHint, desc: x.description || 'Skill', skill: true, source: x.source })))).catch(() => {});
+  }, [cfg?.workspace, pluginsRev]);
   const allCommands = useMemo(() => [...COMMANDS, ...skills], [skills]);
   const transport = useMemo(() => new DefaultChatTransport({ api: '/api/chat', body: () => ({ chatId: chatIdRef.current }) }), []);
   const { messages, setMessages, sendMessage, addToolApprovalResponse, addToolOutput, status, stop, error } = useChat({
@@ -95,10 +134,10 @@ export default function Page() {
   });
   const [input, setInput] = useState('');
   const [note, setNote] = useState('');
-  const [compacting, setCompacting] = useState(false);
   const [menuIdx, setMenuIdx] = useState(0);
   const [listening, setListening] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const taRef = useRef<HTMLTextAreaElement>(null);
   const answer = (toolCallId: string, tool: string, output: string) => addToolOutput({ tool: tool as any, toolCallId, output: output as any });
 
   const artifacts = useMemo(() => {
@@ -139,28 +178,49 @@ export default function Page() {
   };
   const [resumeOpen, setResumeOpen] = useState(false);
   const status_ = (what: string) => fetch(`/api/status?what=${what}&id=${encodeURIComponent(chatId)}`).then(r => r.json());
-  useEffect(() => {
-    // After /compact finishes, keep only the summary.
-    if (!compacting || busy) return;
-    setCompacting(false);
-    const last = messages.at(-1);
-    if (last?.role === 'assistant') setMessages([{ ...last, parts: last.parts.filter(p => p.type === 'text').map(p => ({ ...p, text: `[Summary of earlier conversation]\n${(p as any).text}` })) as any }]);
-  }, [busy, compacting, messages, setMessages]);
+  // Context meter: latest stats the server attached to an assistant message, or a fresh /compact result until the next reply.
+  const ctxFromChat = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) { const s = (messages[i].metadata as { context?: CtxStats } | undefined)?.context; if (s) return s; }
+    return null;
+  }, [messages]);
+  const [ctxOverride, setCtxOverride] = useState<CtxStats | null>(null);
+  useEffect(() => { setCtxOverride(null); }, [ctxFromChat, chatId]);
+  useEffect(() => { if (busy && ctxFromChat?.compactedNow && !ctxFromChat.real) setNote(`Context compacted: ${ctxFromChat.compactedNow} older messages summarized.`); }, [busy, ctxFromChat]);
+  const ctx = ctxOverride ?? ctxFromChat;
+  const compactNow = async () => {
+    setPop(null);
+    if (busy) return setNote('Wait for the reply to finish, then compact.');
+    if (messages.filter(m => m.role === 'user').length < 2) return setNote('Nothing to compact yet.');
+    setNote('Compacting…');
+    const r = await fetch('/api/compact', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chatId, messages }) });
+    if (!r.ok) return setNote(`Compact failed: ${await r.text()}`);
+    const s: CtxStats = await r.json();
+    setCtxOverride(s);
+    setNote(s.compactedNow ? `Context compacted: ${s.compactedNow} older messages summarized. The full transcript is still here.` : 'Nothing to compact yet.');
+  };
+  const showMemory = (arg = '') => {
+    const forget = /^forget\s+(\d+)$/.exec(arg);
+    if (forget) return fetch(`/api/memory?id=${forget[1]}`, { method: 'DELETE' }).then(r => r.json()).then(r => setNote(r.ok ? `Forgot memory #${forget[1]}.` : `No memory #${forget[1]}.`));
+    return fetch(`/api/memory${arg ? `?q=${encodeURIComponent(arg)}` : ''}`).then(r => r.json()).then((l: { id: number; kind: string; text: string }[]) =>
+      setNote(l.length ? `${l.map(m => `#${m.id} [${m.kind}] ${m.text}`).join('\n')}\n\n/memory <query> · /memory forget <id>` : arg ? 'No matching memories.' : 'No memories yet. They are saved from compacted chats, or when you ask me to remember something.'));
+  };
 
   const slashQuery = /^\/\S*$/.test(input) ? input.slice(1) : null;
-  const menu = slashQuery === null ? [] : allCommands.filter(c => c.name.startsWith(slashQuery));
+  const menu = slashQuery === null ? [] : allCommands.filter(c => c.name.startsWith(slashQuery) || !!c.name.split(':')[1]?.startsWith(slashQuery));
 
   const runCommand = (name: string, arg: string) => {
     setNote('');
     if (name === 'plan' || name === 'auto' || name === 'ask') return save({ mode: name });
     if (name === 'model') return arg ? save({ model: arg }) : setNote(`Model: ${cfg?.model}. Usage: /model <provider/model>`);
-    if (name === 'effort') return ['low', 'medium', 'high'].includes(arg) ? save({ effort: arg as Cfg['effort'] }) : setNote('Usage: /effort low|medium|high');
+    if (name === 'effort') return arg in EFFORTS ? save({ effort: arg as Effort }) : setNote(`Usage: /effort ${Object.keys(EFFORTS).join('|')}`);
     if (name === 'clear') return newChat();
     if (name === 'help') return setNote(allCommands.map(c => `/${c.name}${c.args ? ' ' + c.args : ''} — ${c.desc}`).join('\n'));
     if (name === 'resume') { refreshChats(); return setResumeOpen(true); }
     if (name === 'rename') { if (!arg) return setNote('Usage: /rename <title>'); setTitle(arg); if (messages.length) fetch('/api/chats', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: chatId, title: arg, updated: Date.now(), messages }) }).then(refreshChats); return; }
     if (name === 'cost') return status_('cost').then(u => setNote(`This conversation: ${u.input.toLocaleString()} input + ${u.output.toLocaleString()} output tokens.`));
     if (name === 'mcp') return status_('mcp').then(st => setNote(Object.keys(st).length ? Object.entries(st).map(([n, v]) => `${n}: ${v}`).join('\n') : 'No MCP servers. Add them in Settings → MCP servers.'));
+    if (name === 'plugin') return fetch('/api/plugins').then(r => r.json()).then(({ installed }: { installed: { id: string; enabled: boolean; skills?: number; error?: string }[] }) =>
+      setNote(installed.length ? installed.map(p => `${p.enabled ? '●' : '○'} ${p.id}${p.error ? ` — error: ${p.error}` : ` — ${p.skills} skill folder(s)`}`).join('\n') + '\n\nManage in Settings → Plugins.' : 'No plugins. Browse and install them in Settings → Plugins.'));
     if (name === 'tasks') return status_('jobs').then((l: any[]) => setNote(l.length ? l.map(j => `${j.id} [${j.status}] ${j.command}`).join('\n') : 'No background jobs.'));
     if (name === 'schedule') return status_('schedules').then((l: any[]) => setNote(l.length ? l.map(x => `${x.id}  ${x.cron}  ${x.prompt}`).join('\n') + '\n\nAsk me to create or delete schedules.' : 'No schedules. Ask me e.g. "every weekday at 9, summarize git log".'));
     if (name === 'permissions') {
@@ -173,18 +233,39 @@ export default function Page() {
       if (!cfg || !confirm(`Run hooks from ${cfg.workspace}\\.claude\\settings.json? They execute shell commands on your computer.`)) return;
       return save({ trustedWorkspaces: [...new Set([...(cfg.trustedWorkspaces ?? []), cfg.workspace])] }).then(ok => ok && setNote('Workspace trusted: its hooks will run.'));
     }
-    if (name === 'compact') { if (!messages.length) return setNote('Nothing to compact.'); setCompacting(true); }
-    sendMessage({ text: PROMPTS[name] + (arg ? `\n\n${arg}` : '') });
+    if (name === 'compact') return compactNow();
+    if (name === 'context') return ctx ? setPop('context') : setNote('No context usage yet: send a message first.');
+    if (name === 'memory') return showMemory(arg);
+    setNote(`Unknown command /${name}`);
   };
+
+  // The server expands the skill (arguments, !`cmd` output); the turn then gets that skill's allowed-tools.
+  const runSkill = (name: string, arg: string) => fetch('/api/skills', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, args: arg }) })
+    .then(async r => (r.ok ? sendMessage({ text: `/${name}${arg ? ' ' + arg : ''}\n\n${(await r.json()).text}`, metadata: { skill: name } }) : setNote(await r.text())));
 
   const submit = (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!input.trim() || busy) return;
     const cmd = parseCommand(input, allCommands);
-    if (cmd?.skill) sendMessage({ text: `Use the "${cmd.name}" skill.${cmd.arg ? `\n\n${cmd.arg}` : ''}` });
+    if (cmd?.skill) runSkill(cmd.name, cmd.arg);
     else if (cmd) runCommand(cmd.name, cmd.arg);
     else sendMessage({ text: input });
+    const h = loadHistory().filter(x => x !== input);
+    try { localStorage.setItem(HISTORY_KEY, JSON.stringify([...h, input].slice(-50))); } catch { /* private mode: history just won't persist */ }
+    hist.current = { i: -1, draft: '' };
     setInput('');
+  };
+  // Shell-style recall (#50): ↑ on the first line / ↓ on the last line walk sent messages; past the newest restores the draft.
+  const recall = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    const t = e.currentTarget, h = loadHistory(), { i, draft } = hist.current;
+    const up = e.key === 'ArrowUp';
+    if (up ? t.selectionStart > (t.value.indexOf('\n') + 1 || Infinity) - 1 : t.selectionEnd < t.value.lastIndexOf('\n') + 1) return;
+    const next = up ? (i === -1 ? h.length - 1 : i - 1) : (i === -1 ? -1 : i + 1);
+    if (up ? next < 0 || !h.length : i === -1) return;
+    e.preventDefault();
+    if (next >= h.length) { hist.current = { i: -1, draft: '' }; setInput(draft); return; }
+    hist.current = { i: next, draft: i === -1 ? t.value : draft };
+    setInput(h[next]);
   };
   const attach = async (f?: File) => {
     if (!f) return;
@@ -202,12 +283,49 @@ export default function Page() {
     r.start();
   };
   const pickFolder = async () => {
-    const dir = window.desktop ? await window.desktop.pickFolder() : prompt('Workspace folder path', cfg?.workspace);
+    const dir = window.desktop ? await window.desktop.pickFolder()
+      : await fetch('/api/pick-folder', { method: 'POST' }).then(r => r.ok ? r.json().then(j => j.dir) : prompt('Workspace folder path', cfg?.workspace));
     if (dir) save({ workspace: dir });
   };
   const all = cfg ? [...cfg.catalog, ...cfg.custom] : [];
   const folderName = lastSeg(cfg?.workspace);
   const needsKey = !!cfg && keyCount === 0 && !all.find(p => p.id === providerId)?.local;
+  const modelItems: MenuItem[] = !cfg ? [] : [
+    ...[cfg.model, ...recent.filter(m => m !== cfg.model)].slice(0, 4).map((m, i) => ({ label: shortModel(m), checked: m === cfg.model, num: i + 1, onSelect: () => { setPop(null); pickModel(m); } })),
+    { sep: true },
+    { label: 'Effort', right: EFFORTS[cfg.effort] ?? cfg.effort, sub: (Object.keys(EFFORTS) as Effort[]).map(x => ({ label: EFFORTS[x], checked: x === cfg.effort, onSelect: () => { setPop(null); save({ effort: x }); } })) },
+    { label: 'More models', sub: <>
+      <input placeholder="Filter models" aria-label="Filter models" value={modelQ} onChange={e => setModelQ(e.target.value)} />
+      <div className="dropup-list">
+        {models.filter(m => m.toLowerCase().includes(modelQ.toLowerCase())).map(m => (
+          <button key={m} type="button" role="menuitemradio" aria-checked={m === cfg.model} className="menu-row" onClick={() => { setPop(null); pickModel(m); }}>
+            <span className="menu-text"><span className="ellipsis">{shortModel(m)}</span></span>{m === cfg.model && <Check size={15} className="menu-check" />}
+          </button>
+        ))}
+        {!models.length && <span className="muted pad">{modelErr ? `Model list unavailable: ${modelErr}` : 'No models listed'}</span>}
+      </div>
+      <div className="menu-sep" />
+      <button type="button" className="menu-row" onClick={() => { setPop(null); openSettings('model'); }}><span className="menu-icon"><Gear size={15} /></span><span className="menu-text">Provider and model settings</span></button>
+    </> },
+  ];
+  const attention = plugins?.filter(p => !p.enabled && p.compatible !== false && !p.error).length ?? 0;
+  const plusItems: MenuItem[] = [
+    { icon: <Paperclip size={16} />, label: 'Add files', hint: 'Ctrl+U', onSelect: () => { setPop(null); fileRef.current?.click(); } },
+    { icon: <FolderOpen size={16} />, label: 'Open folder', onSelect: () => { setPop(null); pickFolder(); } },
+    { icon: <SquareSlash size={16} />, label: 'Slash commands', onSelect: () => { setPop(null); setInput('/'); taRef.current?.focus(); } },
+    { icon: <Plug size={16} />, label: 'Plugins', right: attention ? `${attention} need attention` : undefined, sub: <>
+      {plugins === null && <span className="muted pad">Loading…</span>}
+      {plugins?.length === 0 && <span className="muted pad">No plugins installed</span>}
+      {plugins?.map(p => (
+        <label key={p.id} className="menu-row" title={p.description}>
+          <span className="menu-text"><span className="ellipsis">{p.id}</span>{(p.compatible === false || p.error) && <span className="menu-desc">{p.error ? 'Failed to load' : 'Not compatible'}</span>}</span>
+          <input type="checkbox" className="menu-switch" aria-label={`Enable ${p.id}`} checked={p.enabled} disabled={p.compatible === false || !!p.error} onChange={() => togglePlugin(p)} />
+        </label>
+      ))}
+      <div className="menu-sep" />
+      <button type="button" className="menu-row" onClick={() => { setPop(null); openSettings('plugins'); }}><span className="menu-icon"><Gear size={15} /></span><span className="menu-text">Manage plugins</span></button>
+    </> },
+  ];
 
   const visible = chats.filter(c => c.title.toLowerCase().includes(q.toLowerCase()));
   const groups = new Map<string, ChatMeta[]>();
@@ -272,7 +390,7 @@ export default function Page() {
       </aside>
 
       <main className="chat">
-        {view === 'settings' && cfg ? <Settings cfg={cfg} onSave={save} models={models} modelErr={modelErr} tab={settingsTab} setTab={setSettingsTab} />
+        {view === 'settings' && cfg ? <Settings cfg={cfg} onSave={save} models={models} modelErr={modelErr} tab={settingsTab} setTab={setSettingsTab} onClose={() => setView('chat')} />
         : view === 'artifacts' ? (
           <div className="msgs">
             <h2>Artifacts in this chat</h2>
@@ -383,13 +501,13 @@ export default function Page() {
               {menu.map((c, j) => (
                 <button type="button" role="option" aria-selected={j === menuIdx % menu.length} key={c.name}
                   className={j === menuIdx % menu.length ? 'on' : ''} onMouseDown={e => { e.preventDefault(); setInput(`/${c.name}${c.args ? ' ' : ''}`); }}>
-                  <b>/{c.name}</b>{c.args && <span className="muted"> {c.args}</span>}<span className="muted desc">{c.desc}</span>
+                  <b>/{c.name}</b>{c.args && <span className="muted"> {c.args}</span>}<span className="muted desc">{c.source && c.source !== 'user' && `${c.source} · `}{c.desc.length > 140 ? c.desc.slice(0, 140) + '…' : c.desc}</span>
                 </button>
               ))}
             </div>
           )}
           <div className="box">
-            <textarea aria-label="Message" value={input} onChange={e => { setInput(e.target.value); setMenuIdx(0); }} placeholder="Describe a task or ask a question" rows={1}
+            <textarea ref={taRef} aria-label="Message" value={input} onChange={e => { setInput(e.target.value); setMenuIdx(0); hist.current.i = -1; }} placeholder="Describe a task or ask a question" rows={1}
               onKeyDown={e => {
                 if (menu.length) {
                   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setMenuIdx(n => (n + (e.key === 'ArrowDown' ? 1 : menu.length - 1)) % menu.length); return; }
@@ -397,10 +515,16 @@ export default function Page() {
                   if (e.key === 'Tab' || (e.key === 'Enter' && input !== `/${c.name}`)) { e.preventDefault(); setInput(`/${c.name}${c.args ? ' ' : ''}`); return; }
                   if (e.key === 'Escape') { setInput(''); return; }
                 }
+                if (e.ctrlKey && e.key.toLowerCase() === 'u') { e.preventDefault(); fileRef.current?.click(); return; }
+                if (e.shiftKey && e.key === 'Tab' && cfg) { e.preventDefault(); save({ mode: NEXT_MODE[cfg.mode] }); return; }
+                if (e.key === 'ArrowUp' || e.key === 'ArrowDown') return recall(e);
                 if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
               }} />
             <div className="row">
-              <button type="button" className="iconbtn ghost" aria-label="Attach file" onClick={() => fileRef.current?.click()}><Plus size={18} /></button>
+              <div className="popwrap" ref={pop === 'plus' ? popRef : undefined}>
+                <button type="button" className="iconbtn ghost" aria-label="Add" aria-haspopup="menu" aria-expanded={pop === 'plus'} onClick={() => setPop(pop === 'plus' ? null : 'plus')}><Plus size={18} /></button>
+                {pop === 'plus' && <Menu side="right" label="Add" items={plusItems} />}
+              </div>
               <input ref={fileRef} type="file" hidden onChange={e => { attach(e.target.files?.[0]); e.target.value = ''; }} />
               <span style={{ flex: 1 }} />
               {SR && <button type="button" className={`iconbtn ghost ${listening ? 'live' : ''}`} aria-label="Dictate" onClick={dictate} disabled={listening}><Mic size={17} /></button>}
@@ -414,11 +538,26 @@ export default function Page() {
               <button type="button" className="chip" onClick={pickFolder} title={cfg.workspace}><Folder size={14} /><span className="ellipsis">{folderName || 'Open folder'}</span></button>
               <span style={{ flex: 1 }} />
               {needsKey && <button type="button" className="chip warn" onClick={() => openSettings('providers')}>Add API key</button>}
-              <button type="button" className="chip" title="Model (opens Settings)" onClick={() => openSettings('model')}><span className="ellipsis">{cfg.model.split('/').at(-1)}</span></button>
-              <button type="button" className="chip" title="Reasoning effort (click to change)" onClick={() => save({ effort: NEXT_EFFORT[cfg.effort] })}>
-                <span className="muted">{cap(cfg.effort)}</span>
-              </button>
-              <button type="button" className={`chip mode-${cfg.mode}`} title="Permission mode (click to change)" onClick={() => save({ mode: NEXT_MODE[cfg.mode] })}>{MODES[cfg.mode]}</button>
+              {ctx && (
+                <div className="popwrap" ref={pop === 'context' ? popRef : undefined}>
+                  <ContextMeter stats={ctx} model={cfg.model} chatId={chatId} open={pop === 'context'} onToggle={() => setPop(pop === 'context' ? null : 'context')}
+                    onCompact={compactNow} onMemory={() => { setPop(null); showMemory(); }} />
+                </div>
+              )}
+              <div className="popwrap" ref={pop === 'model' ? popRef : undefined}>
+                <button type="button" className="chip" title="Model and effort" aria-haspopup="menu" aria-expanded={pop === 'model'} onClick={() => { setModelQ(''); setPop(pop === 'model' ? null : 'model'); }}>
+                  <span className="ellipsis">{cfg.model.split('/').at(-1)}</span><span className="muted">{EFFORTS[cfg.effort] ?? cfg.effort}</span><ChevronUp size={13} />
+                </button>
+                {pop === 'model' && <Menu label="Model" items={modelItems} />}
+              </div>
+              <div className="popwrap" ref={pop === 'mode' ? popRef : undefined}>
+                <button type="button" className={`chip mode-${cfg.mode}`} title="Permission mode (Shift+Tab to cycle)" aria-haspopup="menu" aria-expanded={pop === 'mode'} onClick={() => setPop(pop === 'mode' ? null : 'mode')}>
+                  {MODES[cfg.mode].label}<ChevronUp size={13} />
+                </button>
+                {pop === 'mode' && <Menu title="Mode" items={(Object.keys(MODES) as (keyof typeof MODES)[]).map((m, i) => ({
+                  label: MODES[m].label, desc: MODES[m].desc, checked: m === cfg.mode, num: i + 1, onSelect: () => { setPop(null); save({ mode: m }); },
+                }))} />}
+              </div>
               <span className="status" aria-label={busy ? 'Working' : 'Idle'}>{busy ? <LoaderCircle size={16} className="spin" /> : <Circle size={14} />}</span>
             </div>
           )}

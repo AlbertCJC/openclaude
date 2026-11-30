@@ -2,7 +2,8 @@ import { promises as fs } from 'fs';
 import path from 'path';
 import { DATA } from './config';
 
-export type Chat = { id: string; title: string; updated: number; messages: unknown[]; usage?: { input: number; output: number }; workspace?: string; pinned?: boolean };
+export type Chat = { id: string; title: string; updated: number; messages: unknown[]; usage?: { input: number; output: number }; workspace?: string; pinned?: boolean;
+  summary?: string; summaryUpTo?: string; summaryAt?: number; overhead?: number }; // rolling compaction state (lib/context.ts)
 const DIR = path.join(DATA, 'chats');
 const file = (id: string) => {
   if (!/^[\w-]+$/.test(id)) throw new Error('Bad chat id');

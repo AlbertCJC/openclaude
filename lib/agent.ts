@@ -6,8 +6,10 @@ import { resolveModel, type Config } from './config';
 import { buildSystem } from './systemPrompt';
 import { getMcp } from './mcp';
 import { listSkills, loadSkill } from './skills';
-import { loadHooks, runHooks } from './hooks';
+import { CC_NAMES, loadHooks, runHooks } from './hooks';
+import { pluginLayers } from './plugins';
 import { addSchedule, deleteSchedule, listSchedules } from './schedule';
+import { addMemory, embedderFor, KINDS, recall, searchMemory } from './memory';
 
 // Multi-key fallback like free-claude-code: try key 1, then key 2… on auth/rate-limit errors.
 function keyFallbackFetch(keys: string[]): typeof fetch {
@@ -28,7 +30,17 @@ export function hostInPrompt(url: string, prompt: string) {
   try { const h = new URL(url).hostname.toLowerCase(); return !!h && prompt.toLowerCase().includes(h); } catch { return false; }
 }
 
-type PolicyCtx = Pick<Config, 'mode' | 'allowBash'> & { isWrite: boolean; userPrompt: string; headless?: boolean };
+/** A skill's `allowed-tools` (Claude Code syntax: Bash, Bash(git add:*), Edit, write_file…) covers this call. */
+export function skillAllows(name: string, input: unknown, rules: string[] = []) {
+  return rules.some(r => {
+    const m = /^([\w-]+)(?:\((.*)\))?$/.exec(r.trim());
+    if (!m || (m[1] !== name && m[1] !== CC_NAMES[name] && !(name === 'edit_file' && m[1] === 'MultiEdit'))) return false;
+    if (m[2] === undefined || m[2] === '*') return true;
+    return name === 'bash' && bashAutoAllowed(String((input as { command?: string })?.command ?? ''), [m[2].replace(/:?\s*\*$/, '').trim()]);
+  });
+}
+
+type PolicyCtx = Pick<Config, 'mode' | 'allowBash'> & { isWrite: boolean; userPrompt: string; headless?: boolean; allowedTools?: string[] };
 /** Approval decision after PreToolUse hooks: undefined = run, 'user-approval' = ask, or denied. */
 export function approvalPolicy(name: string, input: unknown, c: PolicyCtx) {
   // Schedules create unattended persistence: always ask, in every mode (#28).
@@ -41,21 +53,30 @@ export function approvalPolicy(name: string, input: unknown, c: PolicyCtx) {
   if (!c.isWrite) return undefined;
   if (c.mode === 'plan') return { type: 'denied' as const, reason: 'Plan mode is read-only' };
   if (touchesProtected(name, input)) return 'user-approval' as const;
+  if (skillAllows(name, input, c.allowedTools)) return undefined; // turn-scoped; never past plan mode or protected paths
   if (name === 'bash') return bashAutoAllowed(String((input as { command?: string })?.command ?? ''), c.allowBash) ? undefined : 'user-approval' as const;
   return c.mode === 'auto' ? undefined : 'user-approval' as const;
 }
 
+/** The configured chat model (or embedding model) with multi-key fallback. Throws a user-facing Error when keys are missing. */
+export function makeModel(c: Config, spec = c.model) {
+  const { provider, modelId, keys } = resolveModel(c, spec);
+  if (!keys.length && !provider.local) throw new Error(`Add a key for ${provider.name} (${provider.keyName}) in Providers.`);
+  const p = createOpenAICompatible({ name: provider.id, baseURL: provider.baseURL, fetch: keyFallbackFetch(keys) });
+  return { model: p(modelId), provider, embedding: () => p.embeddingModel(modelId) };
+}
+
 /** Everything a chat turn (interactive or scheduled) needs. Throws a user-facing Error on bad config. */
-export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?: boolean } = {}) {
+export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?: boolean; skill?: string } = {}) {
   if (!c.workspace || unsafeWorkspace(c.workspace)) throw new Error('Open a project folder first. Your home folder or a drive root is too broad to work in.');
   setWorkspace(c.workspace);
-  const { provider, modelId, keys } = resolveModel(c, c.model);
-  if (!keys.length && !provider.local) throw new Error(`Add a key for ${provider.name} (${provider.keyName}) in Providers.`);
+  const { model, provider } = makeModel(c);
+  // ponytail: medium = provider default; some providers reject reasoning_effort on non-reasoning models.
+  // OpenAI-compatible APIs top out at 'xhigh' (and many only at 'high'), so max sends xhigh too; per-provider caps if users hit rejections.
+  const providerOptions = c.effort === 'medium' ? {} : { [provider.id]: { reasoningEffort: c.effort === 'max' ? 'xhigh' : c.effort } };
 
-  const model = createOpenAICompatible({ name: provider.id, baseURL: provider.baseURL, fetch: keyFallbackFetch(keys) })(modelId);
-  // ponytail: medium = provider default; some providers reject reasoning_effort on non-reasoning models
-  const providerOptions = c.effort === 'medium' ? {} : { [provider.id]: { reasoningEffort: c.effort } };
-
+  let embedder: ReturnType<typeof embedderFor> | undefined;
+  const embed = () => (embedder ??= embedderFor(c).catch(() => undefined));
   const { list_files, read_file, grep, web_fetch, web_search } = baseTools;
   // Subagent can't ask the user, so it may only fetch hosts the user named (blocks injected exfil URLs).
   const subagentFetch = { ...web_fetch, execute: async (i: { url: string }, o: Parameters<NonNullable<typeof web_fetch.execute>>[1]) => {
@@ -74,8 +95,22 @@ export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?
     }),
     skill: tool({
       description: 'Load a skill (packaged instructions) by name and follow it. Available skills are listed in the system prompt.',
-      inputSchema: z.object({ name: z.string() }),
-      execute: async ({ name }) => loadSkill(c.workspace, name),
+      inputSchema: z.object({ name: z.string(), args: z.string().optional().describe('Arguments for the skill, if any') }),
+      execute: async ({ name, args }) => {
+        const { skill, text } = await loadSkill(c, name, args);
+        allowedTools.push(...skill.allowedTools);
+        return text;
+      },
+    }),
+    memory_save: tool({
+      description: 'Save a durable fact, decision, preference or todo to long-term memory so future chats can recall it. Keep it one self-contained sentence.',
+      inputSchema: z.object({ text: z.string(), kind: z.enum(KINDS).default('fact') }),
+      execute: async ({ text, kind }) => `Saved memory #${await addMemory(text, { kind, workspace: c.workspace, embed: await embed(), embedModel: c.embeddingModel })}`,
+    }),
+    memory_search: tool({
+      description: 'Search long-term memory (facts from earlier chats in this workspace).',
+      inputSchema: z.object({ query: z.string() }),
+      execute: async ({ query }) => (await searchMemory(query, { workspace: c.workspace, embed: await embed(), k: 10 })).map(m => `#${m.id} [${m.kind}] ${m.text}`).join('\n') || 'No matching memories.',
     }),
     schedule_create: tool({
       description: 'Schedule a prompt to run automatically on a 5-field cron (local time). Runs only while OpenClaude is open; each run saves a new chat.',
@@ -94,7 +129,10 @@ export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?
     }),
   };
 
-  const mcp = await getMcp(c.mcpServers ?? {});
+  // Turn-scoped grants from skills' allowed-tools: a user-invoked skill (opts.skill) up front, model-loaded ones as they load.
+  const skills = await listSkills(c);
+  const allowedTools: string[] = [...(skills.find(s => s.name === opts.skill)?.allowedTools ?? [])];
+  const mcp = await getMcp({ ...(await pluginLayers(c)).mcpServers, ...c.mcpServers });
   const hooks = await loadHooks(c);
   const all: ToolSet = { ...baseTools, ...extra, ...mcp.tools };
 
@@ -113,14 +151,23 @@ export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?
   const toolApproval = async ({ toolCall }: { toolCall: { toolName: string; input: unknown } }) => {
     const pre = await runHooks(hooks, 'PreToolUse', { tool_name: toolCall.toolName, tool_input: toolCall.input }, c.workspace);
     if (pre.blocked) return { type: 'denied' as const, reason: pre.blocked };
-    return approvalPolicy(toolCall.toolName, toolCall.input, { ...c, isWrite: isWrite(toolCall.toolName), userPrompt, headless: opts.headless });
+    return approvalPolicy(toolCall.toolName, toolCall.input, { ...c, isWrite: isWrite(toolCall.toolName), userPrompt, headless: opts.headless, allowedTools });
   };
 
   const promptHook = userPrompt ? await runHooks(hooks, 'UserPromptSubmit', { prompt: userPrompt }, c.workspace) : { blocked: null, context: '' };
-  const skills = await listSkills(c.workspace);
   let system = await buildSystem(c);
-  if (skills.length) system += `\n\n# Skills\nWhen a task matches one of these, call the skill tool with its name before acting:\n${skills.map(s => `- ${s.name}: ${s.description}`).join('\n')}`;
+  // ponytail: always-on skills capped at 4 KB total so small free models keep room; make one lazy if it grows.
+  let budget = 4000;
+  for (const s of skills.filter(x => x.always && x.model)) {
+    const { text } = await loadSkill(c, s.name).catch(() => ({ text: '' }));
+    if (text && text.length <= budget) { system += `\n\n# Default skill: ${s.name}\n${text}`; budget -= text.length; }
+  }
+  const listed = skills.filter(s => s.model && !s.always);
+  if (listed.length) system += `\n\n# Skills\nWhen a task matches one of these, call the skill tool with its name (and args) before acting:\n${listed.map(s => `- ${s.name}: ${s.description}`).join('\n')}`;
   if (promptHook.context) system += `\n\n# Hook context\n${promptHook.context}`;
 
-  return { model, providerOptions, tools: all, toolApproval, system, blocked: promptHook.blocked, mcpStatus: mcp.status };
+  const memories = c.memory === false ? '' : await recall(userPrompt, { workspace: c.workspace, embed: await embed() }).catch(() => '');
+  if (memories) system += `\n\n# Relevant memories (from earlier chats; may be outdated)\n${memories}`;
+
+  return { model, providerOptions, tools: all, toolApproval, system, memories, blocked: promptHook.blocked, mcpStatus: mcp.status };
 }

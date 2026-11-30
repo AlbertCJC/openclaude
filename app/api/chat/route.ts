@@ -1,8 +1,9 @@
 import { randomBytes } from 'crypto';
-import { convertToModelMessages, createUIMessageStreamResponse, isStepCount, streamText, toUIMessageStream, type UIMessage } from 'ai';
-import { loadConfig } from '@/lib/config';
+import { createUIMessageStream, createUIMessageStreamResponse, isStepCount, streamText, toUIMessageStream, type LanguageModelUsage, type UIMessage, type UIMessageChunk } from 'ai';
+import { loadConfig, saveConfig, windowFor, type Config } from '@/lib/config';
 import { prepareAgent } from '@/lib/agent';
-import { addUsage } from '@/lib/history';
+import { addUsage, loadChat } from '@/lib/history';
+import { fitContext, learnOverhead, OVERFLOW, trimStep, type CtxStats } from '@/lib/context';
 
 export const maxDuration = 300;
 
@@ -13,6 +14,14 @@ const APPROVAL_SECRET = randomBytes(32);
 // A signature proves we issued the request, not that it is unused: stripping the output and resending would rerun the tool.
 const USED_APPROVALS = new Set<string>(); // ponytail: grows for the process lifetime; ids are tiny
 
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** The model said the prompt was too long: remember a smaller window for it so the next estimate compacts earlier. */
+async function shrinkWindow(c: Config) {
+  const fresh = await loadConfig();
+  await saveConfig({ ...fresh, contextWindows: { ...fresh.contextWindows, [c.model]: Math.max(2000, Math.floor(windowFor(c) / 2)) } });
+}
+
 export async function POST(req: Request) {
   const { messages, chatId: id }: { messages: UIMessage[]; chatId?: string } = await req.json();
   for (const m of messages) for (const p of m.parts as { state?: string; approval?: { id?: string; approved?: boolean } }[]) {
@@ -20,21 +29,71 @@ export async function POST(req: Request) {
     if (USED_APPROVALS.has(p.approval.id)) return new Response('This tool approval was already used.', { status: 400 });
     USED_APPROVALS.add(p.approval.id);
   }
-  const c = await loadConfig();
+  let c = await loadConfig();
   const last = messages.at(-1);
   const prompt = last?.role === 'user' ? last.parts.map(p => (p.type === 'text' ? p.text : '')).join('') : '';
   let a;
-  try { a = await prepareAgent(c, prompt); } catch (e) { return new Response((e as Error).message, { status: 400 }); }
+  const skill = last?.role === 'user' ? (last.metadata as { skill?: string } | undefined)?.skill : undefined; // grants that skill's allowed-tools this turn
+  try { a = await prepareAgent(c, prompt, { skill }); } catch (e) { return new Response((e as Error).message, { status: 400 }); }
   if (a.blocked) return new Response(`Blocked by UserPromptSubmit hook: ${a.blocked}`, { status: 400 });
 
-  const result = streamText({
-    model: a.model, providerOptions: a.providerOptions, system: a.system,
-    messages: await convertToModelMessages(messages),
-    tools: a.tools,
-    stopWhen: isStepCount(20),
-    toolApproval: a.toolApproval,
-    experimental_toolApprovalSecret: APPROVAL_SECRET,
-    onFinish: ({ totalUsage }) => { if (id) addUsage(id, totalUsage.inputTokens ?? 0, totalUsage.outputTokens ?? 0).catch(() => {}); },
-  });
-  return createUIMessageStreamResponse({ stream: toUIMessageStream({ stream: result.stream, onError: e => (e instanceof Error ? e.message : String(e)) }) });
+  const run = async (force: boolean) => {
+    const ctx = await fitContext({ chatId: id, messages, cfg: c, model: a.model, system: a.system, memories: a.memories, toolCount: Object.keys(a.tools).length, force });
+    const overhead = ctx.stats.parts.toolDefs;
+    let lastStep: LanguageModelUsage | undefined;
+    const result = streamText({
+      model: a.model, providerOptions: a.providerOptions,
+      system: ctx.summary ? `${a.system}\n\n# Earlier conversation (summary; older messages were compacted)\n${ctx.summary}` : a.system,
+      messages: ctx.messages,
+      tools: a.tools,
+      stopWhen: isStepCount(20),
+      prepareStep: trimStep(ctx.stats.window, overhead),
+      toolApproval: a.toolApproval,
+      experimental_toolApprovalSecret: APPROVAL_SECRET,
+      onError: ({ error }) => { if (!OVERFLOW.test(errText(error))) console.error(error); }, // overflow is retried below
+      onStepFinish: s => { lastStep = s.usage; },
+      onFinish: ({ totalUsage, steps }) => {
+        if (!id) return;
+        addUsage(id, totalUsage.inputTokens ?? 0, totalUsage.outputTokens ?? 0)
+          .then(() => learnOverhead(id, steps[0]?.usage.inputTokens, ctx.estimateNoOverhead)).catch(() => {});
+      },
+    });
+    // The context meter: an estimate when the reply starts, the provider's real count for the last step when it ends.
+    const meta = (s: CtxStats) => ({ context: s });
+    return toUIMessageStream({ stream: result.stream, onError: errText, messageMetadata: ({ part }) => {
+      if (part.type === 'start') return meta(ctx.stats);
+      if (part.type === 'finish' && lastStep?.inputTokens) {
+        const out = lastStep.outputTokens ?? 0; // the reply itself is context for the next turn
+        return meta({ ...ctx.stats, parts: { ...ctx.stats.parts, messages: ctx.stats.parts.messages + out }, used: lastStep.inputTokens + out, real: true });
+      }
+    } });
+  };
+
+  // An overflow error arrives as the first chunk after start/start-step, before anything reaches the user: shrink, compact, retry once.
+  const stream = createUIMessageStream({ onError: errText, execute: async ({ writer }) => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const reader = (await run(attempt > 0)).getReader();
+      const held: UIMessageChunk[] = [];
+      let live = false, retry = false;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (live) { writer.write(value); continue; }
+        if (value.type === 'error' && attempt === 0 && OVERFLOW.test(value.errorText)) { retry = true; await reader.cancel(); break; }
+        held.push(value);
+        if (value.type !== 'start' && value.type !== 'start-step') { live = true; held.forEach(v => writer.write(v)); held.length = 0; }
+      }
+      if (!retry) { held.forEach(v => writer.write(v)); return; }
+      await shrinkWindow(c);
+      c = await loadConfig();
+    }
+  } });
+  return createUIMessageStreamResponse({ stream });
+}
+
+/** GET /api/chat?id= → the rolling summary, for the context meter's "View summary". */
+export async function GET(req: Request) {
+  const id = new URL(req.url).searchParams.get('id');
+  const chat = id ? await loadChat(id).catch(() => null) : null;
+  return Response.json({ summary: chat?.summary ?? null, summaryAt: chat?.summaryAt ?? null });
 }
