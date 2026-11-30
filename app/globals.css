@@ -41,7 +41,8 @@ button { cursor:pointer; } button:disabled { opacity:.45; cursor:default; }
 .settings { flex:1; display:grid; grid-template-columns:220px minmax(0,1fr); min-height:0; }
 .settabs { padding:24px 12px; border-right:1px solid var(--border); display:flex; flex-direction:column; gap:2px; }
 .settabs h2 { font-family:Georgia, serif; font-weight:400; margin:0 8px 12px; }
-.setbody { overflow:auto; padding:28px max(24px, calc(50% - 360px)); }
+.setclose { position:absolute; top:16px; right:16px; }
+.setbody { position:relative; overflow:auto; padding:28px max(24px, calc(50% - 360px)); }
 .setsec { display:flex; flex-direction:column; gap:10px; max-width:720px; }
 .setsec h3 { margin:0 0 4px; font-size:18px; }
 .field { display:flex; flex-direction:column; gap:4px; font-size:13px; color:var(--muted); }
@@ -144,3 +145,13 @@ a { color:var(--accent); }
 .chatrow .del { width:26px; height:26px; opacity:0; }
 .chatrow:hover .del, .chatrow .del:focus-visible, .chatrow .del[aria-expanded="true"] { opacity:1; }
 .mono { font-family:ui-monospace, Consolas, monospace; font-size:12px; resize:vertical; }
+.popwrap { position:relative; }
+.dropup { position:absolute; bottom:calc(100% + 6px); right:0; z-index:6; width:320px; max-width:calc(100vw - 32px); background:var(--raise); border:1px solid var(--border-strong); border-radius:12px; padding:4px; display:flex; flex-direction:column; box-shadow:0 8px 24px rgba(0,0,0,.25); }
+.dropup.narrow { width:150px; }
+.dropup input { margin:2px 2px 4px; }
+.dropup-list { display:flex; flex-direction:column; max-height:300px; overflow:auto; }
+.dropup button { display:flex; align-items:center; justify-content:space-between; gap:8px; border:0; background:transparent; text-align:left; padding:7px 10px; border-radius:8px; font-size:13px; min-width:0; }
+.dropup button:hover { background:var(--panel); }
+.dropup button.on { color:var(--accent); }
+.dropup button.sep { justify-content:flex-start; border-top:1px solid var(--border); border-radius:0 0 8px 8px; margin-top:4px; color:var(--muted); }
+.dropup .pad { padding:8px 10px; }
