@@ -1,6 +1,5 @@
 import { promises as fs } from 'fs';
 import path from 'path';
-import os from 'os';
 import { z } from 'zod';
 import type { McpServer } from './mcp';
 
@@ -63,7 +62,7 @@ export const PROTECTED = ['hooks', 'allowBash', 'trustedWorkspaces', 'mcpServers
 
 export const DATA = process.env.OPENCLAUDE_DATA || path.join(process.cwd(), 'data');
 const FILE = path.join(DATA, 'config.json');
-const DEFAULTS: Config = { keys: {}, custom: [], model: 'open_router/openrouter/free', workspace: os.homedir(), mode: 'ask', effort: 'medium', mcpServers: {}, hooks: {}, trustedWorkspaces: [], allowBash: [], search: 'auto' };
+const DEFAULTS: Config = { keys: {}, custom: [], model: 'open_router/openrouter/free', workspace: '', mode: 'ask', effort: 'medium', mcpServers: {}, hooks: {}, trustedWorkspaces: [], allowBash: [], search: 'auto' };
 
 // API keys are stored as "enc:<base64>" when the Electron main process provides safeStorage (electron/main.js).
 // ponytail: outside Electron (next dev, tests) keys stay plaintext; an enc: key there is kept as-is, unusable but not lost.

@@ -1,7 +1,7 @@
 import { generateText, isStepCount, tool, type ToolSet } from 'ai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { z } from 'zod';
-import { bashAutoAllowed, setWorkspace, tools as baseTools, touchesProtected, WRITE_TOOLS } from './tools';
+import { bashAutoAllowed, setWorkspace, unsafeWorkspace, tools as baseTools, touchesProtected, WRITE_TOOLS } from './tools';
 import { resolveModel, type Config } from './config';
 import { buildSystem } from './systemPrompt';
 import { getMcp } from './mcp';
@@ -47,6 +47,7 @@ export function approvalPolicy(name: string, input: unknown, c: PolicyCtx) {
 
 /** Everything a chat turn (interactive or scheduled) needs. Throws a user-facing Error on bad config. */
 export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?: boolean } = {}) {
+  if (!c.workspace || unsafeWorkspace(c.workspace)) throw new Error('Open a project folder first. Your home folder or a drive root is too broad to work in.');
   setWorkspace(c.workspace);
   const { provider, modelId, keys } = resolveModel(c, c.model);
   if (!keys.length && !provider.local) throw new Error(`Add a key for ${provider.name} (${provider.keyName}) in Providers.`);
