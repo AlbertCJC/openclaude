@@ -74,7 +74,15 @@ async function main() {
   let c = { ...(await loadConfig()), workspace: ws };
   assert(!(await listSkills(c)).some(s => s.name === 'fx:hello'));
   assert(!(await loadHooks(c)).PreToolUse?.length, 'disabled plugin contributes no hooks');
-  await P.setPluginEnabled(id, true);
+  const { POST } = await import('../app/api/plugins/route');
+  const enableReq = (admin?: string) => POST(new Request('http://127.0.0.1/api/plugins', {
+    method: 'POST', body: JSON.stringify({ action: 'enable', id }), headers: admin ? { 'x-oc-admin': admin } : {} }));
+  process.env.OC_ADMIN = 'a'.repeat(64);
+  assert.strictEqual((await enableReq()).status, 403, 'enable without the desktop admin header');
+  assert.strictEqual((await enableReq('b'.repeat(64))).status, 403, 'enable with a wrong admin header');
+  assert(!(await loadConfig()).plugins[id].enabled);
+  assert.strictEqual((await enableReq(process.env.OC_ADMIN)).status, 200);
+  assert((await loadConfig()).plugins[id].enabled);
   c = { ...(await loadConfig()), workspace: ws };
   skills = await listSkills(c);
   const root = c.plugins[id].path;

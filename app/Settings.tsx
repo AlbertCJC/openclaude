@@ -229,9 +229,10 @@ export type InstalledPlugin = { id: string; enabled: boolean; name?: string; ver
 type Market = { name: string; source?: string; cached?: boolean; error?: string; plugins?: { name: string; description?: string; category?: string; supported: boolean; installed: boolean }[] };
 
 /** Enabling a plugin runs its hooks and MCP servers, so show exactly what will run first. */
-export function confirmEnable(p: InstalledPlugin) {
-  const runs = [...(p.hooks ?? []).map(h => `hook  ${h}`), ...(p.mcp ?? []).map(m => `mcp   ${m}`)];
-  return !runs.length || confirm(`Enable ${p.id}? It will run these commands on your computer:\n\n${runs.join('\n')}`);
+/** Enables a plugin through the desktop app's native confirm; false when cancelled. */
+export async function enablePlugin(id: string): Promise<boolean> {
+  if (!window.desktop?.enablePlugin) throw new Error('Plugins can only be enabled in the OpenClaude desktop app.');
+  return window.desktop.enablePlugin(id);
 }
 
 function PluginsTab() {
@@ -249,7 +250,11 @@ function PluginsTab() {
     if (!r.ok) setErr(await r.text());
     await load(); setBusy('');
   };
-  const enable = (p: InstalledPlugin) => { if (confirmEnable(p)) act(p.id, { action: 'enable', id: p.id }); };
+  const enable = async (p: InstalledPlugin) => {
+    setBusy(p.id); setErr('');
+    await enablePlugin(p.id).catch(e => setErr((e as Error).message));
+    await load(); setBusy('');
+  };
   if (!data) return <section className="setsec"><h3>Plugins</h3><span className="muted">{err || 'Loading…'}</span></section>;
   return (
     <section className="setsec">

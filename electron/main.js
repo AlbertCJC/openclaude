@@ -98,6 +98,32 @@ async function createWindow() {
     if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
     return body;
   });
+  // Enabling a plugin turns on its hooks and MCP servers; what it runs comes from the server, not the page.
+  ipcMain.removeHandler('confirm-plugin');
+  ipcMain.handle('confirm-plugin', async (e, id) => {
+    if (!e.senderFrame || !e.senderFrame.url.startsWith(url + '/')) throw new Error('forbidden');
+    if (typeof id !== 'string') throw new Error('bad id');
+    const headers = { cookie: `oc_token=${TOKEN}`, 'content-type': 'application/json' };
+    const p = (await (await fetch(`${url}/api/plugins`, { headers })).json()).installed.find(x => x.id === id);
+    if (!p) throw new Error(`Not installed: ${id}`);
+    if (p.error) throw new Error(p.error);
+    const runs = [...(p.hooks || []).map(h => `hook  ${h}`), ...(p.mcp || []).map(m => `mcp   ${m}`)];
+    const detail = runs.length ? `It will run these commands on your computer:
+
+${runs.join('
+')}` : 'It adds skills and commands only (no hooks or MCP servers).';
+    // Never truncate what the user approves.
+    if (detail.length > 4000) throw new Error('Plugin runs too much to confirm here; set it enabled in config.json in the app data folder instead.');
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'warning', title: 'Enable plugin', buttons: ['Cancel', 'Enable'], defaultId: 0, cancelId: 0, noLink: true,
+      message: `Enable ${id}?`, detail,
+    });
+    if (response !== 1) return false;
+    headers['x-oc-admin'] = process.env.OC_ADMIN;
+    const r = await fetch(`${url}/api/plugins`, { method: 'POST', headers, body: JSON.stringify({ action: 'enable', id }) });
+    if (!r.ok) throw new Error(await r.text());
+    return true;
+  });
   await win.webContents.session.cookies.set({ url, name: 'oc_token', value: TOKEN, httpOnly: true, sameSite: 'strict' });
   await win.loadURL(url);
 }

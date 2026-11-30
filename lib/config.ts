@@ -1,5 +1,6 @@
 import { promises as fs } from 'fs';
 import path from 'path';
+import { timingSafeEqual } from 'crypto';
 import { z } from 'zod';
 import type { McpServer } from './mcp';
 import type { Installed } from './plugins';
@@ -70,6 +71,13 @@ export const ConfigPatch = z.object({
 }).partial().strict();
 /** Fields that let the agent run commands or send keys elsewhere: only the desktop confirm dialog may change them. */
 export const PROTECTED = ['hooks', 'allowBash', 'trustedWorkspaces', 'mcpServers', 'custom'] as const;
+
+// Electron main sets OC_ADMIN per launch and sends it only after the user approves a native confirm dialog.
+export function isAdmin(req: Request) {
+  const want = Buffer.from(process.env.OC_ADMIN ?? '');
+  const got = Buffer.from(req.headers.get('x-oc-admin') ?? '');
+  return want.length > 0 && got.length === want.length && timingSafeEqual(got, want);
+}
 
 export const DATA = process.env.OPENCLAUDE_DATA || path.join(process.cwd(), 'data');
 const FILE = path.join(DATA, 'config.json');
