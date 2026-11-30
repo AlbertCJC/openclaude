@@ -1,17 +1,18 @@
 # Usage: irm https://raw.githubusercontent.com/AlbertCJC/openclaude/main/install.ps1 | iex
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'  # Invoke-WebRequest is very slow with the progress bar on
 
-if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-  Write-Host 'Node.js 20+ is required. Install it from https://nodejs.org and run this again.' -ForegroundColor Red
-  return
-}
-$major = [int]((node --version).TrimStart('v').Split('.')[0])
-if ($major -lt 20) {
-  Write-Host "Node.js 20+ is required (found $(node --version)). Update from https://nodejs.org" -ForegroundColor Red
-  return
-}
+$release = Invoke-RestMethod 'https://api.github.com/repos/AlbertCJC/openclaude/releases/latest'
+$asset = $release.assets | Where-Object { $_.name -like '*Setup*.exe' } | Select-Object -First 1
+if (-not $asset) { Write-Host "No Windows installer found in $($release.tag_name)." -ForegroundColor Red; return }
 
-npm install -g @albertcjc/openclaude
-if ($LASTEXITCODE -ne 0) { Write-Host 'npm install failed.' -ForegroundColor Red; return }
+$exe = Join-Path $env:TEMP $asset.name
+Write-Host "Downloading OpenClaude $($release.tag_name)..."
+Invoke-WebRequest $asset.browser_download_url -OutFile $exe
 
-Write-Host "`nOpenClaude installed. Start it from cmd with:  openclaude" -ForegroundColor Green
+Write-Host 'Installing...'
+$p = Start-Process $exe -ArgumentList '/S' -Wait -PassThru
+Remove-Item $exe -ErrorAction SilentlyContinue
+if ($p.ExitCode -ne 0) { Write-Host "Installer failed (exit $($p.ExitCode))." -ForegroundColor Red; return }
+
+Write-Host "`nOpenClaude $($release.tag_name) installed. Start it from the Start menu." -ForegroundColor Green

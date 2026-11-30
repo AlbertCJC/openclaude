@@ -6,13 +6,13 @@ A Claude-style assistant that works with any OpenAI-compatible model, including 
 
 ## 1. Install
 
-You need [Node.js 20+](https://nodejs.org). Then run this in **PowerShell**:
+Run this in **PowerShell** (downloads and installs the Windows app from the latest release; no Node.js needed):
 
 ```powershell
 irm https://raw.githubusercontent.com/AlbertCJC/openclaude/main/install.ps1 | iex
 ```
 
-No install? `npx @albertcjc/openclaude` downloads and starts it in one go.
+Prefer npm? With [Node.js 20+](https://nodejs.org): `npm install -g @albertcjc/openclaude`, or `npx @albertcjc/openclaude` to run without installing.
 
 ## 2. Run the web server
 
