@@ -1,6 +1,5 @@
 import { unsafeWorkspace } from '@/lib/tools';
-import { timingSafeEqual } from 'crypto';
-import { loadConfig, saveConfig, mask, ConfigPatch, PROTECTED, PROVIDERS, SEARCH_PROVIDERS, type Config } from '@/lib/config';
+import { loadConfig, saveConfig, mask, ConfigPatch, PROTECTED, isAdmin, PROVIDERS, SEARCH_PROVIDERS, type Config } from '@/lib/config';
 import type { McpServer } from '@/lib/mcp';
 
 type Vals = Record<string, string> | undefined;
@@ -16,13 +15,6 @@ const masked = (c: Config) => ({
   catalog: PROVIDERS,
   searchCatalog: SEARCH_PROVIDERS,
 });
-
-// Electron main sets OC_ADMIN per launch and sends it only after the user approves a native confirm dialog.
-function isAdmin(req: Request) {
-  const want = Buffer.from(process.env.OC_ADMIN ?? '');
-  const got = Buffer.from(req.headers.get('x-oc-admin') ?? '');
-  return want.length > 0 && got.length === want.length && timingSafeEqual(got, want);
-}
 
 export async function GET() {
   return Response.json(masked(await loadConfig()));

@@ -12,13 +12,13 @@ import {
 } from 'lucide-react';
 import { EFFORTS, type Effort } from './Providers';
 import type { Cfg } from '@/lib/config';
-import { Settings, confirmEnable, type InstalledPlugin, type SettingsTab } from './Settings';
+import { Settings, enablePlugin, type InstalledPlugin, type SettingsTab } from './Settings';
 import { Menu, type MenuItem } from './Menu';
 import { ContextMeter } from './ContextMeter';
 import type { CtxStats } from '@/lib/context';
 import { COMMANDS, parseCommand, type Command } from '@/lib/commands';
 
-declare global { interface Window { desktop?: { pickFolder: () => Promise<string | null>; confirmConfig: (p: Partial<Cfg>) => Promise<Cfg | null> } } }
+declare global { interface Window { desktop?: { pickFolder: () => Promise<string | null>; confirmConfig: (p: Partial<Cfg>) => Promise<Cfg | null>; enablePlugin?: (id: string) => Promise<boolean> } } }
 // Changing these needs the desktop app's native confirm (see electron/main.js); keep in sync with lib/config.ts PROTECTED.
 const PROTECTED = ['hooks', 'allowBash', 'trustedWorkspaces', 'mcpServers', 'custom'];
 
@@ -103,8 +103,8 @@ export default function Page() {
     save({ model: m });
   };
   const togglePlugin = async (p: InstalledPlugin) => {
-    if (!p.enabled && !confirmEnable(p)) return;
-    await fetch('/api/plugins', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: p.enabled ? 'disable' : 'enable', id: p.id }) });
+    if (p.enabled) await fetch('/api/plugins', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'disable', id: p.id }) });
+    else if (!(await enablePlugin(p.id).catch(e => { alert(`Plugin not enabled: ${(e as Error).message}`); return false; }))) return;
     await loadPlugins(); setPluginsRev(n => n + 1);
   };
   const providerId = cfg?.model.split('/')[0] ?? '';
