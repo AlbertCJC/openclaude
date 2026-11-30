@@ -221,8 +221,14 @@ function PermissionsTab({ cfg, onSave }: { cfg: Cfg; onSave: Props['onSave'] }) 
   );
 }
 
-type InstalledPlugin = { id: string; enabled: boolean; name?: string; version?: string; description?: string; compatible?: boolean; ignored?: string[]; skills?: number; hooks?: string[]; mcp?: string[]; error?: string };
+export type InstalledPlugin = { id: string; enabled: boolean; name?: string; version?: string; description?: string; compatible?: boolean; ignored?: string[]; skills?: number; hooks?: string[]; mcp?: string[]; error?: string };
 type Market = { name: string; source?: string; cached?: boolean; error?: string; plugins?: { name: string; description?: string; category?: string; supported: boolean; installed: boolean }[] };
+
+/** Enabling a plugin runs its hooks and MCP servers, so show exactly what will run first. */
+export function confirmEnable(p: InstalledPlugin) {
+  const runs = [...(p.hooks ?? []).map(h => `hook  ${h}`), ...(p.mcp ?? []).map(m => `mcp   ${m}`)];
+  return !runs.length || confirm(`Enable ${p.id}? It will run these commands on your computer:\n\n${runs.join('\n')}`);
+}
 
 function PluginsTab() {
   const [data, setData] = useState<{ installed: InstalledPlugin[]; marketplaces: Market[] } | null>(null);
@@ -239,11 +245,7 @@ function PluginsTab() {
     if (!r.ok) setErr(await r.text());
     await load(); setBusy('');
   };
-  const enable = (p: InstalledPlugin) => {
-    const runs = [...(p.hooks ?? []).map(h => `hook  ${h}`), ...(p.mcp ?? []).map(m => `mcp   ${m}`)];
-    if (runs.length && !confirm(`Enable ${p.id}? It will run these commands on your computer:\n\n${runs.join('\n')}`)) return;
-    act(p.id, { action: 'enable', id: p.id });
-  };
+  const enable = (p: InstalledPlugin) => { if (confirmEnable(p)) act(p.id, { action: 'enable', id: p.id }); };
   if (!data) return <section className="setsec"><h3>Plugins</h3><span className="muted">{err || 'Loading…'}</span></section>;
   return (
     <section className="setsec">
