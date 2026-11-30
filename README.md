@@ -22,7 +22,7 @@ In **cmd**:
 openclaude
 ```
 
-It opens in your browser. Keep the window open while you use it; press `Ctrl+C` to stop.
+It opens in your browser and keeps running in the background, so you can close the terminal. An OpenClaude icon in the system tray (you may need to click ^ to see it) has **Open OpenClaude** and **Quit**. Running `openclaude` again reopens the same server. Add `--foreground` to keep it in the terminal instead (`Ctrl+C` stops it).
 Add `--no-open` to only print the link, or run `set PORT=4000` first to pick the port.
 
 ## 3. Add an API key
