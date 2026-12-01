@@ -231,7 +231,7 @@ export default function Page() {
     if (name === 'resume') { refreshChats(); return setResumeOpen(true); }
     if (name === 'rename') { if (!arg) return setNote('Usage: /rename <title>'); setTitle(arg); if (messages.length) fetch('/api/chats', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: chatId, title: arg, updated: Date.now(), messages }) }).then(refreshChats); return; }
     if (name === 'cost') return status_('cost').then(u => setNote(`This conversation: ${u.input.toLocaleString()} input + ${u.output.toLocaleString()} output tokens.`));
-    if (name === 'mcp') return status_('mcp').then(st => setNote(Object.keys(st).length ? Object.entries(st).map(([n, v]) => `${n}: ${v}`).join('\n') : 'No MCP servers. Add them in Settings → MCP servers.'));
+    if (name === 'mcp') return status_('mcp').then(st => setNote(Object.keys(st).length ? Object.entries(st).map(([n, v]: [string, any]) => `${n}: ${v.state}${v.error ? ` — ${v.error}` : ''} (${v.tools.length} tools)`).join('\n') : 'No MCP servers. Add them in Settings → MCP servers.'));
     if (name === 'plugin') return fetch('/api/plugins').then(r => r.json()).then(({ installed }: { installed: { id: string; enabled: boolean; skills?: number; error?: string }[] }) =>
       setNote(installed.length ? installed.map(p => `${p.enabled ? '●' : '○'} ${p.id}${p.error ? ` — error: ${p.error}` : ` — ${p.skills} skill folder(s)`}`).join('\n') + '\n\nManage in Settings → Plugins.' : 'No plugins. Browse and install them in Settings → Plugins.'));
     if (name === 'tasks') return status_('jobs').then((l: any[]) => setNote(l.length ? l.map(j => `${j.id} [${j.status}] ${j.command}`).join('\n') : 'No background jobs.'));
