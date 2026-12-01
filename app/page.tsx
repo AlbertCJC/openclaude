@@ -254,7 +254,11 @@ export default function Page() {
 
   // The server expands the skill (arguments, !`cmd` output); the turn then gets that skill's allowed-tools.
   const runSkill = (name: string, arg: string) => fetch('/api/skills', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, args: arg }) })
-    .then(async r => (r.ok ? sendMessage({ text: `/${name}${arg ? ' ' + arg : ''}\n\n${(await r.json()).text}`, metadata: { skill: name } }) : setNote(await r.text())));
+    .then(async r => {
+      if (!r.ok) return setNote(await r.text());
+      const { text: skillText } = await r.json();
+      return sendMessage({ text: `/${name}${arg ? ' ' + arg : ''}`, metadata: { skill: name, skillText } });
+    });
 
   const submit = (e?: React.FormEvent) => {
     e?.preventDefault();
