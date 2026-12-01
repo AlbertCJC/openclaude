@@ -42,3 +42,8 @@ next-env.d.ts
 /data
 /dist-desktop
 /release
+
+src-tauri/target/
+src-tauri/node.exe
+src-tauri/gen/
+src-tauri/WebView2Loader.dll
