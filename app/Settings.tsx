@@ -1,7 +1,9 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Cpu, KeyRound, Package, Plug, Search, ShieldCheck, Trash, Webhook, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Cpu, KeyRound, Package, Plug, RefreshCw, Search, ShieldCheck, Trash, Webhook, X } from 'lucide-react';
 import type { Cfg, Provider } from '@/lib/config';
+import type { McpServer } from '@/lib/mcp';
+import { MCP_PRESETS } from '@/lib/mcp-presets';
 import { EFFORTS } from './Providers';
 import type { ModelGroup } from './api/models/route';
 
@@ -30,9 +32,7 @@ export function Settings({ cfg, onSave, groups, tab, setTab, onClose }: Props) {
         <button type="button" className="iconbtn ghost setclose" onClick={onClose} aria-label="Close settings" title="Close settings"><X size={18} /></button>
         {tab === 'model' && <ModelTab cfg={cfg} onSave={onSave} groups={groups} />}
         {tab === 'providers' && <ProvidersTab cfg={cfg} onSave={onSave} />}
-        {tab === 'mcp' && <JsonTab key="mcp" title="MCP servers" value={cfg.mcpServers}
-          hint={<>Same shape as Claude Code&apos;s .mcp.json &quot;mcpServers&quot;: {'{"name": {"command": "npx", "args": [...]}}'} or {'{"name": {"url": "https://…"}}'}</>}
-          onSave={v => onSave({ mcpServers: v })} />}
+        {tab === 'mcp' && <McpTab cfg={cfg} onSave={onSave} />}
         {tab === 'hooks' && <JsonTab key="hooks" title="Hooks" value={cfg.hooks}
           hint="Claude Code settings.json &quot;hooks&quot; format (PreToolUse, PostToolUse, UserPromptSubmit). Commands run on your computer; exit code 2 blocks."
           onSave={v => onSave({ hooks: v as Cfg['hooks'] })} />}
@@ -198,6 +198,170 @@ function JsonTab({ title, hint, value, onSave }: { title: string; hint: React.Re
         }}>Save</button>
         {msg && <span className={msg.ok ? 'muted ok' : 'errtext'}>{msg.text}</span>}
       </div>
+    </section>
+  );
+}
+
+function McpTab({ cfg, onSave }: { cfg: Cfg; onSave: Props['onSave'] }) {
+  const [status, setStatus] = useState({} as Record<string, { state: string; error?: string; tools: { name: string; readOnly: boolean }[] }>);
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = useState<Set<string>>(new Set());
+  const [addOpen, setAddOpen] = useState(false);
+  const [form, setForm] = useState({ name: '', transport: 'stdio' as 'stdio' | 'http', preset: '', command: '', args: '', env: '', url: '', headers: '', disabled: false });
+
+  useEffect(() => { refresh(); }, []);
+
+  const refresh = async () => {
+    try { setStatus(await (await fetch('/api/status?what=mcp')).json()); } catch {}
+  };
+
+  const setDisabled = async (name: string, disabled: boolean) => {
+    const s = cfg.mcpServers?.[name];
+    if (!s) return;
+    const next = { ...cfg.mcpServers, [name]: { ...s, disabled } } as Cfg['mcpServers'];
+    const ok = await onSave({ mcpServers: next });
+    if (ok) { setMsg({ ok: true, text: 'Saved' }); refresh(); }
+    else setMsg({ ok: false, text: 'Not saved' });
+  };
+
+  const reconnectOne = async (name: string) => {
+    setBusy(prev => new Set([...prev, name]));
+    try { await fetch(`/api/status?what=mcp&reconnect=${encodeURIComponent(name)}`, { method: 'POST' }); } catch {}
+    setBusy(prev => { const c = new Set(prev); c.delete(name); return c; });
+    refresh();
+  };
+
+  const saveForm = async () => {
+    if (!form.name.trim()) return setMsg({ ok: false, text: 'Name is required' });
+    let server: McpServer;
+    try {
+      if (form.transport === 'stdio') server = { command: form.command, args: JSON.parse(form.args || '[]'), env: JSON.parse(form.env || '{}'), disabled: form.disabled };
+      else server = { url: form.url, headers: JSON.parse(form.headers || '{}'), disabled: form.disabled };
+    } catch { return setMsg({ ok: false, text: 'Invalid JSON in args/env/headers' }); }
+    const next = { ...cfg.mcpServers, [form.name]: server } as Cfg['mcpServers'];
+    const ok = await onSave({ mcpServers: next });
+    if (ok) { setAddOpen(false); setMsg({ ok: true, text: 'Saved' }); refresh(); }
+    else setMsg({ ok: false, text: 'Not saved' });
+  };
+
+  const importClaude = async () => {
+    const found = await (await fetch('/api/config?import=claude')).json();
+    const entries = Object.entries(found ?? {});
+    if (!entries.length) return setMsg({ ok: false, text: 'Nothing to import' });
+    const next = { ...cfg.mcpServers, ...Object.fromEntries(entries) } as Cfg['mcpServers'];
+    const ok = await onSave({ mcpServers: next });
+    if (ok) { setMsg({ ok: true, text: `Imported ${entries.length}` }); refresh(); }
+    else setMsg({ ok: false, text: 'Not saved' });
+  };
+
+  const servers = Object.entries(cfg.mcpServers ?? {});
+  const st = status;
+
+  return (
+    <section className="setsec">
+      <h3>MCP servers</h3>
+      <span className="muted">Toggle to enable/disable a server; Reconnect to retry an errored one. Secret values are masked and never echoed back verbatim.</span>
+      <div className="row">
+        <button className="primary" onClick={() => { setAddOpen(true); setForm({ name: '', transport: 'stdio', preset: '', command: '', args: '', env: '', url: '', headers: '', disabled: false }); }}>Add server</button>
+        <button onClick={importClaude} title="Import servers from ~/.claude.json and ./ .mcp.json" style={{ padding: '4px 8px', fontSize: '12px', border: '1px solid var(--border)', background: 'var(--raise)', borderRadius: '6px', cursor: 'pointer' }}>Import</button>
+        <button className="iconbtn ghost" onClick={refresh} title="Refresh status"><RefreshCw size={14} /></button>
+      </div>
+      {addOpen && (
+        <div className="listrow row" style={{ marginTop: 8, flexDirection: 'column', gap: 8 }}>
+          <label className="field">Name
+            <input className="mono" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} />
+          </label>
+          <label className="field">Transport
+            <select value={form.transport} onChange={e => setForm({ ...form, transport: e.target.value as 'stdio' | 'http' })}>
+              <option value="stdio">stdio (command)</option>
+              <option value="http">http (URL)</option>
+            </select>
+          </label>
+          <label className="field">Preset
+            <select value={form.preset} onChange={e => {
+              const p = MCP_PRESETS.find(x => x.id === e.target.value);
+              if (!p) return;
+              const s = p.server;
+              if ('url' in s) setForm({ ...form, name: p.id, transport: 'http', preset: p.id, url: s.url, headers: JSON.stringify(s.headers ?? {}) });
+              else setForm({ ...form, name: p.id, transport: 'stdio', preset: p.id, command: s.command, args: JSON.stringify(s.args ?? []), env: JSON.stringify(s.env ?? {}) });
+            }}>
+              <option value="">—</option>
+              {MCP_PRESETS.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
+            </select>
+          </label>
+          {form.transport === 'stdio' ? (
+            <>
+              <label className="field">Command
+                <input className="mono" value={form.command} onChange={e => setForm({ ...form, command: e.target.value })} />
+              </label>
+              <label className="field">Args (JSON array)
+                <textarea className="mono" rows={2} value={form.args} onChange={e => setForm({ ...form, args: e.target.value })} />
+              </label>
+              <label className="field">Env (JSON object)
+                <textarea className="mono" rows={2} value={form.env} onChange={e => setForm({ ...form, env: e.target.value })} />
+              </label>
+            </>
+          ) : (
+            <>
+              <label className="field">URL
+                <input className="mono" value={form.url} onChange={e => setForm({ ...form, url: e.target.value })} />
+              </label>
+              <label className="field">Headers (JSON object)
+                <textarea className="mono" rows={2} value={form.headers} onChange={e => setForm({ ...form, headers: e.target.value })} />
+              </label>
+            </>
+          )}
+          <div className="row">
+            <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: '12px', color: 'var(--muted)', whiteSpace: 'nowrap' }}>
+              <input type="checkbox" checked={form.disabled} onChange={e => setForm({ ...form, disabled: e.target.checked })} style={{ accentColor: 'var(--accent)' }} />
+              Start disabled
+            </label>
+          </div>
+          <div className="row">
+            <button className="primary" onClick={saveForm}>Save</button>
+            <button className="iconbtn ghost" onClick={() => setAddOpen(false)}>Cancel</button>
+          </div>
+        </div>
+      )}
+      {servers.length === 0 && !addOpen && <p className="muted">No MCP servers configured.</p>}
+      {servers.map(([name, s]) => {
+        const sts = st[name];
+        const http = 'url' in s;
+        const disabled = !!s.disabled;
+        const state = sts ? (sts.state === 'disabled' ? 'disabled' : sts.state === 'error' ? 'error' : `connected (${sts.tools.length} tools)`) : '—';
+        return (
+          <div key={name} className="listrow row">
+            <div style={{ flex: 1, minWidth: 0, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <span style={{ fontWeight: 600 }}>{name}</span>
+              <span className="chip">{http ? 'http' : 'stdio'}</span>
+              <span className={`status ${sts?.state === 'error' ? 'err' : sts?.state === 'disabled' ? 'muted' : 'ok'}`}>{state}</span>
+              {sts?.error && <span className="muted">{sts.error}</span>}
+            </div>
+            {sts?.tools.length && (
+              <details style={{ marginLeft: 12 }}>
+                <summary style={{ cursor: 'pointer', color: 'var(--muted)', fontSize: '12px' }}>Tools ({sts.tools.length})</summary>
+                <ul style={{ margin: '4px 0 0 18px', fontSize: '12px', color: 'var(--muted)' }}>
+                  {sts.tools.map((t: { name: string; readOnly: boolean }) => <li key={t.name}>{t.name}{t.readOnly ? ' (read-only)' : ''}</li>)}
+                </ul>
+              </details>
+            )}
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: '12px', color: 'var(--muted)', whiteSpace: 'nowrap' }}>
+                <input type="checkbox" checked={disabled} onChange={() => setDisabled(name, !disabled)} style={{ accentColor: 'var(--accent)' }} />
+                {disabled ? 'disabled' : 'enabled'}
+              </label>
+              <button
+                disabled={busy.has(name)}
+                onClick={() => reconnectOne(name)}
+                style={{ padding: '4px 8px', fontSize: '12px', border: '1px solid var(--border)', background: 'var(--raise)', borderRadius: '6px', cursor: busy.has(name) ? 'default' : 'pointer' }}
+              >
+                {busy.has(name) ? <span className="spin" style={{ width: 12, height: 12, display: 'inline-block', verticalAlign: 'middle' }} /> : 'Reconnect'}
+              </button>
+            </div>
+          </div>
+        );
+      })}
+      {msg && <span className={msg.ok ? 'ok' : 'errtext'}>{msg.text}</span>}
     </section>
   );
 }

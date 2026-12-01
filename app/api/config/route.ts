@@ -1,8 +1,21 @@
 import { unsafeWorkspace } from '@/lib/tools';
 import { loadConfig, saveConfig, mask, ConfigPatch, PROTECTED, isAdmin, PROVIDERS, SEARCH_PROVIDERS, type Config } from '@/lib/config';
 import type { McpServer } from '@/lib/mcp';
+import { readFile } from 'fs/promises';
+import * as path from 'path';
+import * as os from 'os';
 
 type Vals = Record<string, string> | undefined;
+
+const readJson = async (file: string): Promise<Record<string, unknown> | null> => {
+  try { return JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>; } catch { return null; };
+};
+const mcpServersFrom = (v: unknown): Record<string, McpServer> | null => {
+  if (!v || typeof v !== 'object') return null;
+  const ms = (v as Record<string, unknown>).mcpServers;
+  if (!ms || typeof ms !== 'object') return null;
+  return ms as Record<string, McpServer>;
+};
 const maskVals = (r: Vals) => r && Object.fromEntries(Object.entries(r).map(([k, v]) => [k, mask(v)]));
 // A masked value sent back means "unchanged": restore the stored one for the same server and key only.
 const unmaskVals = (r: Vals, old: Vals) => r && Object.fromEntries(Object.entries(r).map(([k, v]) => [k, old?.[k] !== undefined && v === mask(old[k]) ? old[k] : v]));
@@ -16,7 +29,21 @@ const masked = (c: Config) => ({
   searchCatalog: SEARCH_PROVIDERS,
 });
 
-export async function GET() {
+export async function GET(req?: Request) {
+  const { searchParams } = new URL(req?.url ?? 'http://localhost/api/config');
+  if (searchParams.get('import') === 'claude') {
+    const found: Record<string, McpServer> = {};
+    const home = path.join(os.homedir(), '.claude.json');
+    const homeServers = mcpServersFrom(await readJson(home));
+    if (homeServers) for (const [k, s] of Object.entries(homeServers)) found[k] = s;
+    const cfg = await loadConfig();
+    if (cfg.workspace) {
+      const wsServers = mcpServersFrom(await readJson(path.join(cfg.workspace, '.mcp.json')));
+      if (wsServers) for (const [k, s] of Object.entries(wsServers)) found[k] = s;
+    }
+    for (const k of Object.keys(cfg.mcpServers ?? {})) delete found[k];
+    return Response.json(found);
+  }
   return Response.json(masked(await loadConfig()));
 }
 
