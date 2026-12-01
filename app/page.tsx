@@ -1,13 +1,13 @@
 'use client';
 /* eslint-disable @typescript-eslint/no-explicit-any -- tool parts are a dynamic union across MCP/custom tools */
 import { useChat } from '@ai-sdk/react';
-import { DefaultChatTransport, lastAssistantMessageIsCompleteWithApprovalResponses, lastAssistantMessageIsCompleteWithToolCalls } from 'ai';
+import { type FileUIPart, DefaultChatTransport, lastAssistantMessageIsCompleteWithApprovalResponses, lastAssistantMessageIsCompleteWithToolCalls } from 'ai';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
   AppWindow, ArrowUp, Bot, Check, ChevronDown, ChevronRight, ChevronUp, Circle, CircleDot, Copy, Download, FileText, Folder, Globe, ListTodo, LoaderCircle,
-  Mic, MoreHorizontal, PanelLeft, PanelRightClose, Pin, PinOff, Trash2, Plus, Search, Settings as Gear, Square, SquarePen, Terminal, Wrench, X,
+  Mic, MoreHorizontal, PanelLeft, PanelRightClose, Plus, Search, Settings as Gear, Square, SquarePen, Terminal, Wrench, X,
   Paperclip, FolderOpen, SquareSlash, Plug,
 } from 'lucide-react';
 import { EFFORTS, type Effort } from './Providers';
@@ -74,6 +74,14 @@ export default function Page() {
     document.addEventListener('mousedown', close); document.addEventListener('keydown', close);
     return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', close); };
   }, [pop]);
+  useEffect(() => {
+    if (!rowMenu) return;
+    const close = (e: MouseEvent | KeyboardEvent) => {
+      if (e instanceof KeyboardEvent ? e.key === 'Escape' : !(e.target as Element).closest?.('.chatrow')) setRowMenu(null);
+    };
+    document.addEventListener('mousedown', close); document.addEventListener('keydown', close);
+    return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', close); };
+  }, [rowMenu]);
   const searchRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     const k = (e: KeyboardEvent) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setCollapsed(false); setTimeout(() => searchRef.current?.focus()); } };
@@ -140,6 +148,8 @@ export default function Page() {
   const [menuIdx, setMenuIdx] = useState(0);
   const [listening, setListening] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const [files, setFiles] = useState<FileUIPart[]>([]);
+  const [drag, setDrag] = useState(false);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const answer = (toolCallId: string, tool: string, output: string) => addToolOutput({ tool: tool as any, toolCallId, output: output as any });
 
@@ -248,11 +258,11 @@ export default function Page() {
 
   const submit = (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!input.trim() || busy) return;
+    if ((!input.trim() && !files.length) || busy) return;
     const cmd = parseCommand(input, allCommands);
     if (cmd?.skill) runSkill(cmd.name, cmd.arg);
     else if (cmd) runCommand(cmd.name, cmd.arg);
-    else sendMessage({ text: input });
+    else { sendMessage({ text: input, files }); setFiles([]); }
     const h = loadHistory().filter(x => x !== input);
     try { localStorage.setItem(HISTORY_KEY, JSON.stringify([...h, input].slice(-50))); } catch { /* private mode: history just won't persist */ }
     hist.current = { i: -1, draft: '' };
@@ -270,10 +280,20 @@ export default function Page() {
     hist.current = { i: next, draft: i === -1 ? t.value : draft };
     setInput(h[next]);
   };
-  const attach = async (f?: File) => {
-    if (!f) return;
-    const text = await f.text();
-    setInput(i => `${i}${i ? '\n\n' : ''}<file name="${f.name}">\n${text}\n</file>`);
+  // Like Claude Code: images/PDFs go to the model as file parts; anything else is saved into the workspace and @-referenced for read_file.
+  const attach = async (list?: FileList | File[] | null) => {
+    for (const f of Array.from(list ?? [])) {
+      if ((f.type.startsWith('image/') || f.type === 'application/pdf') && f.size <= 10 * 1024 * 1024) {
+        const url = await new Promise<string>((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result as string); r.onerror = no; r.readAsDataURL(f); });
+        setFiles(x => [...x, { type: 'file', mediaType: f.type, url, filename: f.name || 'pasted.png' }]);
+        continue;
+      }
+      const body = new FormData(); body.append('file', f);
+      const r = await fetch('/api/upload', { method: 'POST', body });
+      if (!r.ok) { setNote(await r.text()); continue; }
+      const { path } = await r.json();
+      setInput(i => `${i}${i && !i.endsWith(' ') ? ' ' : ''}@${path} `);
+    }
   };
   const [SR, setSR] = useState<any>(null);
   useEffect(() => { const w = window as any; setSR(() => w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null); }, []);
@@ -339,6 +359,8 @@ export default function Page() {
     </> },
   ];
 
+  const todos = (messages.flatMap(m => m.parts).findLast((p: any) => p.type === 'tool-todo_write' && p.input?.todos) as any)
+    ?.input.todos as { content: string; status: string }[] | undefined;
   const visible = chats.filter(c => c.title.toLowerCase().includes(q.toLowerCase()));
   const groups = new Map<string, ChatMeta[]>();
   if (folderName) groups.set(folderName, []);
@@ -356,12 +378,31 @@ export default function Page() {
     <div key={c.id} className={`navbtn chatrow ${c.id === chatId && view === 'chat' ? 'active' : ''}`}>
       <button className="chatopen" onClick={() => openChat(c.id)} title={c.title}><span className="ellipsis">{c.title}</span></button>
       <button className="iconbtn ghost del" aria-label={`Options for ${c.title}`} aria-expanded={rowMenu === c.id} onClick={() => setRowMenu(rowMenu === c.id ? null : c.id)}><MoreHorizontal size={15} /></button>
-      {rowMenu === c.id && (
-        <div className="rowmenu" role="menu" onMouseLeave={() => setRowMenu(null)}>
-          <button role="menuitem" onClick={() => { setRowMenu(null); patchChat(c.id, { pinned: !c.pinned }); }}>{c.pinned ? <><PinOff size={14} /> Unpin</> : <><Pin size={14} /> Pin</>}</button>
-          <button role="menuitem" className="err" onClick={() => { setRowMenu(null); delChat(c); }}><Trash2 size={14} /> Delete</button>
-        </div>
-      )}
+      {rowMenu === c.id && (() => {
+        const acts: Record<string, () => void> = {
+          p: () => patchChat(c.id, { pinned: !c.pinned }),
+          r: () => { const t = prompt('Rename chat', c.title)?.trim(); if (t) { patchChat(c.id, { title: t }); if (c.id === chatId) setTitle(t); } },
+          d: () => delChat(c),
+        };
+        const run = (k: string) => { setRowMenu(null); acts[k](); };
+        return (
+          <div className="rowmenu" role="menu" aria-label={`Options for ${c.title}`} ref={el => { el?.querySelector('button')?.focus(); }}
+            onKeyDown={e => {
+              const k = e.key.toLowerCase();
+              if (acts[k]) { e.preventDefault(); run(k); return; }
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                const b = [...e.currentTarget.querySelectorAll('button')], i = b.indexOf(document.activeElement as HTMLButtonElement);
+                b[(i + (e.key === 'ArrowDown' ? 1 : b.length - 1)) % b.length].focus();
+              }
+            }}>
+            <button role="menuitem" onClick={() => run('p')}>{c.pinned ? 'Unpin' : 'Pin'}<kbd>P</kbd></button>
+            <button role="menuitem" onClick={() => run('r')}>Rename<kbd>R</kbd></button>
+            <div className="menu-sep" role="separator" />
+            <button role="menuitem" className="err" onClick={() => run('d')}>Delete<kbd>D</kbd></button>
+          </div>
+        );
+      })()}
     </div>
   );
 
@@ -426,6 +467,9 @@ export default function Page() {
                 if (p.type === 'text') return m.role === 'user'
                   ? <div key={i} className="usertext">{p.text}</div>
                   : <div key={i} className="md"><ReactMarkdown remarkPlugins={[remarkGfm]}>{p.text}</ReactMarkdown></div>;
+                if (p.type === 'file') return p.mediaType?.startsWith('image/')
+                  ? <img key={i} className="attimg" src={p.url} alt={p.filename ?? 'image'} />
+                  : <span key={i} className="att">{p.filename ?? p.mediaType}</span>;
                 if (p.type === 'reasoning') return <details key={i} className="tool"><summary>Thinking</summary><pre>{p.text}</pre></details>;
                 if (!p.type.startsWith('tool-')) return null;
                 const name = p.type.slice(5);
@@ -440,16 +484,7 @@ export default function Page() {
                     </div>
                   </div>
                 );
-                if (name === 'todo_write' && p.input?.todos) return (
-                  <div key={i} className="tool todos">
-                    {p.input.todos.map((t: any, j: number) => (
-                      <div key={j} className={`todo ${t.status}`}>
-                        {t.status === 'completed' ? <Check size={14} className="ok" /> : t.status === 'in_progress' ? <CircleDot size={14} /> : <Circle size={14} />}
-                        <span>{t.content}</span>
-                      </div>
-                    ))}
-                  </div>
-                );
+                if (name === 'todo_write' && p.input?.todos) return <div key={i} className="tool toolrow"><ListTodo size={15} />Updated tasks</div>;
                 if ((name === 'ask_user' || name === 'exit_plan_mode') && p.state === 'input-available') {
                   const opts: string[] = name === 'ask_user' ? p.input?.options ?? [] : ['Approve and start', 'Keep planning'];
                   return (
@@ -495,6 +530,17 @@ export default function Page() {
         </div>
 
         <form onSubmit={submit} className="composer">
+          {todos && (
+            <details className="todos dock" open>
+              <summary>Tasks · {todos.filter(t => t.status === 'completed').length} of {todos.length} done</summary>
+              {todos.map((t, j) => (
+                <div key={j} className={`todo ${t.status}`}>
+                  {t.status === 'completed' ? <Check size={14} className="ok" /> : t.status === 'in_progress' ? <CircleDot size={14} /> : <Circle size={14} />}
+                  <span>{t.content}</span>
+                </div>
+              ))}
+            </details>
+          )}
           {note && <pre className="note">{note}<button type="button" className="iconbtn" aria-label="Dismiss" onClick={() => setNote('')}><X size={14} /></button></pre>}
           {resumeOpen && (
             <div className="slashmenu" role="listbox" aria-label="Resume conversation">
@@ -518,8 +564,17 @@ export default function Page() {
               ))}
             </div>
           )}
-          <div className="box">
-            <textarea ref={taRef} aria-label="Message" value={input} onChange={e => { setInput(e.target.value); setMenuIdx(0); hist.current.i = -1; }} placeholder="Describe a task or ask a question" rows={1}
+          <div className={`box${drag ? ' dragover' : ''}`} onDragEnter={e => { e.preventDefault(); setDrag(true); }} onDragOver={e => e.preventDefault()} onDragLeave={e => { e.preventDefault(); setDrag(false); }} onDragEnd={e => { e.preventDefault(); setDrag(false); }} onDrop={e => { e.preventDefault(); setDrag(false); attach(e.dataTransfer.files); }}>
+            {files.length > 0 && <>
+              {files.filter(f => f.mediaType.startsWith('image/')).map((f, j) => (
+                <span key={j} className="attPrev"><img src={f.url} alt={f.filename ?? ''} /><span className="ellipsis">{f.filename}</span><button type="button" className="remove" aria-label={`Remove ${f.filename}`} onClick={() => setFiles(x => x.filter((_, k) => k !== j))}>×</button></span>
+              ))}
+              {files.filter(f => !f.mediaType.startsWith('image/')).length > 0 && <div className="atts">{files.filter(f => !f.mediaType.startsWith('image/')).map((f, j) => (
+                <span key={j} className="att">{f.filename}
+                  <button type="button" aria-label={`Remove ${f.filename}`} onClick={() => setFiles(x => x.filter((_, k) => k !== j))}>×</button></span>
+              ))}</div>}
+            </>}
+            <textarea ref={taRef} onPaste={e => { if (e.clipboardData.files.length) { e.preventDefault(); attach(e.clipboardData.files); } }} aria-label="Message" value={input} onChange={e => { setInput(e.target.value); setMenuIdx(0); hist.current.i = -1; }} placeholder="Describe a task or ask a question" rows={1}
               onKeyDown={e => {
                 if (menu.length) {
                   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setMenuIdx(n => (n + (e.key === 'ArrowDown' ? 1 : menu.length - 1)) % menu.length); return; }
@@ -537,7 +592,7 @@ export default function Page() {
                 <button type="button" className="iconbtn ghost" aria-label="Add" aria-haspopup="menu" aria-expanded={pop === 'plus'} onClick={() => setPop(pop === 'plus' ? null : 'plus')}><Plus size={18} /></button>
                 {pop === 'plus' && <Menu side="right" label="Add" items={plusItems} />}
               </div>
-              <input ref={fileRef} type="file" hidden onChange={e => { attach(e.target.files?.[0]); e.target.value = ''; }} />
+              <input ref={fileRef} type="file" multiple hidden onChange={e => { const t = e.target; attach(t.files).finally(() => { t.value = ''; }); }} />
               <span style={{ flex: 1 }} />
               {SR && <button type="button" className={`iconbtn ghost ${listening ? 'live' : ''}`} aria-label="Dictate" onClick={dictate} disabled={listening}><Mic size={17} /></button>}
               {busy
