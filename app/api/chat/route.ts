@@ -14,7 +14,15 @@ const APPROVAL_SECRET = randomBytes(32);
 // A signature proves we issued the request, not that it is unused: stripping the output and resending would rerun the tool.
 const USED_APPROVALS = new Set<string>(); // ponytail: grows for the process lifetime; ids are tiny
 
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const AUTH_HINT: Record<number, string> = {
+  401: 'API key rejected (401). Check the key for this model\'s provider in Settings → Providers.',
+  402: 'Provider says payment is required (402). Check your credits for this provider.',
+  403: 'Access denied (403). This key may not have access to the selected model.',
+};
+const errText = (e: unknown) => {
+  const code = (e as { statusCode?: number })?.statusCode;
+  return (code && AUTH_HINT[code]) || (e instanceof Error ? e.message : String(e));
+};
 
 /** The model said the prompt was too long: remember a smaller window for it so the next estimate compacts earlier. */
 async function shrinkWindow(c: Config) {

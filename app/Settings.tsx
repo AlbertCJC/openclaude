@@ -61,8 +61,14 @@ function ModelTab({ cfg, onSave, groups }: { cfg: Cfg; onSave: Props['onSave']; 
         </select>
       </label>
       <label className="field">Model
-        <input ref={modelRef} list="models" className="mono" value={model} onChange={e => setModel(e.target.value)} onBlur={() => /^[^/]+\/.+/.test(model) && model !== cfg.model && onSave({ model })} />
-        <datalist id="models">{group?.models.map(m => <option key={m} value={m} />)}</datalist>
+        {group?.models.length ? (
+          <select className="mono" value={model} onChange={e => { setModel(e.target.value); onSave({ model: e.target.value }); }}>
+            {!group.models.includes(model) && <option value={model}>{model}</option>}
+            {group.models.map(m => <option key={m} value={m}>{m}</option>)}
+          </select>
+        ) : (
+          <input ref={modelRef} className="mono" value={model} onChange={e => setModel(e.target.value)} onBlur={() => /^[^/]+\/.+/.test(model) && model !== cfg.model && onSave({ model })} />
+        )}
       </label>
       <span className="muted">{!groups.length ? 'Add an API key in Providers & keys to list models.' : group?.error ? `Model list unavailable: ${group.error}` : `${group?.models.length ?? 0} models available`}</span>
       <label className="field">Reasoning effort
