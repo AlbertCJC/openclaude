@@ -262,7 +262,11 @@ export default function Page() {
     const cmd = parseCommand(input, allCommands);
     if (cmd?.skill) runSkill(cmd.name, cmd.arg);
     else if (cmd) runCommand(cmd.name, cmd.arg);
-    else { sendMessage({ text: input, files }); setFiles([]); }
+    else {
+      const refs = files.filter(f => !f.url.startsWith('data:')).map(f => `@${f.url}`).join(' ');
+      sendMessage({ text: refs ? `${input}${input && !input.endsWith(' ') ? ' ' : ''}${refs}` : input, files: files.filter(f => f.url.startsWith('data:')) });
+      setFiles([]);
+    }
     const h = loadHistory().filter(x => x !== input);
     try { localStorage.setItem(HISTORY_KEY, JSON.stringify([...h, input].slice(-50))); } catch { /* private mode: history just won't persist */ }
     hist.current = { i: -1, draft: '' };
@@ -292,7 +296,7 @@ export default function Page() {
       const r = await fetch('/api/upload', { method: 'POST', body });
       if (!r.ok) { setNote(await r.text()); continue; }
       const { path } = await r.json();
-      setInput(i => `${i}${i && !i.endsWith(' ') ? ' ' : ''}@${path} `);
+      setFiles(x => [...x, { type: 'file', mediaType: f.type, url: path, filename: f.name }]);
     }
   };
   const [SR, setSR] = useState<any>(null);

@@ -215,10 +215,10 @@ a { color:var(--accent); }
 .atts { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 10px 0; }
 .att { display: inline-flex; align-items: center; gap: 6px; max-width: 240px; padding: 3px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .att button { border: 0; background: none; cursor: pointer; padding: 0 2px; font-size: 14px; color: inherit; }
-.attPrev { position: relative; display: inline-flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); font-size: 12px; overflow: hidden; max-width: 100%; }
-.attPrev img { width: 150px; height: 150px; object-fit: cover; border-radius: 10px; flex: 0 0 auto; display: block; }
-.attPrev .ellipsis { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.attPrev button.remove { position: absolute; top: 8px; right: 8px; opacity: 0; pointer-events: none; transition: opacity .15s; padding: 2px 6px; font-size: 14px; border-radius: 6px; background: rgba(0,0,0,.45); color: #fff; border: 0; line-height: 1; }
+.attPrev { position: relative; display: inline-flex; width: 150px; height: 150px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; flex: 0 0 auto; }
+.attPrev img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.attPrev .ellipsis { position: absolute; bottom: 0; left: 0; right: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 8px; box-sizing: border-box; text-align: center; color: #fff; font-size: 12px; text-shadow: 0 1px 4px rgba(0,0,0,.7); }
+.attPrev button.remove { position: absolute; top: 6px; right: 6px; opacity: 0; pointer-events: none; transition: opacity .15s; padding: 2px 6px; font-size: 14px; border-radius: 6px; background: rgba(0,0,0,.5); color: #fff; border: 0; line-height: 1; z-index: 2; }
 .attPrev:hover button.remove { opacity: 1; pointer-events: auto; }
 .attPrev button.remove:hover { background: rgba(0,0,0,.7); }
 .attimg { display: block; max-width: 240px; max-height: 240px; border-radius: 8px; margin-bottom: 6px; }
