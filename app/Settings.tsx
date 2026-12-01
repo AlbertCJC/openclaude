@@ -263,11 +263,11 @@ function McpTab({ cfg, onSave }: { cfg: Cfg; onSave: Props['onSave'] }) {
       <span className="muted">Toggle to enable/disable a server; Reconnect to retry an errored one. Secret values are masked and never echoed back verbatim.</span>
       <div className="row">
         <button className="primary" onClick={() => { setAddOpen(true); setForm({ name: '', transport: 'stdio', preset: '', command: '', args: '', env: '', url: '', headers: '', disabled: false }); }}>Add server</button>
-        <button onClick={importClaude} title="Import servers from ~/.claude.json and ./ .mcp.json" style={{ padding: '4px 8px', fontSize: '12px', border: '1px solid var(--border)', background: 'var(--raise)', borderRadius: '6px', cursor: 'pointer' }}>Import</button>
+        <button className="chip" onClick={importClaude} title="Import servers from ~/.claude.json and ./ .mcp.json">Import</button>
         <button className="iconbtn ghost" onClick={refresh} title="Refresh status"><RefreshCw size={14} /></button>
       </div>
       {addOpen && (
-        <div className="listrow row" style={{ marginTop: 8, flexDirection: 'column', gap: 8 }}>
+        <div className="listrow row col">
           <label className="field">Name
             <input className="mono" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} />
           </label>
@@ -312,7 +312,7 @@ function McpTab({ cfg, onSave }: { cfg: Cfg; onSave: Props['onSave'] }) {
             </>
           )}
           <div className="row">
-            <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: '12px', color: 'var(--muted)', whiteSpace: 'nowrap' }}>
+            <label className="row muted">
               <input type="checkbox" checked={form.disabled} onChange={e => setForm({ ...form, disabled: e.target.checked })} style={{ accentColor: 'var(--accent)' }} />
               Start disabled
             </label>
@@ -331,30 +331,26 @@ function McpTab({ cfg, onSave }: { cfg: Cfg; onSave: Props['onSave'] }) {
         const state = sts ? (sts.state === 'disabled' ? 'disabled' : sts.state === 'error' ? 'error' : `connected (${sts.tools.length} tools)`) : '—';
         return (
           <div key={name} className="listrow row">
-            <div style={{ flex: 1, minWidth: 0, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <div className="row" style={{ flex: 1, minWidth: 0 }}>
               <span style={{ fontWeight: 600 }}>{name}</span>
               <span className="chip">{http ? 'http' : 'stdio'}</span>
               <span className={`status ${sts?.state === 'error' ? 'err' : sts?.state === 'disabled' ? 'muted' : 'ok'}`}>{state}</span>
               {sts?.error && <span className="muted">{sts.error}</span>}
             </div>
             {sts?.tools.length && (
-              <details style={{ marginLeft: 12 }}>
-                <summary style={{ cursor: 'pointer', color: 'var(--muted)', fontSize: '12px' }}>Tools ({sts.tools.length})</summary>
-                <ul style={{ margin: '4px 0 0 18px', fontSize: '12px', color: 'var(--muted)' }}>
+              <details className="ml-3">
+                <summary className="muted">Tools ({sts.tools.length})</summary>
+                <ul className="muted" style={{ margin: '4px 0 0 18px' }}>
                   {sts.tools.map((t: { name: string; readOnly: boolean }) => <li key={t.name}>{t.name}{t.readOnly ? ' (read-only)' : ''}</li>)}
                 </ul>
               </details>
             )}
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: '12px', color: 'var(--muted)', whiteSpace: 'nowrap' }}>
+            <div className="row">
+              <label className="row muted">
                 <input type="checkbox" checked={disabled} onChange={() => setDisabled(name, !disabled)} style={{ accentColor: 'var(--accent)' }} />
                 {disabled ? 'disabled' : 'enabled'}
               </label>
-              <button
-                disabled={busy.has(name)}
-                onClick={() => reconnectOne(name)}
-                style={{ padding: '4px 8px', fontSize: '12px', border: '1px solid var(--border)', background: 'var(--raise)', borderRadius: '6px', cursor: busy.has(name) ? 'default' : 'pointer' }}
-              >
+              <button className="chip" disabled={busy.has(name)} onClick={() => reconnectOne(name)}>
                 {busy.has(name) ? <span className="spin" style={{ width: 12, height: 12, display: 'inline-block', verticalAlign: 'middle' }} /> : 'Reconnect'}
               </button>
             </div>
