@@ -2,13 +2,13 @@
 import { useEffect, useState } from 'react';
 import type { CtxParts, CtxStats } from '@/lib/context';
 
-const ROWS: { key: keyof CtxParts; label: string; color: string }[] = [
-  { key: 'system', label: 'System prompt & skills', color: 'var(--ctx-1)' },
-  { key: 'toolDefs', label: 'Tool definitions', color: 'var(--ctx-2)' },
-  { key: 'memories', label: 'Memories recalled', color: 'var(--ctx-3)' },
-  { key: 'summary', label: 'Earlier summary', color: 'var(--ctx-4)' },
-  { key: 'messages', label: 'Messages', color: 'var(--ctx-5)' },
-  { key: 'toolOutputs', label: 'Tool calls & results', color: 'var(--ctx-6)' },
+const ROWS: { key: keyof CtxParts; label: string }[] = [
+  { key: 'system', label: 'System prompt & skills' },
+  { key: 'toolDefs', label: 'Tool definitions' },
+  { key: 'memories', label: 'Memories recalled' },
+  { key: 'summary', label: 'Earlier summary' },
+  { key: 'messages', label: 'Messages' },
+  { key: 'toolOutputs', label: 'Tool calls & results' },
 ];
 const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n));
 const level = (pct: number) => (pct >= 85 ? 'bad' : pct >= 60 ? 'warn' : '');
@@ -54,10 +54,10 @@ export function ContextMeter({ stats, model, chatId, open, onToggle, onCompact, 
             </div>
             <div className="ctx-total"><b>{stats.used.toLocaleString()}</b> / {stats.window.toLocaleString()} tokens <span className="muted">({pct}%{stats.real ? '' : ', estimated'})</span></div>
             <div className="ctx-bar" aria-hidden>
-              {ROWS.map(r => stats.parts[r.key] > 0 && <span key={r.key} style={{ width: `${(stats.parts[r.key] * scale / stats.window) * 100}%`, background: r.color }} />)}
+              {ROWS.map(r => stats.parts[r.key] > 0 && <span key={r.key} className={`ctx-sw-${r.key}`} style={{ width: `${(stats.parts[r.key] * scale / stats.window) * 100}%` }} />)}
             </div>
             {ROWS.map(r => (
-              <div key={r.key} className="ctx-row"><span className="ctx-sw" style={{ background: r.color }} /><span className="ellipsis">{r.label}</span>
+              <div key={r.key} className="ctx-row"><span className={`ctx-sw ctx-sw-${r.key}`} /><span className="ellipsis">{r.label}</span>
                 <span className="muted">{k(Math.round(stats.parts[r.key] * scale))}</span><span className="muted ctx-pct">{Math.round(stats.parts[r.key] * scale / stats.window * 100)}%</span></div>
             ))}
             <div className="ctx-row"><span className="ctx-sw free" /><span>Free</span><span className="muted">{k(free)}</span><span className="muted ctx-pct">{Math.max(0, 100 - pct)}%</span></div>
