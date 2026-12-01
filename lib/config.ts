@@ -84,7 +84,7 @@ const FILE = path.join(DATA, 'config.json');
 const DEFAULTS: Config = { keys: {}, custom: [], model: 'open_router/openrouter/free', workspace: '', mode: 'ask', effort: 'medium', mcpServers: {}, hooks: {}, trustedWorkspaces: [], allowBash: [], search: 'auto', plugins: {},
   marketplaces: { 'anthropic-agent-skills': { source: 'anthropics/skills' }, 'claude-plugins-official': { source: 'anthropics/claude-plugins-official' } } };
 
-// API keys are stored as "enc:<base64>" when the Electron main process provides safeStorage (electron/main.js).
+// API keys are stored as "enc:<base64>" when the Electron main process provides safeStorage (src-tauri/src/main.rs).
 // ponytail: outside Electron (next dev, tests) keys stay plaintext; an enc: key there is kept as-is, unusable but not lost.
 type KeyCrypto = { enc(s: string): string; dec(b64: string): string };
 const keyCrypto = () => (globalThis as { __ocCrypto?: KeyCrypto }).__ocCrypto;

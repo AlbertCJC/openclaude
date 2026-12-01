@@ -1,13 +1,13 @@
 {
   "name": "@albertcjc/openclaude",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "bin": {
     "openclaude": "bin/openclaude.js"
   },
   "files": [
     "bin/",
     "scripts/dev-bg.mjs",
-    "electron/auth.js",
+    "desktop/auth.js",
     ".next/",
     "!.next/cache/",
     "!.next/diagnostics/",
@@ -27,9 +27,8 @@
     "build": "next build --turbopack",
     "start": "next start",
     "lint": "eslint .",
-    "desktop": "electron .",
-    "desktop:build": "next build && electron .",
-    "dist": "next build && electron-builder --win",
+    "desktop": "next build && tauri dev",
+    "dist": "tauri build",
     "typecheck": "tsc --noEmit",
     "test": "tsx scripts/check-keys.ts && tsx scripts/check-jail.mjs && tsx scripts/check-config.ts && tsx scripts/check-chat.ts && tsx scripts/check-context.ts && tsx scripts/check-memory.ts && tsx scripts/check-models.ts && tsx scripts/selfcheck.ts && tsx scripts/check-plugins.ts"
   },
@@ -48,45 +47,16 @@
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3",
+    "@tauri-apps/cli": "^2.13.0",
     "@types/node": "^22.20.7",
     "@types/react": "^19",
     "@types/react-dom": "^19",
-    "electron": "^45.5.0",
-    "electron-builder": "^26.18.0",
     "eslint": "^9",
     "eslint-config-next": "15.5.4",
     "tsx": "^4.23.15",
     "typescript": "^5"
   },
-  "main": "electron/main.js",
   "description": "Claude-style agent for any LLM",
-  "build": {
-    "appId": "dev.openclaude.app",
-    "productName": "OpenClaude",
-    "directories": {
-      "output": "dist-desktop"
-    },
-    "files": [
-      "electron/**",
-      ".next/**",
-      "!.next/cache/**",
-      "app/**",
-      "lib/**",
-      "public/**",
-      "skills/**",
-      "next.config.*",
-      "package.json"
-    ],
-    "asar": false,
-    "win": {
-      "target": "nsis"
-    },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "include": "electron/installer.nsh"
-    }
-  },
   "license": "MIT",
   "repository": {
     "type": "git",

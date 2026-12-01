@@ -1,4 +1,4 @@
-// Blocks cross-site and DNS-rebound calls to /api/* (matters for `next dev`; the desktop server also requires a token, see electron/auth.js).
+// Blocks cross-site and DNS-rebound calls to /api/* (matters for `next dev`; the desktop server also requires a token, see desktop/auth.js).
 import { NextResponse, type NextRequest } from 'next/server';
 
 const LOCAL = new Set(['127.0.0.1', 'localhost', '[::1]']);

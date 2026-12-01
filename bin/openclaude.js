@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// `npx @albertcjc/openclaude`: the same token-gated server as electron/main.js, opened in the default browser.
+// `npx @albertcjc/openclaude`: token-gated Next server opened in the default browser. The Tauri app (src-tauri) runs it as
+// `--foreground --no-open` with OC_TOKEN/OC_KEY/OC_ADMIN set and reads the URL from stdout.
 // On Windows it runs in the background with a tray icon (Open / Quit); `--foreground` keeps it in the terminal.
 const http = require('http');
 const fs = require('fs');
@@ -8,14 +9,22 @@ const os = require('os');
 const crypto = require('crypto');
 const readline = require('readline');
 const { spawn } = require('child_process');
-const { authorized } = require('../electron/auth');
+const { authorized } = require('../desktop/auth');
 
 process.env.OPENCLAUDE_DATA ||= path.join(os.homedir(), '.openclaude'); // never inside the npx cache
 process.env.OPENCLAUDE_APP ||= path.join(__dirname, '..'); // bundled skills/ live next to the app
 process.env.NODE_ENV = 'production';
 process.env.WORKSPACE ||= process.cwd(); // lib/tools.ts defaults the workspace to cwd; keep the user's folder
 process.chdir(path.join(__dirname, '..')); // Next resolves .next against cwd and breaks when cwd is on another drive
-const TOKEN = crypto.randomBytes(32).toString('hex');
+const TOKEN = process.env.OC_TOKEN || crypto.randomBytes(32).toString('hex');
+if (process.env.OC_KEY) { // AES-256-GCM key from the desktop shell (DPAPI-protected on disk); lib/config.ts encrypts API keys with it
+  const key = Buffer.from(process.env.OC_KEY, 'hex');
+  globalThis.__ocCrypto = {
+    enc: s => { const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', key, iv); const d = Buffer.concat([c.update(s, 'utf8'), c.final()]); return Buffer.concat([iv, c.getAuthTag(), d]).toString('base64'); },
+    dec: b => { const r = Buffer.from(b, 'base64'), c = crypto.createDecipheriv('aes-256-gcm', key, r.subarray(0, 12)); c.setAuthTag(r.subarray(12, 28)); return Buffer.concat([c.update(r.subarray(28)), c.final()]).toString('utf8'); },
+  };
+}
+delete process.env.OC_TOKEN; delete process.env.OC_KEY; // the agent's bash tool inherits this env
 const PORT = Number(process.env.PORT) || 0;
 const STATE = path.join(process.env.OPENCLAUDE_DATA, 'server.json'); // {pid, url} of the running background server
 const deny = res => { res.writeHead(403, { 'Content-Type': 'text/plain' }); res.end('forbidden'); };

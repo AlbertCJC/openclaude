@@ -20,7 +20,7 @@ import type { ModelGroup } from './api/models/route';
 import { COMMANDS, parseCommand, type Command } from '@/lib/commands';
 
 declare global { interface Window { desktop?: { pickFolder: () => Promise<string | null>; confirmConfig: (p: Partial<Cfg>) => Promise<Cfg | null>; enablePlugin?: (id: string) => Promise<boolean> } } }
-// Changing these needs the desktop app's native confirm (see electron/main.js); keep in sync with lib/config.ts PROTECTED.
+// Changing these needs the desktop app's native confirm (see src-tauri/src/main.rs); keep in sync with lib/config.ts PROTECTED.
 const PROTECTED = ['hooks', 'allowBash', 'trustedWorkspaces', 'mcpServers', 'custom'];
 
 const TOOL_ICON: Record<string, typeof Wrench> = {

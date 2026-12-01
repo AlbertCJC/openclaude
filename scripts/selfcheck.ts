@@ -9,7 +9,7 @@ import { listSkills } from '../lib/skills';
 import { runHooks } from '../lib/hooks';
 import { readJob, startJob } from '../lib/jobs';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const { authorized } = require('../electron/auth.js');
+const { authorized } = require('../desktop/auth.js');
 import { approvalPolicy, hostInPrompt } from '../lib/agent';
 
 const call = (t: { execute?: (...a: never[]) => unknown }, input: unknown) => (t.execute as (i: unknown, o: unknown) => Promise<string>)(input, {});
