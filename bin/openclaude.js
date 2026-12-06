@@ -25,6 +25,8 @@ if (process.env.OC_KEY) { // AES-256-GCM key from the desktop shell (DPAPI-prote
   };
 }
 delete process.env.OC_TOKEN; delete process.env.OC_KEY; // the agent's bash tool inherits this env
+// OC_ADMIN must also leave the env (it gates PROTECTED config), but isAdmin still needs it: stash it on globalThis (#74).
+if (process.env.OC_ADMIN) { globalThis.__ocAdmin = process.env.OC_ADMIN; delete process.env.OC_ADMIN; }
 const PORT = Number(process.env.PORT) || 0;
 const STATE = path.join(process.env.OPENCLAUDE_DATA, 'server.json'); // {pid, url} of the running background server
 const deny = res => { res.writeHead(403, { 'Content-Type': 'text/plain' }); res.end('forbidden'); };

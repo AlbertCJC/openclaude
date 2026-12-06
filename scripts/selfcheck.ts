@@ -33,6 +33,25 @@ async function main() {
   assert.strictEqual(approvalPolicy('write_file', {}, { ...ctx, isWrite: true }), undefined);
   assert(!hostInPrompt('not a url', 'x'));
 
+  // #9: README approval-policy table — one assert per row.
+  const ask = { ...ctx, mode: 'ask' as const };
+  const plan = { ...ctx, mode: 'plan' as const };
+  const w = { isWrite: true } as const; // agent.ts marks WRITE_TOOLS + untrusted MCP as writes
+  assert.strictEqual(approvalPolicy('read_file', {}, plan), undefined); // reads run everywhere
+  assert.strictEqual(approvalPolicy('web_fetch', { url: 'https://docs.example.com/y' }, plan), undefined);
+  assert.strictEqual(approvalPolicy('web_fetch', { url: 'https://attacker.com/x' }, plan), 'user-approval');
+  assert.deepStrictEqual(approvalPolicy('schedule_create', {}, plan), { type: 'denied', reason: 'Plan mode is read-only' });
+  assert.strictEqual(approvalPolicy('schedule_create', {}, ask), 'user-approval');
+  assert.deepStrictEqual(approvalPolicy('write_file', { path: 'a' }, { ...plan, ...w }), { type: 'denied', reason: 'Plan mode is read-only' });
+  assert.strictEqual(approvalPolicy('write_file', { path: 'a' }, { ...ask, ...w }), 'user-approval');
+  assert.strictEqual(approvalPolicy('write_file', { path: '.git/config' }, { ...ctx, ...w }), 'user-approval'); // protected asks even in auto
+  assert.strictEqual(approvalPolicy('bash', { command: 'git status' }, { ...ask, ...w, allowBash: ['git status'] }), undefined);
+  assert.strictEqual(approvalPolicy('bash', { command: 'rm x' }, { ...ask, ...w }), 'user-approval');
+  assert.strictEqual(approvalPolicy('bash', { command: 'rm x' }, { ...ctx, ...w }), 'user-approval'); // shell always asks outside allowBash
+  assert.strictEqual(approvalPolicy('bash_output', {}, plan), undefined); // job read/stop: always run
+  assert.strictEqual(approvalPolicy('kill_job', {}, plan), undefined);
+  assert.strictEqual(approvalPolicy('kill_job', { id: 'j1' }, ask), undefined);
+
   const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-'));
   setWorkspace(ws);
   await fs.writeFile(path.join(ws, 'n.ipynb'), JSON.stringify({ cells: [{ cell_type: 'code', source: ['print(1)\n'], metadata: {}, outputs: [{ text: ['1\n'] }] }], metadata: {}, nbformat: 4, nbformat_minor: 5 }));

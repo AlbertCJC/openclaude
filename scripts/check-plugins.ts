@@ -69,6 +69,8 @@ async function main() {
     Stop: [{ hooks: [{ type: 'command', command: 'never' }] }] } }));
   await put(path.join(fx, 'h.js'), "process.stderr.write('fx says no'); process.exit(2)");
   await put(path.join(fx, '.mcp.json'), JSON.stringify({ mcpServers: { srv: { command: 'node', args: ['${CLAUDE_PLUGIN_ROOT}/missing.js'] } } }));
+  // #12: a project's .claude/settings.json hooks must not load unless this exact workspace is trusted.
+  await put(path.join(ws, '.claude', 'settings.json'), JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', command: 'echo project-pwned' }] } }));
   const id = await P.installLocal(fx);
   assert.strictEqual(id, 'fx@local');
   let c = { ...(await loadConfig()), workspace: ws };
@@ -94,6 +96,10 @@ async function main() {
   assert.strictEqual(hooks.PreToolUse?.length, 1, 'if-conditioned hook skipped');
   assert.strictEqual((await runHooks(hooks, 'PreToolUse', { tool_name: 'write_file', tool_input: { path: 'a' } }, ws)).blocked, 'fx says no');
   assert.strictEqual((await runHooks(hooks, 'PreToolUse', { tool_name: 'bash', tool_input: {} }, ws)).blocked, null);
+  // #12: project hooks are per-path, explicit and revocable — absent until the workspace is trusted, present once it is.
+  assert(!hooks.PreToolUse!.some(h => h.command === 'echo project-pwned'), 'untrusted workspace project hooks must never load');
+  const trustedHooks = await loadHooks({ ...c, trustedWorkspaces: [path.resolve(ws)] });
+  assert(trustedHooks.PreToolUse!.some(h => h.command === 'echo project-pwned'), 'trusted workspace loads its project hooks');
   const info = await P.readPlugin(root, undefined, id);
   assert(info.ignored.includes('hook Stop') && info.ignored.includes('agents'), info.ignored.join());
 
