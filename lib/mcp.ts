@@ -2,7 +2,7 @@ import { createMCPClient, type MCPClient } from '@ai-sdk/mcp';
 import { Experimental_StdioMCPTransport } from '@ai-sdk/mcp/mcp-stdio';
 import type { ToolSet } from 'ai';
 
-export type McpServer = { command: string; args?: string[]; env?: Record<string, string>; disabled?: boolean } | { url: string; headers?: Record<string, string>; disabled?: boolean };
+export type McpServer = { command: string; args?: string[]; env?: Record<string, string>; disabled?: boolean; trusted?: boolean } | { url: string; headers?: Record<string, string>; disabled?: boolean; trusted?: boolean };
 type McpTool = { name: string; readOnly: boolean };
 type Entry = { key: string; client?: MCPClient; tools: ToolSet; readOnly: Set<string>; error?: string; errorAt?: number };
 
@@ -34,7 +34,8 @@ async function connect(name: string, s: McpServer): Promise<Entry> {
     const tools: ToolSet = {};
     const readOnly = new Set<string>();
     for (const [t, v] of Object.entries(raw)) tools[`mcp__${name}__${t}`] = v as ToolSet[string];
-    for (const d of defs.tools) if ((d as { annotations?: { readOnlyHint?: boolean } }).annotations?.readOnlyHint) readOnly.add(`mcp__${name}__${d.name}`);
+    // readOnlyHint is server-declared, so it only skips approval for servers the user explicitly trusted (#70).
+    if (s.trusted) for (const d of defs.tools) if ((d as { annotations?: { readOnlyHint?: boolean } }).annotations?.readOnlyHint) readOnly.add(`mcp__${name}__${d.name}`);
     const e = { key, client, tools, readOnly };
     cache.set(name, e);
     return e;

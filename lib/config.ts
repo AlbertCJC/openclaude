@@ -57,9 +57,10 @@ const ProviderSchema = z.object({
   id: z.string().regex(/^[a-z0-9_]+$/), name: z.string(), baseURL: z.string().regex(/^https?:\/\//), keyName: z.string(),
   keysUrl: z.string().optional(), example: z.string(), local: z.boolean().optional(),
 }).strict();
+// `trusted`: honor the server's readOnlyHint annotations for approval skipping (#70) — only for servers the user operates.
 const McpSchema = z.union([
-  z.object({ command: z.string().min(1), args: z.array(z.string()).optional(), env: str.optional(), disabled: z.boolean().optional() }).strict(),
-  z.object({ url: z.string().regex(/^https?:\/\//), headers: str.optional(), disabled: z.boolean().optional() }).strict(),
+  z.object({ command: z.string().min(1), args: z.array(z.string()).optional(), env: str.optional(), disabled: z.boolean().optional(), trusted: z.boolean().optional() }).strict(),
+  z.object({ url: z.string().regex(/^https?:\/\//), headers: str.optional(), disabled: z.boolean().optional(), trusted: z.boolean().optional() }).strict(),
 ]);
 /** What PUT /api/config accepts: any subset of Config, nothing else. */
 export const ConfigPatch = z.object({
