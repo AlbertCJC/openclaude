@@ -3,7 +3,7 @@ import assert from 'assert';
 import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
-import { cronMatches } from '../lib/schedule';
+import { cronMatches, missedTimes } from '../lib/schedule';
 import { setWorkspace, tools, webSearch } from '../lib/tools';
 import { listSkills } from '../lib/skills';
 import { runHooks } from '../lib/hooks';
@@ -21,6 +21,14 @@ async function main() {
   assert(!cronMatches('0 9 * * *', d));
   assert(!cronMatches('30 9 * * 0,6', d));
   assert.throws(() => cronMatches('* * *', d));
+
+  // #15: fire times missed while the app was closed (window capped at 30 days, exclusive of lastRun).
+  const at = (s: string) => new Date(s).getTime();
+  assert.deepStrictEqual(missedTimes('30 9 * * 1-5', at('2026-12-04T17:00:00'), at('2026-12-07T10:00:00')), [at('2026-12-07T09:30:00')]); // Fri→Mon: weekend skipped
+  assert.deepStrictEqual(missedTimes('0 12 * * *', at('2026-12-01T13:00:00'), at('2026-12-03T11:00:00')), [at('2026-12-02T12:00:00')]);
+  assert.deepStrictEqual(missedTimes('30 9 * * *', at('2026-12-01T09:30:00'), at('2026-12-03T10:00:00')), [at('2026-12-02T09:30:00'), at('2026-12-03T09:30:00')], 'lastRun fire time itself is not missed');
+  assert.deepStrictEqual(missedTimes('bad cron', 0, 60_000), []);
+  assert.strictEqual(missedTimes('* * * * *', at('2026-01-01T00:00:00'), at('2026-02-10T00:00:00')).length, 43_200, '30-day cap');
 
   // #28/#29 approval policy
   const ctx = { mode: 'auto' as const, allowBash: [], isWrite: false, userPrompt: 'summarize https://docs.example.com/x' };
