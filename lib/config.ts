@@ -57,9 +57,10 @@ const ProviderSchema = z.object({
   id: z.string().regex(/^[a-z0-9_]+$/), name: z.string(), baseURL: z.string().regex(/^https?:\/\//), keyName: z.string(),
   keysUrl: z.string().optional(), example: z.string(), local: z.boolean().optional(),
 }).strict();
+// `trusted`: honor the server's readOnlyHint annotations for approval skipping (#70) — only for servers the user operates.
 const McpSchema = z.union([
-  z.object({ command: z.string().min(1), args: z.array(z.string()).optional(), env: str.optional(), disabled: z.boolean().optional() }).strict(),
-  z.object({ url: z.string().regex(/^https?:\/\//), headers: str.optional(), disabled: z.boolean().optional() }).strict(),
+  z.object({ command: z.string().min(1), args: z.array(z.string()).optional(), env: str.optional(), disabled: z.boolean().optional(), trusted: z.boolean().optional() }).strict(),
+  z.object({ url: z.string().regex(/^https?:\/\//), headers: str.optional(), disabled: z.boolean().optional(), trusted: z.boolean().optional() }).strict(),
 ]);
 /** What PUT /api/config accepts: any subset of Config, nothing else. */
 export const ConfigPatch = z.object({
@@ -73,8 +74,9 @@ export const ConfigPatch = z.object({
 export const PROTECTED = ['hooks', 'allowBash', 'trustedWorkspaces', 'mcpServers', 'custom'] as const;
 
 // Electron main sets OC_ADMIN per launch and sends it only after the user approves a native confirm dialog.
+// bin/openclaude.js moves it out of process.env (see globalThis.__ocAdmin) so the agent's bash tool can't read it; env stays a fallback for tests.
 export function isAdmin(req: Request) {
-  const want = Buffer.from(process.env.OC_ADMIN ?? '');
+  const want = Buffer.from((globalThis as { __ocAdmin?: string }).__ocAdmin ?? process.env.OC_ADMIN ?? '');
   const got = Buffer.from(req.headers.get('x-oc-admin') ?? '');
   return want.length > 0 && got.length === want.length && timingSafeEqual(got, want);
 }

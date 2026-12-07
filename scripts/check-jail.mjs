@@ -10,7 +10,7 @@ const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-out-'));
 process.env.OPENCLAUDE_DATA = path.join(ws, 'data');
 fs.mkdirSync(process.env.OPENCLAUDE_DATA);
 fs.writeFileSync(path.join(ws, 'data', 'config.json'), '{}');
-const { jail, setWorkspace, runWithWorkspace, bashAutoAllowed, touchesProtected, fetchPublic, unsafeWorkspace } = await import('../lib/tools.ts');
+const { jail, setWorkspace, bashAutoAllowed, touchesProtected, fetchPublic, resolvePublic, requestPinned, unsafeWorkspace } = await import('../lib/tools.ts');
 for (const bad of [os.homedir(), os.homedir() + path.sep, path.parse(process.cwd()).root, '/']) assert.ok(unsafeWorkspace(bad), bad);
 if (process.platform === 'win32') assert.ok(unsafeWorkspace(os.homedir().toUpperCase()));
 assert.ok(!unsafeWorkspace(ws));
@@ -65,6 +65,19 @@ for (const [name, input] of [['write_file', { path: 'src/claude.ts' }], ['write_
 for (const u of ['http://127.0.0.1:3000/api/config', 'http://localhost/', 'http://[::1]/', 'http://[::ffff:7f00:1]/',
   'http://169.254.169.254/latest', 'http://10.0.0.1/', 'http://[64:ff9b::7f00:1]/', 'http://[2002:7f00:1::]/', 'http://198.18.0.1/', 'http://224.0.0.1/', 'http://2130706433/', 'file:///etc/passwd'])
   await assert.rejects(fetchPublic(u), /private or loopback|Only http/, u);
+
+// #71: the checked address is pinned for the connection — a hostname that doesn't resolve still reaches the pinned IP.
+const { addrs } = await resolvePublic('http://8.8.8.8/'); // IP literal: no DNS needed
+assert.deepStrictEqual(addrs, [{ address: '8.8.8.8', family: 4 }]);
+const { createServer } = await import('node:http');
+let seenHost = '';
+const srv = createServer((q, s) => { seenHost = q.headers.host ?? ''; s.end('pinned'); });
+await new Promise(r => srv.listen(0, '127.0.0.1', r));
+const port = srv.address().port;
+const res = await requestPinned(new URL(`http://oc-pin-test.invalid:${port}/`), [{ address: '127.0.0.1', family: 4 }], {});
+assert.strictEqual(await res.text(), 'pinned');
+assert.strictEqual(seenHost, `oc-pin-test.invalid:${port}`); // hostname survives as Host header
+srv.close();
 
 fs.rmSync(ws, { recursive: true, force: true });
 fs.rmSync(outside, { recursive: true, force: true });

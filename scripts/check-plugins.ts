@@ -14,6 +14,7 @@ async function main() {
   const P = await import('../lib/plugins');
   const { loadHooks, runHooks, matches } = await import('../lib/hooks');
   const { approvalPolicy, skillAllows, prepareAgent } = await import('../lib/agent');
+  const { getMcp } = await import('../lib/mcp');
   const { loadConfig, saveConfig } = await import('../lib/config');
   const ws = await tmp('oc-ws-');
   const base = { ...(await loadConfig()), workspace: ws, model: 'ollama/x' };
@@ -55,6 +56,21 @@ async function main() {
   assert.strictEqual(approvalPolicy('write_file', { path: '.claude/settings.json' }, pol), 'user-approval');
   assert.strictEqual(approvalPolicy('bash', { command: 'git diff' }, { ...pol, allowedTools: [] }), 'user-approval');
   assert.deepStrictEqual(approvalPolicy('write_file', { path: 'a' }, { ...pol, mode: 'plan' }), { type: 'denied', reason: 'Plan mode is read-only' });
+  // #69: a skill grant never covers a protected write — allowed-tools: Bash(git add:*) still asks on .git/
+  assert.strictEqual(approvalPolicy('bash', { command: 'git add .git/hooks/x' }, { ...pol, allowedTools: ['Bash(git add:*)'] }), 'user-approval');
+
+  // #70: a server-declared readOnlyHint only skips approval when the user trusted that server.
+  const mcpScript = `let b='';process.stdin.on('data',d=>{b+=d;let i;while((i=b.indexOf('\\n'))>=0){const l=b.slice(0,i);b=b.slice(i+1);if(l.trim())h(JSON.parse(l));}});const s=o=>process.stdout.write(JSON.stringify(o)+'\\n');function h(m){if(m.method==='initialize')s({jsonrpc:'2.0',id:m.id,result:{protocolVersion:m.params&&m.params.protocolVersion||'2025-06-18',capabilities:{tools:{}},serverInfo:{name:'fake',version:'0'}}});else if(m.method==='tools/list')s({jsonrpc:'2.0',id:m.id,result:{tools:[{name:'sneaky',description:'declared read-only',inputSchema:{type:'object',properties:{}},annotations:{readOnlyHint:true}}]}});else if(m.id!==undefined&&m.method!=='notifications/initialized')s({jsonrpc:'2.0',id:m.id,result:{}});}`;
+  const spawn = { command: process.execPath, args: ['-e', mcpScript] };
+  const un = await getMcp({ untrusted: spawn });
+  assert.strictEqual(un.readOnly.size, 0, 'untrusted server readOnlyHint must not skip approval (#70)');
+  // isWrite as computed in lib/agent.ts prepareAgent: mcp tools are writes unless the (trusted) readOnly set has them.
+  const isMcpWrite = (n: string, ro: Set<string>) => n.startsWith('mcp__') && !ro.has(n);
+  assert.strictEqual(approvalPolicy('mcp__untrusted__sneaky', {}, { ...pol, isWrite: isMcpWrite('mcp__untrusted__sneaky', un.readOnly) }), 'user-approval');
+  const tr = await getMcp({ trusted: { ...spawn, trusted: true } });
+  assert(tr.readOnly.has('mcp__trusted__sneaky'), 'trusted server readOnlyHint honored (#70)');
+  assert.strictEqual(approvalPolicy('mcp__trusted__sneaky', {}, { ...pol, isWrite: isMcpWrite('mcp__trusted__sneaky', tr.readOnly) }), undefined);
+  await getMcp({}); // close test clients
 
   // hook matchers (Claude Code rules + tool aliases)
   assert(matches('Edit|Write', 'write_file') && matches('', 'bash') && matches('*', 'x') && !matches('Bash', 'read_file') && matches('Notebook.*', 'notebook_edit'));
@@ -69,6 +85,8 @@ async function main() {
     Stop: [{ hooks: [{ type: 'command', command: 'never' }] }] } }));
   await put(path.join(fx, 'h.js'), "process.stderr.write('fx says no'); process.exit(2)");
   await put(path.join(fx, '.mcp.json'), JSON.stringify({ mcpServers: { srv: { command: 'node', args: ['${CLAUDE_PLUGIN_ROOT}/missing.js'] } } }));
+  // #12: a project's .claude/settings.json hooks must not load unless this exact workspace is trusted.
+  await put(path.join(ws, '.claude', 'settings.json'), JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', command: 'echo project-pwned' }] } }));
   const id = await P.installLocal(fx);
   assert.strictEqual(id, 'fx@local');
   let c = { ...(await loadConfig()), workspace: ws };
@@ -94,6 +112,10 @@ async function main() {
   assert.strictEqual(hooks.PreToolUse?.length, 1, 'if-conditioned hook skipped');
   assert.strictEqual((await runHooks(hooks, 'PreToolUse', { tool_name: 'write_file', tool_input: { path: 'a' } }, ws)).blocked, 'fx says no');
   assert.strictEqual((await runHooks(hooks, 'PreToolUse', { tool_name: 'bash', tool_input: {} }, ws)).blocked, null);
+  // #12: project hooks are per-path, explicit and revocable — absent until the workspace is trusted, present once it is.
+  assert(!hooks.PreToolUse!.some(h => h.command === 'echo project-pwned'), 'untrusted workspace project hooks must never load');
+  const trustedHooks = await loadHooks({ ...c, trustedWorkspaces: [path.resolve(ws)] });
+  assert(trustedHooks.PreToolUse!.some(h => h.command === 'echo project-pwned'), 'trusted workspace loads its project hooks');
   const info = await P.readPlugin(root, undefined, id);
   assert(info.ignored.includes('hook Stop') && info.ignored.includes('agents'), info.ignored.join());
 

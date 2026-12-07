@@ -5,6 +5,8 @@ import path from 'path';
 import os from 'os';
 import { AsyncLocalStorage } from 'async_hooks';
 import net from 'net';
+import http from 'http';
+import https from 'https';
 import { lookup } from 'dns/promises';
 import { exec } from 'child_process';
 import { killJob, readJob, startJob } from './jobs';
@@ -84,22 +86,62 @@ async function walk(dir: string, out: string[] = [], depth = 0): Promise<string[
   return out;
 }
 
-const BLOCKED = new net.BlockList();
+const BLOCK4 = new net.BlockList();
 for (const [a, n] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.168.0.0', 16], ['198.18.0.0', 15], ['224.0.0.0', 4]] as const)
-  BLOCKED.addSubnet(a, n, 'ipv4');
+  BLOCK4.addSubnet(a, n, 'ipv4');
+// Separate lists: Node tests an IPv4 address against IPv6 rules too (as ::ffff:a.b.c.d), so a shared
+// list containing ::ffff:0:0/96 refuses every public IPv4 host.
+const BLOCK6 = new net.BlockList();
 // Includes IPv4-mapped, NAT64 and 6to4 prefixes, which can all embed a private IPv4 address.
 for (const [a, n] of [['::', 128], ['::1', 128], ['::ffff:0:0', 96], ['64:ff9b::', 96], ['2002::', 16], ['fc00::', 7], ['fe80::', 10]] as const)
-  BLOCKED.addSubnet(a, n, 'ipv6');
+  BLOCK6.addSubnet(a, n, 'ipv6');
+const blocked = (a: { address: string; family: number }) =>
+  (a.family === 6 ? BLOCK6 : BLOCK4).check(a.address, a.family === 6 ? 'ipv6' : 'ipv4');
 
-// ponytail: checks DNS then fetches, so a rebinding resolver can race it; pin the resolved IP via a custom agent if that matters.
-export async function fetchPublic(url: string, init: RequestInit = {}) {
+// #71: DNS-rebind TOCTOU — the hostname is resolved and checked once, then the connection pins that address
+// via a custom lookup, so a rebinding resolver can't swap in a private IP between check and connect.
+type Addr = { address: string; family: number };
+
+/** Resolve the URL host and refuse private ranges. Returns the URL plus the addresses the connection must use. */
+export async function resolvePublic(raw: string): Promise<{ u: URL; addrs: Addr[] }> {
+  const u = new URL(raw);
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('Only http(s) URLs');
+  const host = u.hostname.replace(/^\[|\]$/g, '');
+  const addrs: Addr[] = net.isIP(host) ? [{ address: host, family: net.isIP(host) }] : await lookup(host, { all: true });
+  if (addrs.some(blocked)) throw new Error(`Refusing private or loopback address: ${u.host}`);
+  return { u, addrs };
+}
+
+/** http(s).request against a pre-validated address: hostname still drives Host header and TLS SNI, only DNS is bypassed. */
+export function requestPinned(u: URL, addrs: Addr[], init: RequestInit = {}): Promise<Response> {
+  const all = addrs.map(a => ({ address: a.address, family: a.family }));
+  const pin: NonNullable<http.RequestOptions['lookup']> = (_host, opts, cb) =>
+    (opts as { all?: boolean }).all ? cb(null, all) : cb(null, all[0].address, all[0].family);
+  return new Promise((resolve, reject) => {
+    const req = (u.protocol === 'https:' ? https : http).request(u, {
+      method: init.method ?? 'GET', headers: init.headers as http.OutgoingHttpHeaders | undefined, lookup: pin,
+    }, res => {
+      const chunks: Buffer[] = [];
+      res.on('data', c => chunks.push(c as Buffer));
+      res.on('error', reject);
+      res.on('end', () => {
+        const h = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) if (v !== undefined) for (const one of Array.isArray(v) ? v : [v]) h.append(k, one);
+        const body = chunks.length ? Buffer.concat(chunks) : null; // 204/304 reject a non-null body
+        resolve(new Response(body, { status: res.statusCode ?? 200, headers: h }));
+      });
+    });
+    req.on('error', reject);
+    const b: unknown = init.body;
+    if (typeof b === 'string' || Buffer.isBuffer(b)) req.write(b);
+    req.end();
+  });
+}
+
+export async function fetchPublic(url: string, init: RequestInit = {}): Promise<Response> {
   for (let hop = 0; hop < 6; hop++) {
-    const u = new URL(url);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('Only http(s) URLs');
-    const host = u.hostname.replace(/^\[|\]$/g, '');
-    const addrs = net.isIP(host) ? [{ address: host, family: net.isIP(host) }] : await lookup(host, { all: true });
-    if (addrs.some(a => BLOCKED.check(a.address, a.family === 6 ? 'ipv6' : 'ipv4'))) throw new Error(`Refusing private or loopback address: ${u.host}`);
-    const r = await fetch(u, { ...init, redirect: 'manual' });
+    const { u, addrs } = await resolvePublic(url);
+    const r = await requestPinned(u, addrs, init);
     const loc = r.status >= 300 && r.status < 400 && r.headers.get('location');
     if (!loc) return r;
     url = new URL(loc, u).href;
@@ -298,4 +340,4 @@ export const tools = {
   }),
 };
 
-export const WRITE_TOOLS = ['write_file', 'edit_file', 'bash', 'notebook_edit', 'kill_job'];
+export const WRITE_TOOLS = ['write_file', 'edit_file', 'bash', 'notebook_edit']; // kill_job only stops a job the agent started: never a write (#9)

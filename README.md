@@ -45,6 +45,28 @@ Optional: type `/init` to have it write a `CLAUDE.md` describing the project.
 
 Your settings, keys and chats are stored in `%USERPROFILE%\.openclaude`.
 
+## Approval policy
+
+What runs unattended depends on the tool and the permission mode. This table is the spec; `approvalPolicy` in `lib/agent.ts` implements it:
+
+| Tool / case | Plan | Ask | Auto |
+|---|---|---|---|
+| Reads and other non-writes (`read_file`, `grep`, `web_search`, `bash_output`, `memory_save`, skills) | run | run | run |
+| `web_fetch` of a host named in your prompt | run | run | run |
+| `web_fetch` of any other host, or any fetch in a headless/scheduled run | ask | ask | ask |
+| `schedule_create` / `schedule_delete` | deny | ask | ask |
+| Write covered by a loaded skill's `allowed-tools` | deny | run | run |
+| Writes outside protected folders | deny | ask | run |
+| Writes to protected folders (`.claude`, `.git`, `.husky`, `.vscode`, app data) | deny | ask | ask |
+| `bash` matching a pattern in **Allow commands** | deny | run | run |
+| `bash` not matching | deny | ask | ask |
+| `kill_job` (stops a job the agent started) | run | run | run |
+
+- Protected writes always ask, whatever a skill's `allowed-tools` grants.
+- MCP tools count as writes unless their server is marked *trust read-only hints* (Settings → MCP).
+- In a headless run anything that would ask is denied instead.
+- Known gap (#73): the "host must appear in your prompt" exfiltration guard applies to `web_fetch` only. `bash` (curl/wget) and MCP HTTP tools are not checked against your prompt — they rely on this approval table (`bash` asks outside Allow commands; MCP tools ask as writes).
+
 ## Skills and plugins
 
 - **Skills** are folders with a `SKILL.md` (same format as Claude Code). OpenClaude ships a few default ones (PDF, Word, Excel, PowerPoint, frontend design, web-app testing, MCP builder, skill creator from [anthropics/skills](https://github.com/anthropics/skills), plus `/init` and `/review`). Add your own in `~/.claude/skills/` or `<workspace>/.claude/skills/`; same name overrides the default. Type `/` to run one.
