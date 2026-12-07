@@ -10,7 +10,7 @@ const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-out-'));
 process.env.OPENCLAUDE_DATA = path.join(ws, 'data');
 fs.mkdirSync(process.env.OPENCLAUDE_DATA);
 fs.writeFileSync(path.join(ws, 'data', 'config.json'), '{}');
-const { jail, setWorkspace, bashAutoAllowed, touchesProtected, fetchPublic, resolvePublic, requestPinned, unsafeWorkspace } = await import('../lib/tools.ts');
+const { jail, setWorkspace, runWithWorkspace, bashAutoAllowed, touchesProtected, fetchPublic, resolvePublic, requestPinned, unsafeWorkspace } = await import('../lib/tools.ts');
 for (const bad of [os.homedir(), os.homedir() + path.sep, path.parse(process.cwd()).root, '/']) assert.ok(unsafeWorkspace(bad), bad);
 if (process.platform === 'win32') assert.ok(unsafeWorkspace(os.homedir().toUpperCase()));
 assert.ok(!unsafeWorkspace(ws));
