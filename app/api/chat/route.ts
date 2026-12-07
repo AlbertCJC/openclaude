@@ -2,6 +2,7 @@ import { randomBytes } from 'crypto';
 import { createUIMessageStream, createUIMessageStreamResponse, isStepCount, streamText, toUIMessageStream, type LanguageModelUsage, type UIMessage, type UIMessageChunk } from 'ai';
 import { loadConfig, saveConfig, windowFor, type Config } from '@/lib/config';
 import { prepareAgent } from '@/lib/agent';
+import { runWithWorkspace } from '@/lib/tools';
 import { addUsage, loadChat } from '@/lib/history';
 import { fitContext, learnOverhead, OVERFLOW, trimStep, type CtxStats } from '@/lib/context';
 
@@ -81,7 +82,9 @@ export async function POST(req: Request) {
   };
 
   // An overflow error arrives as the first chunk after start/start-step, before anything reaches the user: shrink, compact, retry once.
-  const stream = createUIMessageStream({ onError: errText, execute: async ({ writer }) => {
+  // #13: every path lookup during this stream (jail, touchesProtected, exec, jobs) resolves against this
+  // chat's workspace via AsyncLocalStorage, so parallel chats in different folders can't clobber each other.
+  const stream = createUIMessageStream({ onError: errText, execute: ({ writer }) => runWithWorkspace(c.workspace, async () => {
     for (let attempt = 0; attempt < 2; attempt++) {
       const reader = (await run(attempt > 0)).getReader();
       const held: UIMessageChunk[] = [];
@@ -98,7 +101,7 @@ export async function POST(req: Request) {
       await shrinkWindow(c);
       c = await loadConfig();
     }
-  } });
+  }) });
   return createUIMessageStreamResponse({ stream });
 }
 

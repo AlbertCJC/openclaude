@@ -66,26 +66,30 @@ async function runHeadless(s: Schedule) {
   const { generateText, isStepCount } = await import('ai');
   const { prepareAgent } = await import('./agent');
   const { saveChat } = await import('./history');
+  const { runWithWorkspace } = await import('./tools');
   const c = { ...await loadConfig(), mode: 'auto' as const };
-  const a = await prepareAgent(c, s.prompt, { headless: true });
-  // Headless: no one can approve, so anything that would ask is denied.
-  const tools = Object.fromEntries(Object.entries(a.tools).filter(([n]) => !['ask_user', 'exit_plan_mode'].includes(n) && !n.startsWith('schedule_')));
-  let text: string;
-  try {
-    const r = await generateText({
-      model: a.model, providerOptions: a.providerOptions, system: a.system, prompt: s.prompt, tools, stopWhen: isStepCount(20),
-      toolApproval: async (o: Parameters<typeof a.toolApproval>[0]) => {
-        const v = await a.toolApproval(o);
-        return v === 'user-approval' ? { type: 'denied' as const, reason: 'Scheduled run: no one to approve' } : v;
-      },
-    });
-    text = r.text;
-  } catch (e) { text = `Scheduled run failed: ${(e as Error).message}`; }
-  const id = `${s.id}-${Date.now()}`;
-  await saveChat({ id, title: `⏰ ${s.prompt.slice(0, 50)}`, updated: Date.now(), messages: [
-    { id: `${id}-u`, role: 'user', parts: [{ type: 'text', text: s.prompt }] },
-    { id: `${id}-a`, role: 'assistant', parts: [{ type: 'text', text }] },
-  ] });
+  // #13: run the whole headless turn inside its workspace scope, like the chat route does.
+  await runWithWorkspace(c.workspace, async () => {
+    const a = await prepareAgent(c, s.prompt, { headless: true });
+    // Headless: no one can approve, so anything that would ask is denied.
+    const tools = Object.fromEntries(Object.entries(a.tools).filter(([n]) => !['ask_user', 'exit_plan_mode'].includes(n) && !n.startsWith('schedule_')));
+    let text: string;
+    try {
+      const r = await generateText({
+        model: a.model, providerOptions: a.providerOptions, system: a.system, prompt: s.prompt, tools, stopWhen: isStepCount(20),
+        toolApproval: async (o: Parameters<typeof a.toolApproval>[0]) => {
+          const v = await a.toolApproval(o);
+          return v === 'user-approval' ? { type: 'denied' as const, reason: 'Scheduled run: no one to approve' } : v;
+        },
+      });
+      text = r.text;
+    } catch (e) { text = `Scheduled run failed: ${(e as Error).message}`; }
+    const id = `${s.id}-${Date.now()}`;
+    await saveChat({ id, title: `⏰ ${s.prompt.slice(0, 50)}`, updated: Date.now(), messages: [
+      { id: `${id}-u`, role: 'user', parts: [{ type: 'text', text: s.prompt }] },
+      { id: `${id}-a`, role: 'assistant', parts: [{ type: 'text', text }] },
+    ] });
+  });
 }
 
 const g = globalThis as { __ocScheduler?: NodeJS.Timeout };

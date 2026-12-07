@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { promises as fs, realpathSync } from 'fs';
 import path from 'path';
 import os from 'os';
+import { AsyncLocalStorage } from 'async_hooks';
 import net from 'net';
 import http from 'http';
 import https from 'https';
@@ -12,7 +13,12 @@ import { killJob, readJob, startJob } from './jobs';
 import { DATA, loadConfig, SEARCH_PROVIDERS, type Config } from './config';
 
 export let WORKSPACE = path.resolve(process.env.WORKSPACE || process.cwd());
-export const setWorkspace = (w: string) => { WORKSPACE = path.resolve(w); }; // ponytail: module-global, fine for single-user desktop app
+// Per-request workspace (#13): chat and scheduled runs execute inside runWithWorkspace, so parallel chats in
+// different folders each see their own root. setWorkspace stays as the process-wide fallback (tests, single-user CLI).
+const workspace = new AsyncLocalStorage<string>();
+export const runWithWorkspace = <T>(w: string, fn: () => T): T => workspace.run(path.resolve(w), fn);
+export const setWorkspace = (w: string) => { WORKSPACE = path.resolve(w); };
+const ws = () => workspace.getStore() ?? WORKSPACE;
 
 const fold = (p: string) => (process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p);
 /** Home dir or a drive/filesystem root: the path jail would cover far more than one project. */
@@ -41,9 +47,9 @@ const dataDirs = () => [path.resolve(DATA), real(path.resolve(DATA))];
 const inData = (p: string) => dataDirs().some(d => isInside(p, d));
 
 export function jail(p: string) {
-  const full = path.resolve(WORKSPACE, p);
+  const full = path.resolve(ws(), p);
   const r = real(full);
-  if (!isInside(full, WORKSPACE) || !isInside(r, real(WORKSPACE))) throw new Error(`Path outside workspace: ${p}`);
+  if (!isInside(full, ws()) || !isInside(r, real(ws()))) throw new Error(`Path outside workspace: ${p}`);
   if (inData(full) || inData(r)) throw new Error(`Path is in app data dir: ${p}`); // config.json holds API keys, hooks, allowBash
   return full;
 }
@@ -59,7 +65,7 @@ const CODE_DIR_IN_CMD = /(^|[\\/\s"'=])\.(claude|git|husky|vscode)[. ]*([\\/\s"'
 export function touchesProtected(name: string, input: unknown) {
   const i = (input ?? {}) as { path?: unknown; command?: unknown };
   if (['write_file', 'edit_file', 'notebook_edit'].includes(name))
-    return path.relative(WORKSPACE, path.resolve(WORKSPACE, String(i.path ?? ''))).split(/[\\/]/)
+    return path.relative(ws(), path.resolve(ws(), String(i.path ?? ''))).split(/[\\/]/)
       .some(seg => CODE_DIRS.includes(seg.toLowerCase().replace(/[. ]+$/, '')));
   if (name === 'bash') {
     const cmd = String(i.command ?? '');
@@ -75,7 +81,7 @@ async function walk(dir: string, out: string[] = [], depth = 0): Promise<string[
     const f = path.join(dir, e.name);
     if (inData(f)) continue;
     if (e.isDirectory()) await walk(f, out, depth + 1);
-    else out.push(path.relative(WORKSPACE, f).replaceAll('\\', '/'));
+    else out.push(path.relative(ws(), f).replaceAll('\\', '/'));
   }
   return out;
 }
@@ -192,9 +198,9 @@ function renderNotebook(json: string) {
 }
 
 const run = (command: string) => new Promise<string>(res =>
-  exec(command, { cwd: WORKSPACE, timeout: 120000, maxBuffer: 1 << 22 }, (err, stdout, stderr) =>
+  exec(command, { cwd: ws(), timeout: 120000, maxBuffer: 1 << 22 }, (err, stdout, stderr) =>
     res(clip(`${stdout}${stderr}${err ? `\n[exit ${err.code ?? 'error'}]` : ''}`))));
-const exists = (f: string) => fs.stat(path.join(WORKSPACE, f)).then(() => true, () => false);
+const exists = (f: string) => fs.stat(path.join(ws(), f)).then(() => true, () => false);
 
 export const tools = {
   list_files: tool({
@@ -253,7 +259,7 @@ export const tools = {
     description: 'Run a shell command in the workspace (120s timeout). Set run_in_background for servers/watchers/long builds; then read output with bash_output.',
     inputSchema: z.object({ command: z.string(), run_in_background: z.boolean().optional() }),
     execute: async ({ command, run_in_background }) =>
-      run_in_background ? `Started ${startJob(command, WORKSPACE)}. Read output with bash_output.` : run(command),
+      run_in_background ? `Started ${startJob(command, ws())}. Read output with bash_output.` : run(command),
   }),
   bash_output: tool({
     description: 'Read new output from a background job since the last read, plus its status. Optional regex filter on lines.',

@@ -10,11 +10,21 @@ const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-out-'));
 process.env.OPENCLAUDE_DATA = path.join(ws, 'data');
 fs.mkdirSync(process.env.OPENCLAUDE_DATA);
 fs.writeFileSync(path.join(ws, 'data', 'config.json'), '{}');
-const { jail, setWorkspace, bashAutoAllowed, touchesProtected, fetchPublic, resolvePublic, requestPinned, unsafeWorkspace } = await import('../lib/tools.ts');
+const { jail, setWorkspace, runWithWorkspace, bashAutoAllowed, touchesProtected, fetchPublic, resolvePublic, requestPinned, unsafeWorkspace } = await import('../lib/tools.ts');
 for (const bad of [os.homedir(), os.homedir() + path.sep, path.parse(process.cwd()).root, '/']) assert.ok(unsafeWorkspace(bad), bad);
 if (process.platform === 'win32') assert.ok(unsafeWorkspace(os.homedir().toUpperCase()));
 assert.ok(!unsafeWorkspace(ws));
 setWorkspace(ws);
+
+// #13: the per-request scope wins over the process fallback — two parallel chats stay isolated.
+const ws2 = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-ws2-'));
+assert.ok(runWithWorkspace(ws2, () => jail('x.txt')).startsWith(ws2), 'store workspace wins');
+assert.ok(jail('x.txt').startsWith(ws), 'fallback restored after the scope ends');
+runWithWorkspace(ws2, () => {
+  assert.ok(jail('x.txt').startsWith(ws2));
+  runWithWorkspace(ws, () => assert.ok(jail('x.txt').startsWith(ws), 'nested scope'));
+  assert.ok(jail('x.txt').startsWith(ws2), 'outer scope intact after nested');
+});
 
 assert.ok(jail('README.md').endsWith('README.md'));
 assert.ok(jail('..foo').endsWith('..foo')); // a name starting with dots is not a parent ref
