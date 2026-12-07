@@ -43,6 +43,17 @@ async function main() {
   assert.strictEqual((await put({ allowBash: ['git status'] }, process.env.OC_ADMIN)).status, 200);
   assert.deepStrictEqual(stored().allowBash, ['git status']);
 
+  // #74: bin/openclaude.js moves OC_ADMIN from the env to globalThis (bash children must not inherit it); isAdmin still matches.
+  const admin = process.env.OC_ADMIN!;
+  const g = globalThis as { __ocAdmin?: string };
+  g.__ocAdmin = admin;
+  delete process.env.OC_ADMIN;
+  assert.strictEqual(process.env.OC_ADMIN, undefined, 'OC_ADMIN must leave the env');
+  assert.strictEqual((await put({ allowBash: ['git diff'] }, admin)).status, 200);
+  assert.strictEqual((await put({ allowBash: ['git pull'] }, 'z'.repeat(64))).status, 403); // wrong admin, real change
+  delete g.__ocAdmin;
+  process.env.OC_ADMIN = admin;
+
   fs.rmSync(dir, { recursive: true, force: true });
   console.log('config ok');
 }
