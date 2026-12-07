@@ -3,7 +3,7 @@ import path from 'path';
 import { randomUUID } from 'crypto';
 import { DATA, loadConfig } from './config';
 
-export type Schedule = { id: string; cron: string; prompt: string; enabled: boolean; lastRun?: number };
+export type Schedule = { id: string; cron: string; prompt: string; enabled: boolean; lastRun?: number; createdAt?: number; missed?: number[] };
 const FILE = path.join(DATA, 'schedules.json');
 
 export const listSchedules = async (): Promise<Schedule[]> => JSON.parse(await fs.readFile(FILE, 'utf8').catch(() => '[]'));
@@ -28,12 +28,39 @@ export function cronMatches(cron: string, d: Date) {
 
 export async function addSchedule(cron: string, prompt: string) {
   cronMatches(cron, new Date()); // validate
-  const s: Schedule = { id: `sched-${randomUUID().slice(0, 8)}`, cron, prompt, enabled: true };
+  const s: Schedule = { id: `sched-${randomUUID().slice(0, 8)}`, cron, prompt, enabled: true, createdAt: Date.now() };
   await write([...await listSchedules(), s]);
   ensureScheduler();
   return s;
 }
 export const deleteSchedule = async (id: string) => write((await listSchedules()).filter(s => s.id !== id));
+
+/** Cron fire times in (from, to] that fell while the app was closed (#15). */
+export function missedTimes(cron: string, from: number, to: number): number[] {
+  const start = Math.max(from, to - 30 * 86_400_000); // shortcut: gaps longer than 30d report only the last 30 days
+  const out: number[] = [];
+  // Strictly after `from`: a fire time equal to lastRun/createdAt already happened.
+  for (let t = Math.floor(start / 60_000) * 60_000 + 60_000; t <= to; t += 60_000)
+    try { if (cronMatches(cron, new Date(t))) out.push(t); } catch { return []; }
+  return out;
+}
+
+/** Record runs missed while the app was closed — once per launch; the next successful run moves lastRun and drops them off. */
+async function recordMissed() {
+  const list = await listSchedules();
+  const to = Date.now() - 60_000; // the current minute belongs to the 30s tick
+  let changed = false;
+  for (const s of list) {
+    const from = s.lastRun ?? s.createdAt;
+    if (!s.enabled || from === undefined || from > to) continue;
+    const times = missedTimes(s.cron, from, to);
+    if (JSON.stringify(times) !== JSON.stringify(s.missed ?? [])) {
+      if (times.length) s.missed = times; else delete s.missed;
+      changed = true;
+    }
+  }
+  if (changed) await write(list);
+}
 
 async function runHeadless(s: Schedule) {
   const { generateText, isStepCount } = await import('ai');
@@ -68,6 +95,7 @@ async function runHeadless(s: Schedule) {
 const g = globalThis as { __ocScheduler?: NodeJS.Timeout };
 export function ensureScheduler() {
   if (g.__ocScheduler) return;
+  recordMissed().catch(() => {}); // #15: surface fire times missed while the app was closed
   g.__ocScheduler = setInterval(async () => {
     const now = new Date();
     const list = await listSchedules();

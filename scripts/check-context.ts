@@ -84,6 +84,15 @@ async function main() {
   }));
   const { POST } = await import('../app/api/chat/route');
   const { saveChat, loadChat } = await import('../lib/history');
+
+  // #14: /api/chats writes data/chats to disk (the original complaint), lists it for the sidebar and reloads it.
+  const { PUT: putChat, GET: getChats } = await import('../app/api/chats/route');
+  await putChat(new Request('http://127.0.0.1/api/chats', { method: 'PUT', body: JSON.stringify({ id: 'persist1', title: 'Persisted', updated: 123, messages: [{ id: 'm1', role: 'user', parts: [{ type: 'text', text: 'hi' }] }] }) }));
+  assert(fs.existsSync(path.join(process.env.OPENCLAUDE_DATA!, 'chats', 'persist1.json')), 'chat file must exist on disk');
+  const listed = await (await getChats(new Request('http://127.0.0.1/api/chats'))).json();
+  assert(listed.some((c: { id: string }) => c.id === 'persist1'), 'sidebar list includes the saved chat');
+  const back = await (await getChats(new Request('http://127.0.0.1/api/chats?id=persist1'))).json();
+  assert.strictEqual(back.title, 'Persisted', 'reload after restart reads the same file');
   const chat = async (chatId: string, messages: UIMessage[]) => {
     const r = await POST(new Request('http://127.0.0.1/api/chat', { method: 'POST', body: JSON.stringify({ chatId, messages }) }));
     return (await r.text()).split('\n').filter(l => l.startsWith('data: {')).map(l => JSON.parse(l.slice(6)));

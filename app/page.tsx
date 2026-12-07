@@ -235,7 +235,7 @@ export default function Page() {
     if (name === 'plugin') return fetch('/api/plugins').then(r => r.json()).then(({ installed }: { installed: { id: string; enabled: boolean; skills?: number; error?: string }[] }) =>
       setNote(installed.length ? installed.map(p => `${p.enabled ? '●' : '○'} ${p.id}${p.error ? ` — error: ${p.error}` : ` — ${p.skills} skill folder(s)`}`).join('\n') + '\n\nManage in Settings → Plugins.' : 'No plugins. Browse and install them in Settings → Plugins.'));
     if (name === 'tasks') return status_('jobs').then((l: any[]) => setNote(l.length ? l.map(j => `${j.id} [${j.status}] ${j.command}`).join('\n') : 'No background jobs.'));
-    if (name === 'schedule') return status_('schedules').then((l: any[]) => setNote(l.length ? l.map(x => `${x.id}  ${x.cron}  ${x.prompt}`).join('\n') + '\n\nAsk me to create or delete schedules.' : 'No schedules. Ask me e.g. "every weekday at 9, summarize git log".'));
+    if (name === 'schedule') return status_('schedules').then((l: any[]) => setNote(l.length ? l.map(x => `${x.id}  ${x.cron}  ${x.prompt}${x.missed?.length ? `  [missed ${x.missed.length}× while closed, last ${new Date(x.missed[x.missed.length - 1]).toLocaleString()}]` : ''}`).join('\n') + '\n\nAsk me to create or delete schedules.' : 'No schedules. Ask me e.g. "every weekday at 9, summarize git log".'));
     if (name === 'permissions') {
       const [op, ...rest] = arg.split(' '); const pre = rest.join(' ').trim(); const cur = cfg?.allowBash ?? [];
       if (op === 'add' && pre) return save({ allowBash: [...new Set([...cur, pre])] }).then(ok => ok && setNote(`Allowed: ${pre}`));
