@@ -224,6 +224,16 @@ function McpTab({ cfg, onSave }: { cfg: Cfg; onSave: Props['onSave'] }) {
     else setMsg({ ok: false, text: 'Not saved' });
   };
 
+  // readOnlyHint is server-declared: trusting it lets the server skip write approval (#70).
+  const setTrusted = async (name: string, trusted: boolean) => {
+    const s = cfg.mcpServers?.[name];
+    if (!s) return;
+    const next = { ...cfg.mcpServers, [name]: { ...s, trusted } } as Cfg['mcpServers'];
+    const ok = await onSave({ mcpServers: next });
+    if (ok) { setMsg({ ok: true, text: 'Saved' }); refresh(); }
+    else setMsg({ ok: false, text: 'Not saved' });
+  };
+
   const reconnectOne = async (name: string) => {
     setBusy(prev => new Set([...prev, name]));
     try { await fetch(`/api/status?what=mcp&reconnect=${encodeURIComponent(name)}`, { method: 'POST' }); } catch {}
@@ -346,6 +356,10 @@ function McpTab({ cfg, onSave }: { cfg: Cfg; onSave: Props['onSave'] }) {
               </details>
             )}
             <div className="row">
+              <label className="row muted" title="Honor this server's read-only hints to skip write approval. Only for servers you trust.">
+                <input type="checkbox" checked={!!s.trusted} onChange={() => setTrusted(name, !s.trusted)} style={{ accentColor: 'var(--accent)' }} />
+                trust read-only hints
+              </label>
               <label className="row muted">
                 <input type="checkbox" checked={disabled} onChange={() => setDisabled(name, !disabled)} style={{ accentColor: 'var(--accent)' }} />
                 {disabled ? 'disabled' : 'enabled'}
