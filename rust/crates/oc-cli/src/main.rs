@@ -14,13 +14,38 @@ async fn main() {
     match args.first().map(String::as_str) {
         Some("--version") | Some("-V") => println!("oc-cli {}", env!("CARGO_PKG_VERSION")),
         Some("config-show") => config_show(),
+        Some("commands") => commands(),
         Some("chat") => chat(&args[1..]).await,
         _ => {
             eprintln!(
-                "usage: oc-cli --version | oc-cli config-show | oc-cli chat \"prompt\" [--workspace DIR] [--model provider/id]"
+                "usage: oc-cli --version | oc-cli config-show | oc-cli commands | oc-cli chat \"prompt\" [--workspace DIR] [--model provider/id]"
             );
             std::process::exit(2);
         }
+    }
+}
+
+/// `oc-cli commands`: every slash command a chat would offer — built-ins,
+/// `.claude/commands/*.md` custom files, and user-invocable skills (the
+/// skills-as-commands listing; the GUI slash menu is P4).
+fn commands() {
+    let cfg = config::load().unwrap_or_default();
+    for c in oc_core::commands::slash_commands(&cfg) {
+        let hint = c
+            .args
+            .as_deref()
+            .map(|a| format!(" {a}"))
+            .unwrap_or_default();
+        let via = if c.skill {
+            "skill".to_string()
+        } else {
+            c.source.unwrap_or_default()
+        };
+        println!(
+            "/{name}{hint}\t{desc}\t({via})",
+            name = c.name,
+            desc = c.desc
+        );
     }
 }
 
@@ -123,13 +148,27 @@ async fn chat(args: &[String]) {
         return;
     }
 
-    let prepared: Prepared = match agent::prepare(&cfg, &prompt, false) {
+    let prepared: Prepared = match agent::prepare(
+        &cfg,
+        &prompt,
+        agent::PrepareOpts {
+            headless: false,
+            chat_id: None,
+            skill: None,
+        },
+    )
+    .await
+    {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
         }
     };
+    if let Some(reason) = &prepared.blocked {
+        println!("Blocked by UserPromptSubmit hook: {reason}");
+        return;
+    }
     let client = ChatClient::new(
         provider.base_url,
         keys,

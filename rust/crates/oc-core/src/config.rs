@@ -245,6 +245,56 @@ fn unknown_provider(spec: &str) -> String {
     format!("Unknown provider in model \"{spec}\". Use <provider-id>/<model-id>.")
 }
 
+/// #48: what a model accepts (max input tokens) — the provider's reported
+/// `context_length`, then a table for models that don't report one, then a
+/// conservative floor so unknown models compact early instead of overflowing.
+pub const FALLBACK_WINDOW: u64 = 8000;
+
+const KNOWN_WINDOWS: [(&str, u64); 11] = [
+    ("gpt-4o", 128_000),
+    ("gpt-4.1", 1_047_576),
+    ("gpt-4-turbo", 128_000),
+    ("gpt-5", 400_000),
+    ("o3", 200_000),
+    ("o4-mini", 200_000),
+    ("claude", 200_000),
+    ("gemini-2.5", 1_048_576),
+    ("llama-3.3", 128_000),
+    ("deepseek", 65_536),
+    ("qwen2.5", 32_768),
+];
+
+/// Match on the last id segment so "open_router/meta/llama-3.3-70b" and dated
+/// snapshots like "gpt-4o-2024-11-20" still hit the table; longest key wins.
+fn known_window(model: &str) -> Option<u64> {
+    let id = model.rsplit('/').next().unwrap_or(model).to_lowercase();
+    let mut best: Option<(&str, u64)> = None;
+    for (k, v) in KNOWN_WINDOWS {
+        let hit = id == k || id.starts_with(&format!("{k}-"));
+        if hit && best.is_none_or(|(bk, _)| k.len() > bk.len()) {
+            best = Some((k, v));
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+pub fn resolve_window(reported: Option<u64>, model: &str) -> u64 {
+    reported
+        .or_else(|| known_window(model))
+        .unwrap_or(FALLBACK_WINDOW)
+}
+
+/// Tokens a model accepts: per-model override, then the global default, then
+/// what's built in (`windowFor` in lib/config.ts).
+pub fn window_for(c: &Config, model: &str) -> u64 {
+    c.context_windows
+        .as_ref()
+        .and_then(|m| m.get(model))
+        .copied()
+        .or(c.context_window)
+        .unwrap_or_else(|| resolve_window(None, model))
+}
+
 /// Mirror of the TS `Config` type, field for field. Unknown top-level fields
 /// (the TS code spreads raw JSON) survive a load/save round-trip via `extra`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

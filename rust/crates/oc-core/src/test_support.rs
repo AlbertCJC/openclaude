@@ -6,13 +6,26 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// Serializes tests that mutate process-global state (OPENCLAUDE_DATA) so the
 /// ported config/jail scripts never race each other.
 pub(crate) fn env_lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// True when `node` is on PATH — the ported hook assertions run their
+/// commands through it (the TS scripts did the same).
+pub(crate) fn have_node() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| {
+        std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    })
 }
 
 /// One request the mock received (body parsed by the test as needed).
