@@ -35,7 +35,13 @@ const MODES = {
 const RECENT_KEY = 'oc_recent_models';
 const shortModel = (m: string) => m.split('/').slice(1).join('/');
 const HISTORY_KEY = 'oc_history';
-const loadHistory = (): string[] => { try { return JSON.parse(localStorage.getItem(HISTORY_KEY) ?? '[]'); } catch { return []; } };
+// Stored entries must survive corrupt/foreign values: non-array JSON parses fine but would crash callers.
+const loadHistory = (): string[] => {
+  try {
+    const v = JSON.parse(localStorage.getItem(HISTORY_KEY) ?? '[]');
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+  } catch { return []; }
+};
 const NEXT_MODE = { ask: 'auto', auto: 'plan', plan: 'ask' } as const;
 
 type Artifact = { id: string; title: string; html: string };
@@ -184,11 +190,12 @@ export default function Page() {
     fetch('/api/chats', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: chatId, title: t, updated: Date.now(), messages, workspace: cfg?.workspace }) })
       .then(refreshChats);
   }, [busy, messages, chatId, title]); // eslint-disable-line react-hooks/exhaustive-deps -- workspace captured at save time
-  const newChat = () => { stop(); setMessages([]); setQueue([]); setShownId(null); setTitle(''); setChatId(newId()); setView('chat'); };
+  const newChat = () => { stop(); setMessages([]); setQueue([]); setShownId(null); setTitle(''); setChatId(newId()); setView('chat'); hist.current = { i: -1, draft: '' }; };
   const openChat = async (id: string) => {
     const c = await fetch(`/api/chats?id=${encodeURIComponent(id)}`).then(r => (r.ok ? r.json() : null));
     if (!c) return setNote('Conversation not found.');
     stop(); setQueue([]); setChatId(c.id); setTitle(c.title); setMessages(c.messages); setShownId(null); setNote(''); setView('chat');
+    hist.current = { i: -1, draft: '' }; // recall index points into the previous chat's message list
   };
   const [resumeOpen, setResumeOpen] = useState(false);
   const status_ = (what: string) => fetch(`/api/status?what=${what}&id=${encodeURIComponent(chatId)}`).then(r => r.json());
@@ -287,8 +294,10 @@ export default function Page() {
       if (!parseCommand(text, allCommands)) setFiles([]); // text send consumes attachments; commands leave them for the next message
       deliver(text, sent);
     }
-    const h = loadHistory().filter(x => x !== text);
-    try { localStorage.setItem(HISTORY_KEY, JSON.stringify([...h, text].slice(-50))); } catch { /* private mode: history just won't persist */ }
+    if (text.trim()) { // files-only sends have no text to recall
+      const h = loadHistory().filter(x => x !== text);
+      try { localStorage.setItem(HISTORY_KEY, JSON.stringify([...h, text].slice(-50))); } catch { /* private mode: history just won't persist */ }
+    }
     hist.current = { i: -1, draft: '' };
     setInput('');
   };
@@ -305,8 +314,11 @@ export default function Page() {
     drain.current = !deliver(next.text, next.files);
   }, [busy, queue]); // eslint-disable-line react-hooks/exhaustive-deps -- deliver reads fresh sendMessage/command handlers each run
   // Shell-style recall (#50): ↑ on the first line / ↓ on the last line walk sent messages; past the newest restores the draft.
+  // Source: this chat's user messages (covers chats loaded from the server) plus the last 50 sent across chats.
   const recall = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    const t = e.currentTarget, h = loadHistory(), { i, draft } = hist.current;
+    const t = e.currentTarget, { i, draft } = hist.current;
+    const chat = messages.filter(m => m.role === 'user').map(m => (m.parts.find(p => p.type === 'text') as any)?.text).filter((x): x is string => typeof x === 'string');
+    const h = [...new Set([...loadHistory(), ...chat])];
     const up = e.key === 'ArrowUp';
     if (up ? t.selectionStart > (t.value.indexOf('\n') + 1 || Infinity) - 1 : t.selectionEnd < t.value.lastIndexOf('\n') + 1) return;
     const next = up ? (i === -1 ? h.length - 1 : i - 1) : (i === -1 ? -1 : i + 1);
