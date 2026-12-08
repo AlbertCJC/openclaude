@@ -5,6 +5,7 @@ import { loadChat, saveChat } from './history';
 import { windowFor, type Config } from './config';
 import { PROMPTS } from './commands';
 import { embedderFor, KINDS, reconcile, type Fact } from './memory';
+import { loadHooks, runHooks } from './hooks';
 
 export const COMPACT_AT = 0.75;
 export const KEEP_TURNS = 4;
@@ -55,8 +56,9 @@ const render = (msgs: UIMessage[]) => msgs.map(m => `${m.role.toUpperCase()}:\n$
 export const parseFacts = (t: string): Fact[] => [...t.matchAll(/^\s*[-*]\s*\[(\w+)\]\s*(.+)$/gm)]
   .map(m => ({ kind: (KINDS as readonly string[]).includes(m[1].toLowerCase()) ? m[1].toLowerCase() : 'fact', text: m[2].trim() }));
 
-/** Fold `old` into the previous summary, in chunks that fit the summarizer. Also returns durable facts for long-term memory. */
-export async function summarize(model: LanguageModel, prev: string | undefined, old: UIMessage[], budgetChars: number) {
+/** Fold `old` into the previous summary, in chunks that fit the summarizer. Also returns durable facts for long-term memory.
+ * `hookCtx` (PreCompact stdout, #76) is extra context for the summarizer. */
+export async function summarize(model: LanguageModel, prev: string | undefined, old: UIMessage[], budgetChars: number, hookCtx = '') {
   const chunks: string[] = [];
   let cur = '';
   for (const m of old) {
@@ -69,7 +71,7 @@ export async function summarize(model: LanguageModel, prev: string | undefined, 
   const facts: Fact[] = [];
   for (const c of chunks) {
     const { text } = await generateText({ model, system: PROMPTS.compact,
-      prompt: `${summary ? `<previous_summary>\n${summary}\n</previous_summary>\n\n` : ''}<conversation>\n${c}\n</conversation>` });
+      prompt: `${hookCtx ? `<hook_context>\n${hookCtx}\n</hook_context>\n\n` : ''}${summary ? `<previous_summary>\n${summary}\n</previous_summary>\n\n` : ''}<conversation>\n${c}\n</conversation>` });
     const [s, f = ''] = text.split(/^\s*FACTS:\s*$/m);
     if (!s.trim()) throw new Error('Summarizer returned nothing');
     summary = s.trim();
@@ -97,11 +99,15 @@ export async function fitContext(o: FitOpts) {
   };
   let rest = o.messages.slice(start), m = measure(rest), compactedNow = 0;
   if (o.force || m.used > COMPACT_AT * window) {
+    // PreCompact (#76): stdout goes to the summarizer as extra context; hook failures never block compaction.
+    const hookCtx = await loadHooks(o.cfg)
+      .then(h => runHooks(h, 'PreCompact', { trigger: o.force ? 'manual' : 'auto' }, o.cfg.workspace))
+      .catch(() => ({ context: '' })).then(r => r.context);
     for (const keep of o.force ? [1] : [KEEP_TURNS, 1]) {
       const [old] = splitAtTurn(rest, keep);
       if (!old.length) continue;
       try {
-        const r = await summarize(o.model, summary, old, window * 2);
+        const r = await summarize(o.model, summary, old, window * 2, hookCtx);
         summary = r.summary; upTo = old.at(-1)!.id; at = Date.now();
         compactedNow += old.length; start += old.length;
         rest = rest.slice(old.length); m = measure(rest);

@@ -34,7 +34,7 @@ export function Settings({ cfg, onSave, groups, tab, setTab, onClose }: Props) {
         {tab === 'providers' && <ProvidersTab cfg={cfg} onSave={onSave} />}
         {tab === 'mcp' && <McpTab cfg={cfg} onSave={onSave} />}
         {tab === 'hooks' && <JsonTab key="hooks" title="Hooks" value={cfg.hooks}
-          hint="Claude Code settings.json &quot;hooks&quot; format (PreToolUse, PostToolUse, UserPromptSubmit). Commands run on your computer; exit code 2 blocks."
+          hint="Claude Code settings.json &quot;hooks&quot; format (PreToolUse, PostToolUse, UserPromptSubmit, Stop, SessionStart, PreCompact). Commands run on your computer; exit code 2 blocks."
           onSave={v => onSave({ hooks: v as Cfg['hooks'] })} />}
         {tab === 'permissions' && <PermissionsTab cfg={cfg} onSave={onSave} />}
         {tab === 'plugins' && <PluginsTab />}

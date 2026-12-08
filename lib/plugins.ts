@@ -7,7 +7,7 @@ import { DATA, loadConfig, saveConfig, type Config } from './config';
 import type { McpServer } from './mcp';
 import type { Root } from './skills';
 
-export const HOOK_EVENTS = ['PreToolUse', 'PostToolUse', 'UserPromptSubmit'];
+export const HOOK_EVENTS = ['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'Stop', 'SessionStart', 'PreCompact'];
 const NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const PDIR = () => path.join(DATA, 'plugins');
 const MDIR = () => path.join(DATA, 'marketplaces');

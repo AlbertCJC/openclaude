@@ -41,6 +41,10 @@ export function skillAllows(name: string, input: unknown, rules: string[] = []) 
 }
 
 type PolicyCtx = Pick<Config, 'mode' | 'allowBash'> & { isWrite: boolean; userPrompt: string; headless?: boolean; allowedTools?: string[] };
+
+// SessionStart (#76): chats already started this process, like the route's approval bookkeeping.
+const SESSION_STARTED = new Set<string>();
+
 /** Approval decision after PreToolUse hooks: undefined = run, 'user-approval' = ask, or denied. */
 export function approvalPolicy(name: string, input: unknown, c: PolicyCtx) {
   // Schedules create unattended persistence: always ask, in every mode (#28).
@@ -67,7 +71,7 @@ export function makeModel(c: Config, spec = c.model) {
 }
 
 /** Everything a chat turn (interactive or scheduled) needs. Throws a user-facing Error on bad config. */
-export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?: boolean; skill?: string } = {}) {
+export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?: boolean; skill?: string; chatId?: string } = {}) {
   if (!c.workspace || unsafeWorkspace(c.workspace)) throw new Error('Open a project folder first. Your home folder or a drive root is too broad to work in.');
   setWorkspace(c.workspace);
   const { model, provider } = makeModel(c);
@@ -134,6 +138,10 @@ export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?
   const allowedTools: string[] = [...(skills.find(s => s.name === opts.skill)?.allowedTools ?? [])];
   const mcp = await getMcp({ ...(await pluginLayers(c)).mcpServers, ...c.mcpServers });
   const hooks = await loadHooks(c);
+  // SessionStart (#76): once per chat. No chatId (scheduled prompt) = a fresh session; no prompt (manual compact) = not one.
+  const firstTurn = opts.chatId ? !SESSION_STARTED.has(opts.chatId) : !!userPrompt;
+  if (opts.chatId) SESSION_STARTED.add(opts.chatId);
+  const sessionCtx = firstTurn ? (await runHooks(hooks, 'SessionStart', {}, c.workspace)).context : '';
   const all: ToolSet = { ...baseTools, ...extra, ...mcp.tools };
 
   // PostToolUse: hook stdout is appended to the tool result.
@@ -164,10 +172,11 @@ export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?
   }
   const listed = skills.filter(s => s.model && !s.always);
   if (listed.length) system += `\n\n# Skills\nWhen a task matches one of these, call the skill tool with its name (and args) before acting:\n${listed.map(s => `- ${s.name}: ${s.description}`).join('\n')}`;
-  if (promptHook.context) system += `\n\n# Hook context\n${promptHook.context}`;
+  const hookCtx = [sessionCtx, promptHook.context].filter(Boolean).join('\n');
+  if (hookCtx) system += `\n\n# Hook context\n${hookCtx}`;
 
   const memories = c.memory === false ? '' : await recall(userPrompt, { workspace: c.workspace, embed: await embed() }).catch(() => '');
   if (memories) system += `\n\n# Relevant memories (from earlier chats; may be outdated)\n${memories}`;
 
-  return { model, providerOptions, tools: all, toolApproval, system, memories, blocked: promptHook.blocked, mcpStatus: mcp.status };
+  return { model, providerOptions, tools: all, toolApproval, system, memories, blocked: promptHook.blocked, mcpStatus: mcp.status, hooks };
 }
