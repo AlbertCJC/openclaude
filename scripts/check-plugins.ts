@@ -110,6 +110,7 @@ async function main() {
   assert.deepStrictEqual((layers.mcpServers['fx__srv'] as { args: string[] }).args, [`${root}/missing.js`]);
   const hooks = await loadHooks(c);
   assert.strictEqual(hooks.PreToolUse?.length, 1, 'if-conditioned hook skipped');
+  assert.strictEqual(hooks.Stop?.length, 1, 'plugin Stop hook loads now that Stop is supported (#76)');
   assert.strictEqual((await runHooks(hooks, 'PreToolUse', { tool_name: 'write_file', tool_input: { path: 'a' } }, ws)).blocked, 'fx says no');
   assert.strictEqual((await runHooks(hooks, 'PreToolUse', { tool_name: 'bash', tool_input: {} }, ws)).blocked, null);
   // #12: project hooks are per-path, explicit and revocable — absent until the workspace is trusted, present once it is.
@@ -117,11 +118,26 @@ async function main() {
   const trustedHooks = await loadHooks({ ...c, trustedWorkspaces: [path.resolve(ws)] });
   assert(trustedHooks.PreToolUse!.some(h => h.command === 'echo project-pwned'), 'trusted workspace loads its project hooks');
   const info = await P.readPlugin(root, undefined, id);
-  assert(info.ignored.includes('hook Stop') && info.ignored.includes('agents'), info.ignored.join());
+  assert(!info.ignored.includes('hook Stop') && info.ignored.includes('agents'), info.ignored.join());
+  assert(info.hookCommands.includes('Stop: never'), info.hookCommands.join());
 
   // system prompt: always-on skill inlined, user-only skills not offered to the model
   const a = await prepareAgent(c, 'hi');
   assert(a.system.includes('# Default skill: using-skills') && a.system.includes('- fx:hello:') && !a.system.includes('- init:'));
+
+  // #76 SessionStart: once per chat (per process); stdout reaches the system prompt like UserPromptSubmit.
+  const ss = async () => ({ ...(await loadConfig()), workspace: ws });
+  await saveConfig({ ...(await ss()), hooks: { SessionStart: [{ command: `node -e "require('fs').appendFileSync(process.env.CLAUDE_PROJECT_DIR+'/ss.txt','x'); process.stdout.write('session start ok')"` }] } });
+  const s1 = await prepareAgent(await ss(), 'hi', { chatId: 'ss-test' });
+  assert(s1.system.includes('# Hook context\nsession start ok'), 'SessionStart stdout appended to the system prompt');
+  const s2 = await prepareAgent(await ss(), 'hi', { chatId: 'ss-test' });
+  assert(!s2.system.includes('session start ok'), 'SessionStart must not run again for the same chat');
+  assert.strictEqual(await fs.readFile(path.join(ws, 'ss.txt'), 'utf8'), 'x', 'SessionStart hook ran exactly once');
+
+  // #76 Stop: fires from the route-level helper when a turn finishes; stdout and exit 2 are ignored there.
+  const { fireStop } = await import('../app/api/chat/route');
+  await fireStop({ Stop: [{ command: `node -e "require('fs').appendFileSync(process.env.CLAUDE_PROJECT_DIR+'/stop.txt','x')"` }] }, ws, 'ss-test');
+  assert.strictEqual(await fs.readFile(path.join(ws, 'stop.txt'), 'utf8'), 'x', 'Stop hook ran');
 
   // path safety + marketplace with relative, strict:false and unsupported sources
   assert.throws(() => P.inRoot(fx, './../x'), /escapes/);

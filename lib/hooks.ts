@@ -4,9 +4,9 @@ import path from 'path';
 import type { Config } from './config';
 import { pluginLayers } from './plugins';
 
-export type HookEvent = 'PreToolUse' | 'PostToolUse' | 'UserPromptSubmit';
+export type HookEvent = 'PreToolUse' | 'PostToolUse' | 'UserPromptSubmit' | 'Stop' | 'SessionStart' | 'PreCompact';
 type Hook = { matcher?: string; command: string; timeout?: number };
-type Hooks = Partial<Record<HookEvent, Hook[]>>;
+export type Hooks = Partial<Record<HookEvent, Hook[]>>;
 type Raw = { matcher?: string; command?: string; type?: string; if?: string; async?: boolean; asyncRewake?: boolean; timeout?: number; hooks?: Raw[] };
 
 // Accepts our flat form and Claude Code's: [{matcher, hooks:[{type:'command',command}]}].

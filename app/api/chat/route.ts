@@ -5,6 +5,7 @@ import { prepareAgent } from '@/lib/agent';
 import { runWithWorkspace } from '@/lib/tools';
 import { addUsage, loadChat } from '@/lib/history';
 import { fitContext, learnOverhead, OVERFLOW, trimStep, type CtxStats } from '@/lib/context';
+import { runHooks, type Hooks } from '@/lib/hooks';
 
 export const maxDuration = 300;
 
@@ -24,6 +25,10 @@ const errText = (e: unknown) => {
   const code = (e as { statusCode?: number })?.statusCode;
   return (code && AUTH_HINT[code]) || (e instanceof Error ? e.message : String(e));
 };
+
+/** Stop (#76): the turn is over, so stdout has nowhere to add and exit 2 is a no-op; fire and forget. */
+export const fireStop = (hooks: Hooks, cwd: string, chatId?: string) =>
+  runHooks(hooks, 'Stop', { chat_id: chatId ?? null }, cwd).catch(() => {});
 
 /** The model said the prompt was too long: remember a smaller window for it so the next estimate compacts earlier. */
 async function shrinkWindow(c: Config) {
@@ -45,7 +50,7 @@ export async function POST(req: Request) {
   const meta = last?.role === 'user' ? (last.metadata as { skill?: string; skillText?: string } | undefined) : undefined;
   const skill = meta?.skill; // grants that skill's allowed-tools this turn
   const skillText = meta?.skillText; // skill body, delivered to the model via the system prompt (kept out of the visible chat)
-  try { a = await prepareAgent(c, prompt, { skill }); } catch (e) { return new Response((e as Error).message, { status: 400 }); }
+  try { a = await prepareAgent(c, prompt, { skill, chatId: id }); } catch (e) { return new Response((e as Error).message, { status: 400 }); }
   if (a.blocked) return new Response(`Blocked by UserPromptSubmit hook: ${a.blocked}`, { status: 400 });
 
   const run = async (force: boolean) => {
@@ -64,7 +69,8 @@ export async function POST(req: Request) {
       experimental_toolApprovalSecret: APPROVAL_SECRET,
       onError: ({ error }) => { if (!OVERFLOW.test(errText(error))) console.error(error); }, // overflow is retried below
       onStepFinish: s => { lastStep = s.usage; },
-      onFinish: ({ totalUsage, steps }) => {
+      onFinish: ({ totalUsage, steps, finishReason }) => {
+        if (finishReason !== 'error') fireStop(a.hooks, c.workspace, id); // a failed/overflow stream is retried, not a finished turn
         if (!id) return;
         addUsage(id, totalUsage.inputTokens ?? 0, totalUsage.outputTokens ?? 0)
           .then(() => learnOverhead(id, steps[0]?.usage.inputTokens, ctx.estimateNoOverhead)).catch(() => {});
