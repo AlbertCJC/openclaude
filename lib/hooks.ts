@@ -44,10 +44,14 @@ export function matches(matcher: string | undefined, tool: string) {
 const run = (command: string, input: string, cwd: string, timeout = 30) => new Promise<{ code: number; stdout: string; stderr: string }>(res => {
   const p = spawn(command, { cwd, shell: true, windowsHide: true, timeout: timeout * 1000, env: { ...process.env, CLAUDE_PROJECT_DIR: cwd } });
   let stdout = '', stderr = '';
+  // Windows: the spawn timeout kills the shell, but grandchildren keep the stdio pipes, so 'close'
+  // may never fire — resolve at the deadline ourselves or a hung hook hangs the chat forever.
+  const done = (code: number) => { clearTimeout(timer); res({ code, stdout, stderr }); };
+  const timer = setTimeout(() => done(1), timeout * 1000);
   p.stdout.on('data', b => (stdout += b));
   p.stderr.on('data', b => (stderr += b));
-  p.on('close', code => res({ code: code ?? 1, stdout, stderr }));
-  p.on('error', e => res({ code: 1, stdout, stderr: String(e) }));
+  p.on('close', code => done(code ?? 1));
+  p.on('error', e => { clearTimeout(timer); res({ code: 1, stdout, stderr: String(e) }); });
   p.stdin.on('error', () => {}); // hook may exit before reading stdin
   p.stdin.end(input);
 });
