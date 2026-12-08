@@ -16,3 +16,6 @@ mod jobs;
 /// hosts the mock SSE provider; only compiled for `cargo test`.
 #[cfg(test)]
 pub(crate) mod test_support;
+
+pub mod mcp;
+pub mod memory;
