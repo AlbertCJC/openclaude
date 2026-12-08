@@ -1,0 +1,34 @@
+name: rust
+
+# Additive to ci.yml (which covers TS on every PR): this workflow only runs the
+# Rust workspace gates, and only when Rust files change.
+on:
+  push:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust.yml'
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust.yml'
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: fmt
+        working-directory: rust
+        run: cargo fmt --check
+      - name: clippy
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test
+        working-directory: rust
+        run: cargo test --workspace
+      - name: build (links oc-gui)
+        working-directory: rust
+        run: cargo build --workspace

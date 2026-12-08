@@ -1,0 +1,7 @@
+[package]
+name = "oc-gui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+eframe.workspace = true
