@@ -1,4 +1,4 @@
-// API keys are encrypted at rest when safeStorage is available, and plaintext configs migrate. Run: npm test
+// API keys are encrypted at rest (enc: via OC_KEY, enc2: machine-bound fallback), and plaintext configs migrate. Run: npm test
 import assert from 'assert';
 import fs from 'fs';
 import os from 'os';
@@ -42,16 +42,38 @@ async function main() {
   assert.deepEqual((await loadConfig()).keys.open_router, ['enc:AAAA']);
   kc.dec = goodDec;
 
-  // Outside Electron there is no safeStorage: plaintext stays plaintext, enc: keys are kept untouched.
+  // #72: outside the desktop app there is no OC_KEY — plaintext migrates to the machine-bound enc2: format, never left on disk.
   delete (globalThis as Record<string, unknown>).__ocCrypto;
   fs.writeFileSync(file, JSON.stringify({ keys: { open_router: [KEY] } }));
-  assert.deepEqual((await loadConfig()).keys.open_router, [KEY]);
-  assert.ok(!fs.readFileSync(file, 'utf8').includes('enc:'), 'without crypto nothing migrates');
+  const disk = () => fs.readFileSync(file, 'utf8');
+  assert.deepEqual((await loadConfig()).keys.open_router, [KEY]); // decrypts on load
+  assert.match(JSON.parse(disk()).keys.open_router[0], /^enc2:/, 'plaintext must migrate to enc2:');
+  assert.ok(!disk().includes(KEY), 'no plaintext key material in config.json after save');
   await saveConfig(await loadConfig());
-  assert.ok(fs.readFileSync(file, 'utf8').includes(KEY), 'without crypto keys save as-is');
+  assert.ok(!disk().includes('enc2:enc2:'), 'enc2 keys must not be double-encoded');
+  assert.ok(!disk().includes(KEY));
+  assert.deepEqual((await loadConfig()).keys.open_router, [KEY]); // round-trips
+  const enc2Val = JSON.parse(disk()).keys.open_router[0];
+
+  // #72 wrong machine/user: an enc2: key that does not decrypt is kept as-is — unusable but present, disk untouched.
+  const salt = fs.readFileSync(path.join(dir, '.key'), 'utf8');
+  fs.writeFileSync(path.join(dir, '.key'), 'f'.repeat(32)); // different install -> different derived key
+  const foreign = JSON.parse(disk()).keys.open_router[0];
+  assert.strictEqual((await loadConfig()).keys.open_router[0], foreign, 'mismatched machine keeps the enc2 value');
+  assert.strictEqual(JSON.parse(disk()).keys.open_router[0], foreign, 'a failed decrypt must never rewrite the config');
+  fs.writeFileSync(path.join(dir, '.key'), salt); // salt restored -> derived key works again
+  assert.deepEqual((await loadConfig()).keys.open_router, [KEY]);
+
+  // enc: keys (OC_KEY/DPAPI flow) are kept untouched without crypto.
   fs.writeFileSync(file, JSON.stringify({ keys: { open_router: ['enc:ZZZ'] } }));
   assert.deepEqual((await loadConfig()).keys.open_router, ['enc:ZZZ'], 'enc: key kept without crypto');
+
+  // Back to the desktop app: an enc2: key re-encrypts to enc: on save (prefer OC_KEY when present).
   (globalThis as Record<string, unknown>).__ocCrypto = kc;
+  fs.writeFileSync(file, JSON.stringify({ keys: { open_router: [enc2Val] } }));
+  assert.deepEqual((await loadConfig()).keys.open_router, [KEY]);
+  assert.match(JSON.parse(disk()).keys.open_router[0], /^enc:/, 'OC_KEY present upgrades enc2 -> enc:');
+  assert.ok(!disk().includes(KEY));
 
   // #19 rotation: resolveModel hands the provider's key list to the fetch wrapper, empty entries dropped.
   assert.deepEqual(resolveModel({ ...c, keys: { open_router: ['k1', '', 'k2'] } }, 'open_router/openrouter/free').keys, ['k1', 'k2']);
