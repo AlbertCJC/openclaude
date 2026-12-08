@@ -5,3 +5,4 @@ edition.workspace = true
 
 [dependencies]
 oc-core = { path = "../oc-core" }
+tokio.workspace = true

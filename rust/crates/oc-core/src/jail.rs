@@ -4,9 +4,9 @@
 //!
 //! Known gaps vs lib/tools.ts (P0 scope, see docs/rust-desktop-plan.md):
 //! - `runWithWorkspace` (AsyncLocalStorage, #13) is not ported; `set_workspace`
-//!   is the process/thread fallback. P1/P2 adds the per-request scope.
-//! - `fetchPublic` / `requestPinned` (HTTP + pinning) are P1; the blocked-address
-//!   matrix is tested through `resolve_public` instead.
+//!   is the process/thread fallback (single-threaded runs, like Node's loop).
+//! - `fetchPublic` / `requestPinned` live in `tools.rs` (P1) with their own
+//!   pin test; the blocked-address matrix is tested through `resolve_public`.
 
 use crate::config::data_dir;
 use regex::Regex;
@@ -18,9 +18,11 @@ use std::sync::OnceLock;
 use thiserror::Error;
 
 thread_local! {
-    // P0 gap: TS scopes the workspace per request via AsyncLocalStorage (#13);
-    // this thread-local is the setWorkspace fallback (tests, single-user CLI).
-    // P1/P2 ports run_with_workspace as a scope stack on top of it.
+    // TS scopes the workspace per request via AsyncLocalStorage (#13); this
+    // thread-local is the setWorkspace fallback. P1's agent loop runs on a
+    // current-thread tokio runtime (like Node's single event loop), so the
+    // workspace stays consistent for one turn; a scope stack for truly
+    // parallel turns is P2+ if a server ever needs it.
     static WORKSPACE: RefCell<PathBuf> = RefCell::new(initial_workspace());
 }
 
@@ -179,7 +181,8 @@ fn data_dirs() -> Vec<PathBuf> {
     vec![d.clone(), real(&d)]
 }
 
-fn in_data(p: &Path) -> bool {
+/// True when the path is inside the app data dir (config.json holds API keys).
+pub(crate) fn in_data(p: &Path) -> bool {
     data_dirs().iter().any(|d| is_inside(p, d))
 }
 
