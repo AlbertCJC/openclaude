@@ -67,7 +67,7 @@ export async function readPlugin(dir: string, entry?: Entry, id = '') {
     ...['agents', 'lspServers', 'channels', 'outputStyles', 'workflows', 'userConfig'].filter(k => man[k]),
   ].filter(Boolean);
   const hookCommands = Object.entries(hooks).filter(([e]) => HOOK_EVENTS.includes(e)).flatMap(([e, l]) =>
-    (l as H[]).flatMap(x => (x.hooks ?? [x]).filter(y => y.command && (y.type ?? 'command') === 'command' && !y.if && !y.async && !y.asyncRewake).map(y => `${e}: ${y.command}`)));
+    (l as H[]).flatMap(x => (x.hooks ?? [x]).filter(y => y.command && (y.type ?? 'command') === 'command' && !y.if).map(y => `${e}: ${y.command}`)));
   return { name, version: man.version as string | undefined, description: (man.description ?? entry?.description) as string | undefined, skillRoots, hooks, mcpServers, ignored, hookCommands, compatible: skillRoots.length > 0 || hookCommands.length > 0 || Object.keys(mcpServers).length > 0 };
 }
 
