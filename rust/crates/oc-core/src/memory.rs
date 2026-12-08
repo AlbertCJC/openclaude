@@ -494,10 +494,10 @@ fn blob(v: &[f32]) -> Vec<u8> {
 }
 
 fn vec_from_blob(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
+    // A truncated vector (not a multiple of 4) is ignored rather than fatal:
+    // TS `Float32Array` would throw, but a stray byte never reached storage.
+    let (chunks, _tail) = bytes.as_chunks::<4>();
+    chunks.iter().map(|c| f32::from_le_bytes(*c)).collect()
 }
 
 /// Port of the TS `cosine`: f64 math over the stored f32 values, -1 when the
