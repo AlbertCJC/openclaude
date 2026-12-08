@@ -514,8 +514,9 @@ mod tests {
     fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
         let t0 = Instant::now();
         while !f() {
+            // 30s: fire-and-forget node children on a loaded CI runner (parallel tests + cold start) exceeded 8s once.
             assert!(
-                t0.elapsed() < Duration::from_secs(8),
+                t0.elapsed() < Duration::from_secs(30),
                 "timeout waiting for {what}"
             );
             std::thread::sleep(Duration::from_millis(50));
