@@ -16,7 +16,7 @@ fs.mkdirSync(process.env.OPENCLAUDE_DATA);
 // Fake OpenAI-compatible model. Non-streaming calls are the summarizer; streaming calls are the chat turn.
 const sse = (chunks: object[]) => chunks.map(c => `data: ${JSON.stringify({ id: '1', object: 'chat.completion.chunk', created: 0, model: 'x', ...c })}\n\n`).join('') + 'data: [DONE]\n\n';
 const turns: { messages: { role: string; content: unknown }[] }[] = [];
-let summaries = 0, overflowNext = false;
+let summaries = 0, overflowLeft = 0; // streaming calls left that the model rejects as too long
 const model = http.createServer((req, res) => {
   let body = '';
   req.on('data', d => (body += d));
@@ -32,8 +32,8 @@ const model = http.createServer((req, res) => {
       return res.end(JSON.stringify({ id: 's', object: 'chat.completion', created: 0, model: 'x', choices: [{ index: 0, finish_reason: 'stop',
         message: { role: 'assistant', content: `## Goal\n- SUMMARY-MARK ${summaries}\nFACTS:\n- [decision] The project uses a quokka mascot` } }] }));
     }
-    if (overflowNext) {
-      overflowNext = false;
+    if (overflowLeft > 0) {
+      overflowLeft--;
       res.writeHead(400, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ error: { message: "This model's maximum context length is 20000 tokens. Please reduce the length of the messages." } }));
     }
@@ -121,7 +121,7 @@ async function main() {
 
   // 3. The model rejects the prompt as too long: the window is halved, the chat is force-compacted and the turn retried once.
   const short = history(3, 100).concat(text('u3', 'user', 'go'));
-  overflowNext = true;
+  overflowLeft = 1;
   const ev2 = await chat('ctx2', short);
   assert(ev2.some(e => e.type === 'text-delta' && e.delta === 'done') && !ev2.some(e => e.type === 'error'), JSON.stringify(ev2).slice(0, 400));
   assert.strictEqual(ev2.filter(e => e.type === 'start').length, 1, 'start chunk from the failed attempt leaked');
@@ -133,6 +133,12 @@ async function main() {
   let hits: unknown[] = [];
   for (let i = 0; i < 20 && !hits.length; i++) { await new Promise(r => setTimeout(r, 100)); hits = await searchMemory('quokka mascot', { workspace: ws }); }
   assert(hits.length, 'summary facts were not saved to memory');
+
+  // 5. Both attempts overflow: the user gets a /compact hint instead of the provider's raw error (#48).
+  overflowLeft = 2;
+  const ev3 = await chat('ctx3', short);
+  const bad = ev3.find(e => e.type === 'error');
+  assert(bad && /\/compact/.test(bad.errorText) && !/maximum context length/i.test(bad.errorText), JSON.stringify(ev3).slice(0, 400));
 
   model.close();
   console.log('context ok');

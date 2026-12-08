@@ -1,7 +1,10 @@
 import { createHash } from 'crypto';
-import { allProviders, loadConfig, type Provider } from '@/lib/config';
+import { allProviders, loadConfig, resolveWindow, windowFor, type Provider } from '@/lib/config';
 
-export type ModelGroup = { id: string; name: string; models: string[]; error?: string };
+/** #48: the id the app selects on ("<provider>/<model>") plus the window it accepts, so the UI can show and override it. */
+export type ModelInfo = { id: string; contextWindow: number };
+export type ModelGroup = { id: string; name: string; models: ModelInfo[]; error?: string };
+type ListedModel = { id: string; context_length?: number; context_window?: number; max_input_tokens?: number; top_provider?: { context_length?: number } };
 
 // ponytail: per-process cache; a provider's entry is invalidated when its keys change.
 const TTL = 5 * 60_000;
@@ -12,7 +15,12 @@ async function fetchGroup(p: Provider, keys: string[]): Promise<ModelGroup | nul
     const r = await fetch(`${p.baseURL}/models`, { headers: keys[0] ? { Authorization: `Bearer ${keys[0]}` } : {}, signal: AbortSignal.timeout(8000) });
     if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
     const data = await r.json();
-    const models = ((data.data ?? []) as { id: string }[]).map(m => `${p.id}/${m.id.replace(/^models\//, '')}`).sort();
+    // OpenRouter/Groq report context_length; a few others use a different field. Missing -> built-in table, then 8k.
+    const models = ((data.data ?? []) as ListedModel[]).map(m => {
+      const id = `${p.id}/${m.id.replace(/^models\//, '')}`;
+      const reported = m.context_length ?? m.context_window ?? m.max_input_tokens ?? m.top_provider?.context_length;
+      return { id, contextWindow: resolveWindow(reported, id) };
+    }).sort((a, b) => (a.id > b.id ? 1 : a.id < b.id ? -1 : 0));
     return { id: p.id, name: p.name, models };
   } catch (e) {
     // A local server that isn't running is simply not offered; a keyed provider shows why its list is missing.
@@ -36,5 +44,7 @@ export async function GET(req: Request) {
     if (!group?.error) cache.set(k, { at: Date.now(), group }); // failures retry on the next request
     return group;
   }));
-  return Response.json({ groups: groups.filter(Boolean) });
+  // The cache holds the raw list only: config overrides are applied per request so a Settings save shows up without waiting for the TTL.
+  return Response.json({ groups: groups.filter((g): g is ModelGroup => g !== null)
+    .map(g => ({ ...g, models: g.models.map(m => ({ ...m, contextWindow: windowFor(c, m.id, m.contextWindow) })) })) });
 }

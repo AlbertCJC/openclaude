@@ -122,7 +122,22 @@ export function resolveModel(c: Config, model: string) {
   return { provider: p, modelId: model.slice(i + 1), keys: (c.keys[p.id] ?? []).filter(Boolean) };
 }
 
-export const DEFAULT_WINDOW = 32000;
-export const windowFor = (c: Config, model = c.model) => c.contextWindows?.[model] ?? c.contextWindow ?? DEFAULT_WINDOW;
+// #48: what a model accepts (max input tokens): the provider's reported context_length, then a table for models that
+// don't report one (OpenAI, local servers), then a conservative floor so unknown models compact early instead of overflowing.
+export const FALLBACK_WINDOW = 8000;
+const KNOWN_WINDOWS: Record<string, number> = {
+  'gpt-4o': 128_000, 'gpt-4.1': 1_047_576, 'gpt-4-turbo': 128_000, 'gpt-5': 400_000, 'o3': 200_000, 'o4-mini': 200_000,
+  claude: 200_000, 'gemini-2.5': 1_048_576, 'llama-3.3': 128_000, deepseek: 65_536, 'qwen2.5': 32_768,
+};
+/** Match on the last id segment so "open_router/meta/llama-3.3-70b" and dated snapshots like "gpt-4o-2024-11-20" still hit the table; longest key wins. */
+const knownWindow = (model: string) => {
+  const id = model.split('/').pop()!.toLowerCase();
+  const hit = Object.keys(KNOWN_WINDOWS).filter(k => id === k || id.startsWith(`${k}-`)).sort((a, b) => b.length - a.length)[0];
+  return hit ? KNOWN_WINDOWS[hit] : undefined;
+};
+/** What the provider reported (context_length), else the built-in table, else the floor. */
+export const resolveWindow = (reported: number | undefined, model: string) => reported ?? knownWindow(model) ?? FALLBACK_WINDOW;
+/** Tokens a model accepts: per-model override, then the global default, then what's built in. */
+export const windowFor = (c: Config, model = c.model, reported?: number) => c.contextWindows?.[model] ?? c.contextWindow ?? resolveWindow(reported, model);
 
 export const mask = (k: string) => (k.length > 8 ? `${k.slice(0, 4)}…${k.slice(-4)}` : '••••');
