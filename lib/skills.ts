@@ -41,8 +41,8 @@ export function parseFrontmatter(text: string): { fm: Record<string, string | st
   return { fm, body: text.slice(m[0].length) };
 }
 
-const str = (v: unknown) => (Array.isArray(v) ? v.join(' ') : typeof v === 'string' ? v : undefined);
-const list = (v: unknown) => (Array.isArray(v) ? v : typeof v === 'string' ? v.match(/[^\s,()]+(?:\([^)]*\))?/g) ?? [] : []).filter(Boolean);
+export const str = (v: unknown) => (Array.isArray(v) ? v.join(' ') : typeof v === 'string' ? v : undefined);
+export const list = (v: unknown) => (Array.isArray(v) ? v : typeof v === 'string' ? v.match(/[^\s,()]+(?:\([^)]*\))?/g) ?? [] : []).filter(Boolean);
 const bool = (v: unknown, def: boolean) => (typeof v === 'string' ? /^(true|yes|on|1)$/i.test(v) || (!/^(false|no|off|0)$/i.test(v) && def) : def);
 
 async function mdFiles(dir: string, rel = ''): Promise<string[]> {

@@ -10,7 +10,7 @@ export async function GET() {
     const r = await readPlugin(p.path, p.entry, id).catch(e => ({ error: (e as Error).message }));
     if ('error' in r) return { id, enabled: p.enabled, error: r.error };
     return { id, enabled: p.enabled, name: r.name, version: r.version, description: r.description, compatible: r.compatible, ignored: r.ignored,
-      skills: r.skillRoots.length, hooks: r.hookCommands, mcp: Object.entries(r.mcpServers).map(([k, s]) => `${k}: ${'url' in s ? s.url : [s.command, ...(s.args ?? [])].join(' ')}`) };
+      skills: r.skillRoots.length, agents: r.agentDirs.length, hooks: r.hookCommands, mcp: Object.entries(r.mcpServers).map(([k, s]) => `${k}: ${'url' in s ? s.url : [s.command, ...(s.args ?? [])].join(' ')}`) };
   }));
   const marketplaces = await Promise.all(Object.keys(c.marketplaces ?? {}).map(async n => {
     const m = await readMarketplace(c, n).catch(e => ({ name: n, error: (e as Error).message }));
