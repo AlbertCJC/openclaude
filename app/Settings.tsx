@@ -341,7 +341,7 @@ function McpTab({ cfg, onSave }: { cfg: Cfg; onSave: Props['onSave'] }) {
           )}
           <div className="row">
             <label className="row muted">
-              <input type="checkbox" checked={form.disabled} onChange={e => setForm({ ...form, disabled: e.target.checked })} style={{ accentColor: 'var(--accent)' }} />
+              <input type="checkbox" checked={form.disabled} onChange={e => setForm({ ...form, disabled: e.target.checked })} />
               Start disabled
             </label>
           </div>
@@ -375,11 +375,11 @@ function McpTab({ cfg, onSave }: { cfg: Cfg; onSave: Props['onSave'] }) {
             )}
             <div className="row">
               <label className="row muted" title="Honor this server's read-only hints to skip write approval. Only for servers you trust.">
-                <input type="checkbox" checked={!!s.trusted} onChange={() => setTrusted(name, !s.trusted)} style={{ accentColor: 'var(--accent)' }} />
+                <input type="checkbox" checked={!!s.trusted} onChange={() => setTrusted(name, !s.trusted)} />
                 trust read-only hints
               </label>
               <label className="row muted">
-                <input type="checkbox" checked={disabled} onChange={() => setDisabled(name, !disabled)} style={{ accentColor: 'var(--accent)' }} />
+                <input type="checkbox" checked={disabled} onChange={() => setDisabled(name, !disabled)} />
                 {disabled ? 'disabled' : 'enabled'}
               </label>
               <button className="chip" disabled={busy.has(name)} onClick={() => reconnectOne(name)}>
