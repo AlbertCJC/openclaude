@@ -27,7 +27,7 @@ Add `--no-open` to only print the link, or run `set PORT=4000` first to pick the
 
 ## 3. Add an API key
 
-1. Click **Add API key** in the top bar (or **Providers and API keys** in the sidebar).
+1. Click **Add API key** in the top bar, or **Settings** in the sidebar → **Providers & keys**.
 2. Open a provider, click **Add key**, paste the key and save. Free keys: [OpenRouter](https://openrouter.ai/keys), [Groq](https://console.groq.com/keys), [Google AI Studio](https://aistudio.google.com/apikey), [NVIDIA NIM](https://build.nvidia.com/settings/api-keys).
 3. Pick a model at the bottom of the chat, for example `groq/llama-3.3-70b-versatile`.
 
@@ -39,11 +39,27 @@ Optional: type `/init` to have it write a `CLAUDE.md` describing the project.
 ## 5. Chat
 
 - Describe a task and press Enter. It will read files, run commands and edit code step by step.
-- **Permission mode** (next to the model): *Ask* approves every edit, *Auto-edit* only asks before shell commands, *Plan* is read-only.
-- Type `/` to see all commands, such as `/model`, `/clear`, `/resume`, `/compact` and `/help`.
+- **Mode** (next to the model): *Auto* runs whatever the approval table below allows, *Manual* asks before every change, *Plan* stays read-only until it proposes a plan you approve.
+- Type `/` to see all commands, such as `/model`, `/clear`, `/resume`, `/compact`, `/schedule`, `/trust` and `/help`.
+- Send while it's working: messages queue (up to 5) and go out one at a time as replies finish. Press `↑` on the first line of the box (or `↓` on the last) to walk back through what you sent.
+- The counter next to the send button shows how full the context window is; click it for a breakdown by part. Older messages are summarized automatically at 75%, and `/compact` summarizes them on demand.
 - HTML pages it builds open in the **Artifacts** panel with Preview, Code, Copy and Download.
 
 Your settings, keys and chats are stored in `%USERPROFILE%\.openclaude`.
+
+## Tools
+
+The model has 23 built-in tools, plus whatever the MCP servers add:
+
+- **Files**: `list_files`, `read_file`, `grep`, `write_file`, `edit_file`, `notebook_edit` (Jupyter cells).
+- **Shell**: `bash` (foreground or background job), `bash_output`, `kill_job`, `diagnostics` (runs the project's type checker or linter).
+- **Web**: `web_fetch`, `web_search`.
+- **Agent**: `task` (read-only research subagent), `skill` (load a skill), `todo_write`, `ask_user`, `exit_plan_mode`.
+- **Long-term memory**: `memory_save`, `memory_search`.
+- **Schedules**: `schedule_create`, `schedule_list`, `schedule_delete`.
+- **Output**: `create_artifact` (an HTML/SVG page in the Artifacts panel).
+
+The writes are `write_file`, `edit_file`, `bash` and `notebook_edit`; everything else runs read-only. The table below says what asks first.
 
 ## Approval policy
 
@@ -68,9 +84,37 @@ What runs unattended depends on the tool and the permission mode. This table is 
 - In a headless run anything that would ask is denied instead.
 - Known gap (#73): the "host must appear in your prompt" exfiltration guard applies to `web_fetch` only. `bash` (curl/wget) and MCP HTTP tools are not checked against your prompt — they rely on this approval table (`bash` asks outside Allow commands; MCP tools ask as writes).
 
+## Settings
+
+**Settings** in the sidebar has six tabs:
+
+- **Model** — provider, model, context-window override per model, reasoning effort, and web-search provider (Auto, Brave, Tavily, DuckDuckGo).
+- **Providers & keys** — numbered API keys per provider; key 1 is used first and later ones on auth or rate-limit errors. Add a custom OpenAI-compatible provider with an id and a base URL.
+- **Plugins** — browse marketplaces and install, enable or disable plugins (below).
+- **MCP servers** — add, import and trust MCP servers (below).
+- **Hooks** — hook commands in JSON (below).
+- **Permissions** — **Allow commands** (bash prefixes that skip approval), **Deny rules** and **Ask rules** (`Tool(pattern)` syntax, see the approval table above), and **Trusted workspaces** (whose `.claude/settings.json` hooks may run). Deny and ask rules are protected settings: changing them asks for confirmation, like Allow commands.
+
+## MCP
+
+**Settings → MCP servers** connects Model Context Protocol servers:
+
+- **Add** a server by command (`npx …`) or URL. Presets prefill **Filesystem**, **GitHub**, **Fetch** and **Memory** (secrets left blank for you to fill in). **Import** pulls servers from `~/.claude.json` and `./.mcp.json`; **Refresh** re-checks status, and `/mcp` prints it in chat.
+- A server's tools count as writes and ask for approval — unless you tick **trust read-only hints** on that server, which lets it skip write approval for tools it declares read-only. Only for servers you trust.
+
+## Hooks
+
+**Settings → Hooks** holds JSON in Claude Code's `settings.json` "hooks" format. Events: `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`, `SessionStart`, `PreCompact`. A hook's stdout is added to the context and exit code 2 blocks the action; set `async: true` to run it in the background, where it never blocks the turn or feeds context.
+
+Hooks from a workspace's `.claude/settings.json` run only in **trusted workspaces** — type `/trust` in a chat to trust the current folder (they're listed under Settings → Permissions). Plugin hooks load with the plugin. Claude Code `if` conditions aren't supported yet and are skipped with a warning.
+
+## Schedules
+
+`schedule_create` registers a cron prompt — just ask in chat, e.g. "every weekday at 9, summarize the git log"; `/schedule` lists them, including runs missed while the app was closed. When a cron fires, OpenClaude runs it headless and saves the result as a chat titled ⏰; anything that would ask for approval is denied, since no one is there to approve. Missed fire times are recorded on the next launch (up to 30 days back) and cleared after the next successful run.
+
 ## Skills and plugins
 
-- **Skills** are folders with a `SKILL.md` (same format as Claude Code). OpenClaude ships a few default ones (PDF, Word, Excel, PowerPoint, frontend design, web-app testing, MCP builder, skill creator from [anthropics/skills](https://github.com/anthropics/skills), plus `/init` and `/review`). Add your own in `~/.claude/skills/` or `<workspace>/.claude/skills/`; same name overrides the default. Type `/` to run one.
+- **Skills** are folders with a `SKILL.md` (same format as Claude Code). OpenClaude ships a few default ones (PDF, Word, Excel, PowerPoint, frontend design, web-app testing, MCP builder, skill creator from [anthropics/skills](https://github.com/anthropics/skills), plus `/init` and `/review`). It loads skills from four places: bundled with the app, installed plugins, `<workspace>/.claude/skills/` and `~/.claude/skills/`, plus `.claude/commands/*.md` markdown commands in both the project and your home folder — same name overrides the earlier one. Type `/` to run one. Shell injections (`!cmd`) inside a project skill run only in trusted workspaces (see `/trust` under Hooks).
 - **Plugins** bundle skills, commands, hooks and MCP servers. Open **Settings → Plugins** to browse Anthropic's marketplaces (`anthropic-agent-skills`, `claude-plugins-official`), add another marketplace (`owner/repo`), or install a local plugin folder. Plugins install disabled; enabling one shows the commands its hooks and MCP servers will run. Subagents, LSP servers and channels aren't supported yet and are listed as ignored.
 
 ## License
