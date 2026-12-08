@@ -1,20 +1,18 @@
 //! OpenClaude engine core, ported from the Node/TS implementation (`lib/*.ts`).
-//! Parity is enforced by tests ported from `scripts/check-*.ts` / `scripts/check-jail.mjs`
-//! (see docs/rust-desktop-plan.md).
+//! Parity is enforced by tests ported from `scripts/check-*.ts` /
+//! `scripts/check-jail.mjs` (see docs/rust-desktop-plan.md).
 
+pub mod agent;
 pub mod config;
 pub mod jail;
 pub mod policy;
+pub mod prompt;
+pub mod provider;
+pub mod tools;
 
-/// Serializes tests that mutate process-global state (OPENCLAUDE_DATA) so the
-/// ported config/jail scripts never race each other. Individual unit tests that
-/// only touch thread-local workspace state do not need it.
+mod jobs;
+
+/// Serializes tests that mutate process-global state (OPENCLAUDE_DATA) and
+/// hosts the mock SSE provider; only compiled for `cargo test`.
 #[cfg(test)]
-pub(crate) mod test_support {
-    use std::sync::{Mutex, MutexGuard};
-
-    pub(crate) fn env_lock() -> MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
+pub(crate) mod test_support;

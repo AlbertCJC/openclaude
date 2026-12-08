@@ -77,6 +77,174 @@ pub enum SearchProvider {
     Duckduckgo,
 }
 
+impl SearchProvider {
+    /// The config string form (`auto`, `brave`, `tavily`, `duckduckgo`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SearchProvider::Auto => "auto",
+            SearchProvider::Brave => "brave",
+            SearchProvider::Tavily => "tavily",
+            SearchProvider::Duckduckgo => "duckduckgo",
+        }
+    }
+}
+
+/// `SEARCH_PROVIDERS` in lib/config.ts — only the ids matter on this side
+/// (keys live in `Config.keys` under the same id; DuckDuckGo needs none).
+pub const SEARCH_PROVIDERS: [&str; 2] = ["brave", "tavily"];
+
+fn provider(
+    id: &str,
+    name: &str,
+    base_url: &str,
+    key_name: &str,
+    keys_url: Option<&str>,
+    example: &str,
+    local: bool,
+) -> Provider {
+    Provider {
+        id: id.into(),
+        name: name.into(),
+        base_url: base_url.into(),
+        key_name: key_name.into(),
+        keys_url: keys_url.map(Into::into),
+        example: example.into(),
+        local: if local { Some(true) } else { None },
+    }
+}
+
+/// `PROVIDERS` in lib/config.ts — the built-in catalog, before `Config.custom`.
+pub fn builtin_providers() -> Vec<Provider> {
+    vec![
+        provider(
+            "open_router",
+            "OpenRouter",
+            "https://openrouter.ai/api/v1",
+            "OPENROUTER_API_KEY",
+            Some("https://openrouter.ai/keys"),
+            "open_router/openrouter/free",
+            false,
+        ),
+        provider(
+            "groq",
+            "Groq",
+            "https://api.groq.com/openai/v1",
+            "GROQ_API_KEY",
+            Some("https://console.groq.com/keys"),
+            "groq/llama-3.3-70b-versatile",
+            false,
+        ),
+        provider(
+            "gemini",
+            "Google AI Studio (Gemini)",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "GEMINI_API_KEY",
+            Some("https://aistudio.google.com/apikey"),
+            "gemini/gemini-2.5-flash",
+            false,
+        ),
+        provider(
+            "nvidia_nim",
+            "NVIDIA NIM",
+            "https://integrate.api.nvidia.com/v1",
+            "NVIDIA_NIM_API_KEY",
+            Some("https://build.nvidia.com/settings/api-keys"),
+            "nvidia_nim/meta/llama-3.3-70b-instruct",
+            false,
+        ),
+        provider(
+            "cerebras",
+            "Cerebras",
+            "https://api.cerebras.ai/v1",
+            "CEREBRAS_API_KEY",
+            Some("https://cloud.cerebras.ai"),
+            "cerebras/llama-3.3-70b",
+            false,
+        ),
+        provider(
+            "mistral",
+            "Mistral",
+            "https://api.mistral.ai/v1",
+            "MISTRAL_API_KEY",
+            Some("https://console.mistral.ai/api-keys"),
+            "mistral/mistral-small-latest",
+            false,
+        ),
+        provider(
+            "deepseek",
+            "DeepSeek",
+            "https://api.deepseek.com/v1",
+            "DEEPSEEK_API_KEY",
+            Some("https://platform.deepseek.com/api_keys"),
+            "deepseek/deepseek-chat",
+            false,
+        ),
+        provider(
+            "together",
+            "Together AI",
+            "https://api.together.xyz/v1",
+            "TOGETHER_API_KEY",
+            Some("https://api.together.ai/settings/api-keys"),
+            "together/meta-llama/Llama-3.3-70B-Instruct-Turbo-Free",
+            false,
+        ),
+        provider(
+            "openai_api",
+            "OpenAI API",
+            "https://api.openai.com/v1",
+            "OPENAI_API_KEY",
+            Some("https://platform.openai.com/api-keys"),
+            "openai_api/gpt-4o-mini",
+            false,
+        ),
+        provider(
+            "ollama",
+            "Ollama (local)",
+            "http://localhost:11434/v1",
+            "OLLAMA_API_KEY",
+            None,
+            "ollama/qwen2.5",
+            true,
+        ),
+        provider(
+            "lmstudio",
+            "LM Studio (local)",
+            "http://localhost:1234/v1",
+            "LMSTUDIO_API_KEY",
+            None,
+            "lmstudio/local-model",
+            true,
+        ),
+    ]
+}
+
+/// `allProviders` in lib/config.ts: the catalog plus the user's custom providers.
+pub fn all_providers(c: &Config) -> Vec<Provider> {
+    let mut out = builtin_providers();
+    out.extend(c.custom.iter().cloned());
+    out
+}
+
+/// `resolveModel` in lib/config.ts: `"<provider-id>/<model-id>"` -> the provider,
+/// the model id and that provider's non-empty keys (key 1 first).
+pub fn resolve_model(c: &Config, spec: &str) -> Result<(Provider, String, Vec<String>), String> {
+    let (pid, mid) = spec.split_once('/').ok_or_else(|| unknown_provider(spec))?;
+    let p = all_providers(c)
+        .into_iter()
+        .find(|x| x.id == pid)
+        .ok_or_else(|| unknown_provider(spec))?;
+    let keys = c
+        .keys
+        .get(&p.id)
+        .map(|ks| ks.iter().filter(|k| !k.is_empty()).cloned().collect())
+        .unwrap_or_default();
+    Ok((p, mid.to_string(), keys))
+}
+
+fn unknown_provider(spec: &str) -> String {
+    format!("Unknown provider in model \"{spec}\". Use <provider-id>/<model-id>.")
+}
+
 /// Mirror of the TS `Config` type, field for field. Unknown top-level fields
 /// (the TS code spreads raw JSON) survive a load/save round-trip via `extra`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
