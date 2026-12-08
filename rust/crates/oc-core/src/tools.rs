@@ -2,11 +2,12 @@
 //! `clip()`, exact output formats, `fetchPublic` pinning (#71) and the SEARCH
 //! map (brave/tavily fetch + DuckDuckGo HTML parse).
 //!
-//! Known gaps vs lib/tools.ts (P1 scope, see docs/rust-desktop-plan.md):
+//! Known gaps vs lib/tools.ts (see docs/rust-desktop-plan.md):
 //! `notebook_edit`, `diagnostics`, `create_artifact`, `todo_write`, `ask_user`,
-//! `exit_plan_mode` and the P2/P3 extras (`task`, `skill`, `memory_*`,
-//! `schedule_*`, MCP) are not ported yet; `WRITE_TOOLS` still names them so the
-//! policy table stays exact.
+//! `exit_plan_mode`, `task`, `memory_*` and MCP are not ported yet;
+//! `WRITE_TOOLS` still names them so the policy table stays exact. P2's
+//! `skill` and `schedule_*` live in agent.rs as a dynamic layer over this
+//! registry, not here.
 //! Divergence: walk() sorts each directory's entries (readdir order is
 //! OS-dependent), so list_files output is deterministic.
 

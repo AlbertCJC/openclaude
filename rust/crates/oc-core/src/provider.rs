@@ -24,7 +24,7 @@ pub struct ToolCall {
 }
 
 /// One chat message in OpenAI wire shape.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
     User {
         content: String,
@@ -172,7 +172,7 @@ impl ChatClient {
         messages: &[Msg],
         tools: &[ToolDef],
         effort: Effort,
-        on_text: &mut dyn FnMut(&str),
+        on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Completion, ProviderError> {
         let mut wire: Vec<Value> = vec![json!({ "role": "system", "content": system })];
         wire.extend(
@@ -248,7 +248,7 @@ async fn error_for_status(status: u16, res: reqwest::Response) -> ProviderError 
 /// wherever it appears.
 async fn parse_stream(
     res: reqwest::Response,
-    on_text: &mut dyn FnMut(&str),
+    on_text: &mut (dyn FnMut(&str) + Send),
 ) -> Result<Completion, ProviderError> {
     let mut stream = res.bytes_stream();
     let mut buf = String::new();

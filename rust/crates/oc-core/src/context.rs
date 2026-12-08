@@ -1,0 +1,1166 @@
+//! `lib/context.ts` port — keeps each request inside the model's context
+//! window: `[rolling summary of older turns] + [older turns with clipped tool
+//! outputs] + [last KEEP_TURNS turns verbatim]`. Same prompts (the compact
+//! prompt lives verbatim in `commands::COMPACT_PROMPT`), same window math,
+//! same OVERFLOW regex.
+//!
+//! Memory extraction seam: compaction hands durable facts to a `MemorySink`
+//! (default: no-op). The parallel branch owns memory storage — this module
+//! only calls the trait.
+
+use crate::commands::COMPACT_PROMPT;
+use crate::config::{window_for, Config};
+use crate::history::{save_chat, Chat};
+use crate::hooks::{load_hooks, run_hooks, HookEvent};
+use crate::provider::Msg;
+use regex::Regex;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::agent::BoxFuture;
+
+pub const COMPACT_AT: f64 = 0.75;
+pub const KEEP_TURNS: usize = 4;
+const OLD_TOOL_CHARS: usize = 1500;
+
+/// `KINDS` in lib/memory.ts — storage is the parallel branch's; compaction
+/// only classifies the facts it extracted.
+pub const KINDS: [&str; 4] = ["fact", "decision", "preference", "todo"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fact {
+    pub kind: String,
+    pub text: String,
+}
+
+/// Compaction's output hook for long-term memory. Default: no-op.
+pub trait MemorySink {
+    fn reconcile(&mut self, facts: &[Fact], workspace: &str, chat_id: Option<&str>);
+}
+
+/// The default sink: extraction happens, nothing is stored (P3/parallel branch).
+pub struct NoopSink;
+impl MemorySink for NoopSink {
+    fn reconcile(&mut self, _facts: &[Fact], _workspace: &str, _chat_id: Option<&str>) {}
+}
+
+/// One transcript entry: the engine message plus its chat-file id (the TS
+/// UIMessage `id` that `summaryUpTo` points at).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub id: String,
+    pub msg: Msg,
+}
+
+impl Entry {
+    pub fn new(id: impl Into<String>, msg: Msg) -> Self {
+        Entry { id: id.into(), msg }
+    }
+
+    pub fn user(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self::new(
+            id,
+            Msg::User {
+                content: text.into(),
+            },
+        )
+    }
+
+    pub fn assistant(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self::new(
+            id,
+            Msg::Assistant {
+                content: Some(text.into()),
+                tool_calls: Vec::new(),
+            },
+        )
+    }
+}
+
+fn re(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("constant regex")
+}
+
+/// `tokens`: chars/4; the learned per-chat overhead absorbs the error.
+pub fn tokens(chars: usize) -> u64 {
+    chars.div_ceil(4) as u64
+}
+
+fn clip(s: &str, n: usize, why: &str) -> String {
+    if s.len() <= n {
+        return s.to_string();
+    }
+    let mut end = n.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n…[{} chars trimmed{}]", &s[..end], s.len() - n, why)
+}
+
+/// `tool_call_id -> output` for the whole slice (the UIMessage tool part
+/// carries input and output together).
+fn outputs(entries: &[Entry]) -> HashMap<&str, &str> {
+    entries
+        .iter()
+        .filter_map(|e| match &e.msg {
+            Msg::Tool {
+                tool_call_id,
+                content,
+            } => Some((tool_call_id.as_str(), content.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn sizes(entries: &[Entry]) -> (usize, usize) {
+    let outs = outputs(entries);
+    let mut text = 0;
+    let mut tools = 0;
+    for e in entries {
+        match &e.msg {
+            Msg::User { content } => text += content.len(),
+            Msg::Assistant {
+                content,
+                tool_calls,
+            } => {
+                if let Some(t) = content {
+                    text += t.len();
+                }
+                for tc in tool_calls {
+                    tools +=
+                        tc.arguments.len() + outs.get(tc.id.as_str()).map(|s| s.len()).unwrap_or(0);
+                }
+            }
+            Msg::Tool { .. } => {}
+        }
+    }
+    (text, tools)
+}
+
+/// `[older, last `keep` turns]`, cut just before a user message so a turn
+/// (and its tool calls) is never split.
+pub fn split_at_turn(entries: &[Entry], keep: usize) -> (&[Entry], &[Entry]) {
+    let mut seen = 0;
+    for i in (0..entries.len()).rev() {
+        if matches!(entries[i].msg, Msg::User { .. }) {
+            seen += 1;
+            if seen == keep {
+                return entries.split_at(i);
+            }
+        }
+    }
+    (&[], entries)
+}
+
+fn shrink_artifact(args: &str) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(args) else {
+        return args.to_string();
+    };
+    let Some(html) = v.get("html").and_then(Value::as_str) else {
+        return args.to_string();
+    };
+    let len = html.len();
+    let mut v = v;
+    v["html"] = Value::String(format!("[artifact HTML, {len} chars, omitted]"));
+    serde_json::to_string(&v).unwrap_or_else(|_| args.to_string())
+}
+
+/// Older turns: artifact HTML becomes a placeholder and long tool outputs are
+/// clipped. The model saw them in full when they were fresh. Never mutates
+/// the transcript.
+pub fn shrink(entries: &[Entry]) -> Vec<Entry> {
+    let clipped: HashMap<&str, String> = outputs(entries)
+        .into_iter()
+        .map(|(id, out)| {
+            let new = if out.len() > OLD_TOOL_CHARS {
+                clip(out, OLD_TOOL_CHARS, " from an earlier turn")
+            } else {
+                out.to_string()
+            };
+            (id, new)
+        })
+        .collect();
+    entries
+        .iter()
+        .map(|e| {
+            let mut msg = e.msg.clone();
+            if let Msg::Assistant { tool_calls, .. } = &mut msg {
+                for tc in tool_calls.iter_mut() {
+                    if tc.name == "create_artifact" {
+                        tc.arguments = shrink_artifact(&tc.arguments);
+                    }
+                }
+            }
+            if let Msg::Tool {
+                tool_call_id,
+                content,
+            } = &mut msg
+            {
+                if let Some(new) = clipped.get(tool_call_id.as_str()) {
+                    *content = new.clone();
+                }
+            }
+            Entry {
+                id: e.id.clone(),
+                msg,
+            }
+        })
+        .collect()
+}
+
+fn render(entries: &[Entry]) -> String {
+    let outs = outputs(entries);
+    entries
+        .iter()
+        .filter_map(|e| match &e.msg {
+            Msg::User { content } => Some(format!("USER:\n{content}")),
+            Msg::Assistant {
+                content,
+                tool_calls,
+            } => {
+                let mut lines: Vec<String> = Vec::new();
+                if let Some(t) = content {
+                    if !t.is_empty() {
+                        lines.push(t.clone());
+                    }
+                }
+                for tc in tool_calls {
+                    let out = outs.get(tc.id.as_str()).copied().unwrap_or("");
+                    lines.push(format!(
+                        "[tool {}] {} -> {}",
+                        tc.name,
+                        clip(&tc.arguments, 400, ""),
+                        clip(out, 800, "")
+                    ));
+                }
+                if lines.is_empty() {
+                    None
+                } else {
+                    Some(format!("ASSISTANT:\n{}", lines.join("\n")))
+                }
+            }
+            Msg::Tool { .. } => None, // rendered with its assistant
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+pub fn parse_facts(t: &str) -> Vec<Fact> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| re(r"(?m)^\s*[-*]\s*\[([A-Za-z0-9_]+)\]\s*(.+)$"));
+    re.captures_iter(t)
+        .map(|c| {
+            let kind = c[1].to_lowercase();
+            Fact {
+                kind: if KINDS.contains(&kind.as_str()) {
+                    kind
+                } else {
+                    "fact".to_string()
+                },
+                text: c[2].trim().to_string(),
+            }
+        })
+        .collect()
+}
+
+/// The summarizer: (system, prompt) → text. The agent plugs a `ChatClient`
+/// in; tests plug a fake.
+pub type Summarizer = Arc<dyn Fn(String, String) -> BoxFuture<Result<String, String>>>;
+
+fn split_facts(text: &str) -> (&str, &str) {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| re(r"(?m)^\s*FACTS:\s*$"));
+    match re.find(text) {
+        Some(m) => (&text[..m.start()], &text[m.end()..]),
+        None => (text, ""),
+    }
+}
+
+/// Fold `old` into the previous summary, in chunks that fit the summarizer.
+/// Also returns durable facts for long-term memory. `hook_ctx` (PreCompact
+/// stdout, #76) is extra context for the summarizer.
+pub async fn summarize(
+    sum: &Summarizer,
+    prev: Option<&str>,
+    old: &[Entry],
+    budget_chars: usize,
+    hook_ctx: &str,
+) -> Result<(String, Vec<Fact>), String> {
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for m in old {
+        let mut r = render(std::slice::from_ref(m));
+        if r.len() > budget_chars {
+            let mut end = budget_chars.min(r.len());
+            while end > 0 && !r.is_char_boundary(end) {
+                end -= 1;
+            }
+            r.truncate(end);
+        }
+        if !cur.is_empty() && cur.len() + r.len() > budget_chars {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push_str("\n\n");
+        }
+        cur.push_str(&r);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+
+    let mut summary = prev.unwrap_or("").to_string();
+    let mut facts: Vec<Fact> = Vec::new();
+    for c in chunks {
+        let prompt = format!(
+            "{}{}<conversation>\n{c}\n</conversation>",
+            if hook_ctx.is_empty() {
+                String::new()
+            } else {
+                format!("<hook_context>\n{hook_ctx}\n</hook_context>\n\n")
+            },
+            if summary.is_empty() {
+                String::new()
+            } else {
+                format!("<previous_summary>\n{summary}\n</previous_summary>\n\n")
+            }
+        );
+        let text = sum(COMPACT_PROMPT.to_string(), prompt).await?;
+        let (s, f) = split_facts(&text);
+        if s.trim().is_empty() {
+            return Err("Summarizer returned nothing".to_string());
+        }
+        summary = s.trim().to_string();
+        for x in parse_facts(f) {
+            if !facts.iter().any(|y| y.text == x.text) {
+                facts.push(x);
+            }
+        }
+    }
+    Ok((summary, facts))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CtxParts {
+    pub system: u64,
+    pub tool_defs: u64,
+    pub memories: u64,
+    pub summary: u64,
+    pub messages: u64,
+    pub tool_outputs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CtxStats {
+    pub window: u64,
+    pub used: u64,
+    pub parts: CtxParts,
+    pub summarized: usize,
+    pub summary_at: Option<i64>,
+    pub compacted_now: usize,
+    /// The provider's real input count (set by the caller at finish).
+    pub real: Option<bool>,
+}
+
+pub struct FitOpts<'a> {
+    pub chat_id: Option<&'a str>,
+    pub messages: Vec<Entry>,
+    pub cfg: &'a Config,
+    pub system: &'a str,
+    pub memories: &'a str,
+    pub tool_count: usize,
+    pub force: bool,
+}
+
+pub struct Fit {
+    pub messages: Vec<Msg>,
+    pub summary: Option<String>,
+    pub stats: CtxStats,
+    pub estimate_no_overhead: i64,
+}
+
+struct Measured {
+    view: Vec<Entry>,
+    parts: CtxParts,
+    used: u64,
+}
+
+fn measure(
+    rest: &[Entry],
+    system: &str,
+    memories: &str,
+    summary: Option<&str>,
+    overhead: u64,
+) -> Measured {
+    let (old, recent) = split_at_turn(rest, KEEP_TURNS);
+    let mut view = shrink(old);
+    view.extend_from_slice(recent);
+    let (text, tools) = sizes(&view);
+    let parts = CtxParts {
+        system: tokens(system.len()),
+        tool_defs: overhead,
+        memories: tokens(memories.len()),
+        summary: tokens(summary.map(str::len).unwrap_or(0)),
+        messages: tokens(text),
+        tool_outputs: tokens(tools),
+    };
+    let used = parts.system
+        + parts.tool_defs
+        + parts.memories
+        + parts.summary
+        + parts.messages
+        + parts.tool_outputs;
+    Measured { view, parts, used }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+/// `fitContext`: shapes what the model sees, compacting older turns when the
+/// estimate passes 75% of the window (or on `force`). PreCompact (#76) runs
+/// first; its stdout reaches the summarizer, a hook failure never blocks
+/// compaction.
+pub async fn fit_context(o: FitOpts<'_>, sum: &Summarizer, sink: &mut dyn MemorySink) -> Fit {
+    let chat = o.chat_id.and_then(|id| crate::history::load_chat(id).ok());
+    let window = window_for(o.cfg, &o.cfg.model);
+    let overhead = chat
+        .as_ref()
+        .and_then(|c| c.overhead)
+        .map(|v| v.max(0) as u64)
+        .unwrap_or(o.tool_count as u64 * 120); // tool schemas etc., learned later
+
+    let mut summary = chat.as_ref().and_then(|c| c.summary.clone());
+    let mut up_to = chat.as_ref().and_then(|c| c.summary_up_to.clone());
+    let mut at = chat.as_ref().and_then(|c| c.summary_at);
+    let mut start = match &up_to {
+        Some(u) => o
+            .messages
+            .iter()
+            .position(|m| m.id == *u)
+            .map(|i| i + 1)
+            .unwrap_or(0),
+        None => 0,
+    };
+    if up_to.is_some() && start == 0 {
+        // History was edited before the summary point, so it no longer applies.
+        summary = None;
+        at = None;
+    }
+
+    let mut rest: &[Entry] = &o.messages[start..];
+    let mut m = measure(rest, o.system, o.memories, summary.as_deref(), overhead);
+    let mut compacted_now = 0usize;
+    if o.force || (m.used as f64) > COMPACT_AT * (window as f64) {
+        // PreCompact (#76): stdout goes to the summarizer as extra context;
+        // a hook failure never blocks compaction (sync equivalent of the TS
+        // `.catch(() => ({context: ''}))`).
+        let hooks = load_hooks(o.cfg);
+        let hook_ctx = run_hooks(
+            &hooks,
+            HookEvent::PreCompact,
+            &serde_json::json!({ "trigger": if o.force { "manual" } else { "auto" } }),
+            Path::new(&o.cfg.workspace),
+        )
+        .context;
+        for keep in if o.force {
+            vec![1]
+        } else {
+            vec![KEEP_TURNS, 1]
+        } {
+            let (old, _) = split_at_turn(rest, keep);
+            if old.is_empty() {
+                continue;
+            }
+            let old_owned: Vec<Entry> = old.to_vec();
+            match summarize(
+                sum,
+                summary.as_deref(),
+                &old_owned,
+                (window * 2) as usize,
+                &hook_ctx,
+            )
+            .await
+            {
+                Ok((s, facts)) => {
+                    summary = Some(s);
+                    up_to = old_owned.last().map(|e| e.id.clone());
+                    at = Some(now_ms());
+                    compacted_now += old_owned.len();
+                    start += old_owned.len();
+                    rest = &rest[old_owned.len()..];
+                    m = measure(rest, o.system, o.memories, summary.as_deref(), overhead);
+                    if let Some(id) = o.chat_id {
+                        let _ = save_chat(&Chat {
+                            id: id.to_string(),
+                            summary: summary.clone(),
+                            summary_up_to: up_to.clone(),
+                            summary_at: at,
+                            ..Chat::default()
+                        });
+                    }
+                    if o.cfg.memory != Some(false) && !facts.is_empty() {
+                        sink.reconcile(&facts, o.cfg.workspace.as_str(), o.chat_id);
+                    }
+                }
+                // A failed summary sends the turn uncompacted; if that
+                // overflows, the caller forces a retry.
+                Err(_) => break,
+            }
+            if (m.used as f64) <= COMPACT_AT * (window as f64) {
+                break;
+            }
+        }
+    }
+
+    Fit {
+        messages: m.view.iter().map(|e| e.msg.clone()).collect(),
+        summary,
+        stats: CtxStats {
+            window,
+            used: m.used,
+            parts: m.parts,
+            summarized: start,
+            summary_at: at,
+            compacted_now,
+            real: None,
+        },
+        estimate_no_overhead: m.used as i64 - overhead as i64,
+    }
+}
+
+/// Learn this chat's fixed overhead (tool schemas, tokenizer error) from the
+/// provider's real input count for step 1.
+pub fn learn_overhead(chat_id: Option<&str>, real_input: Option<u64>, estimate_no_overhead: i64) {
+    let (Some(id), Some(real)) = (chat_id, real_input) else {
+        return;
+    };
+    let _ = save_chat(&Chat {
+        id: id.to_string(),
+        overhead: Some((real as i64 - estimate_no_overhead).max(0)),
+        ..Chat::default()
+    });
+}
+
+/// `prepareStep`: if one turn's own tool calls push the payload past 90%,
+/// clip tool results older than the last two messages.
+pub fn trim_step(window: u64, overhead: u64, messages: &[Msg]) -> Option<Vec<Msg>> {
+    let json = serde_json::to_string(messages).unwrap_or_default();
+    if ((tokens(json.len()) + overhead) as f64) < 0.9 * (window as f64) {
+        return None;
+    }
+    let n = messages.len();
+    Some(
+        messages
+            .iter()
+            .enumerate()
+            .map(|(i, msg)| match msg {
+                Msg::Tool {
+                    tool_call_id,
+                    content,
+                } if i + 2 < n && content.len() > OLD_TOOL_CHARS => Msg::Tool {
+                    tool_call_id: tool_call_id.clone(),
+                    content: clip(content, OLD_TOOL_CHARS, " to fit the context window"),
+                },
+                other => other.clone(),
+            })
+            .collect(),
+    )
+}
+
+/// The provider's "too long" errors, whichever wording it uses (#48).
+pub fn is_overflow(msg: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        re(r"(?i)context.{0,20}(length|window|limit)|maximum.{0,30}tokens|too (long|many tokens)|prompt is too long|reduce the length")
+    })
+    .is_match(msg)
+}
+
+/// The model rejected the prompt as too long: remember a smaller window for
+/// it so the next estimate compacts earlier (halving, floor 2000).
+pub fn shrink_window(c: &Config) -> Result<(), String> {
+    let mut fresh = crate::config::load().map_err(|e| e.to_string())?;
+    let half = (window_for(c, &c.model) / 2).max(2000);
+    let mut cw = fresh.context_windows.clone().unwrap_or_default();
+    cw.insert(c.model.clone(), half);
+    fresh.context_windows = Some(cw);
+    crate::config::save(&fresh).map_err(|e| e.to_string())
+}
+
+/// A summarizer backed by a real (mock) provider: non-tools streaming call,
+/// same as the TS `generateText({model, system: PROMPTS.compact, prompt})`.
+pub fn summarizer_for(client: crate::provider::ChatClient) -> Summarizer {
+    let client = Arc::new(client);
+    Arc::new(move |system, prompt| {
+        let client = Arc::clone(&client);
+        Box::pin(async move {
+            let msgs = vec![Msg::User { content: prompt }];
+            let mut out = String::new();
+            let c = client
+                .chat(
+                    &system,
+                    &msgs,
+                    &[],
+                    crate::config::Effort::Medium,
+                    &mut |t| out.push_str(t),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(if out.is_empty() { c.content } else { out })
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{ChatClient, ToolCall};
+    use crate::test_support::{env_lock, spawn_mock};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    /// check-context units: turn splitting never cuts a turn.
+    #[test]
+    fn split_at_turn_matrix() {
+        let tool = Msg::Tool {
+            tool_call_id: "t1".into(),
+            content: "o".repeat(5000),
+        };
+        let msgs = vec![
+            Entry::user("u1", "a"),
+            Entry::new("a1", tool),
+            Entry::user("u2", "b"),
+            Entry::assistant("a2", "c"),
+            Entry::user("u3", "d"),
+        ];
+        let (old, recent) = split_at_turn(&msgs, 2);
+        fn ids(s: &[Entry]) -> Vec<&str> {
+            s.iter().map(|e| e.id.as_str()).collect()
+        }
+        assert_eq!(ids(old), vec!["u1", "a1"]);
+        assert_eq!(ids(recent), vec!["u2", "a2", "u3"]);
+        assert!(split_at_turn(&msgs, 9).0.is_empty());
+        assert!(split_at_turn(&msgs, 0).0.is_empty(), "keep=0 never splits");
+    }
+
+    /// check-context units: shrink clips old outputs and artifact HTML but
+    /// never mutates the transcript.
+    #[test]
+    fn shrink_clips_without_mutation() {
+        let tool = Msg::Tool {
+            tool_call_id: "t1".into(),
+            content: "o".repeat(5000),
+        };
+        let art_args = json!({"title": "T", "html": "<p>".repeat(3000)}).to_string();
+        let art = Msg::Assistant {
+            content: None,
+            tool_calls: vec![ToolCall {
+                id: "t2".into(),
+                name: "create_artifact".into(),
+                arguments: art_args,
+            }],
+        };
+        let entries = vec![
+            Entry::new(
+                "a1",
+                Msg::Assistant {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "t1".into(),
+                        name: "bash".into(),
+                        arguments: r#"{"command":"ls"}"#.into(),
+                    }],
+                },
+            ),
+            Entry::new("a2", tool.clone()),
+            Entry::new("a3", art),
+        ];
+        let shrunk = shrink(&entries);
+        let out = match &shrunk[1].msg {
+            Msg::Tool { content, .. } => content.clone(),
+            _ => panic!("tool message"),
+        };
+        assert!(
+            out.len() < 1700 && out.contains("trimmed"),
+            "old tool output clipped"
+        );
+        assert!(out.contains("from an earlier turn"), "clip says why: {out}");
+        match &shrunk[2].msg {
+            Msg::Assistant { tool_calls, .. } => assert!(
+                tool_calls[0]
+                    .arguments
+                    .starts_with(r#"{"title":"T","html":"[artifact HTML, 9000 chars"#),
+                "{}",
+                tool_calls[0].arguments
+            ),
+            _ => panic!("assistant message"),
+        }
+        match &entries[1].msg {
+            Msg::Tool { content, .. } => {
+                assert_eq!(content.len(), 5000, "shrink mutated the transcript")
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn parse_facts_matrix() {
+        assert_eq!(
+            parse_facts("x\n- [preference] Uses pnpm\n* [weird] Kind falls back"),
+            vec![
+                Fact {
+                    kind: "preference".into(),
+                    text: "Uses pnpm".into()
+                },
+                Fact {
+                    kind: "fact".into(),
+                    text: "Kind falls back".into()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn trim_step_matrix() {
+        let big = vec![
+            Msg::Tool {
+                tool_call_id: "a".into(),
+                content: "z".repeat(40_000),
+            },
+            Msg::User {
+                content: "hi".into(),
+            },
+            Msg::Assistant {
+                content: Some("ok".into()),
+                tool_calls: Vec::new(),
+            },
+        ];
+        assert_eq!(trim_step(100_000, 0, &big), None, "under 90% stays whole");
+        let trimmed = trim_step(5_000, 0, &big).expect("over 90% trims");
+        match &trimmed[0] {
+            Msg::Tool { content, .. } => {
+                assert!(content.len() < 1700, "prepareStep did not clip")
+            }
+            _ => panic!("tool message"),
+        }
+        match &big[0] {
+            Msg::Tool { content, .. } => assert_eq!(content.len(), 40_000),
+            _ => unreachable!(),
+        }
+        // The last two messages are never clipped.
+        let tail = vec![
+            Msg::User {
+                content: "hi".into(),
+            },
+            Msg::Tool {
+                tool_call_id: "b".into(),
+                content: "z".repeat(40_000),
+            },
+        ];
+        let kept = trim_step(5_000, 0, &tail).expect("trims");
+        match &kept[1] {
+            Msg::Tool { content, .. } => assert_eq!(content.len(), 40_000, "last two stay whole"),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn overflow_regex() {
+        assert!(is_overflow(
+            "This model's maximum context length is 20000 tokens. Please reduce the length of the messages."
+        ));
+        assert!(is_overflow("prompt is too long"));
+        assert!(is_overflow("Reduce the length of the input"));
+        assert!(!is_overflow("rate limit exceeded"));
+    }
+
+    fn long_chat(n: usize, size: usize) -> Vec<Entry> {
+        let mut out = Vec::new();
+        for i in 0..n {
+            out.push(Entry::user(
+                format!("u{i}"),
+                format!("question {i} {}", "q".repeat(size)),
+            ));
+            out.push(Entry::assistant(
+                format!("a{i}"),
+                format!("answer {i} {}", "a".repeat(size)),
+            ));
+        }
+        out
+    }
+
+    struct RecordingSink {
+        seen: Vec<Vec<Fact>>,
+    }
+    impl MemorySink for RecordingSink {
+        fn reconcile(&mut self, facts: &[Fact], _w: &str, _id: Option<&str>) {
+            self.seen.push(facts.to_vec());
+        }
+    }
+
+    /// A summarizer that records every (system, prompt) it was called with.
+    struct Scripted {
+        calls: Mutex<Vec<(String, String)>>,
+        reply: String,
+    }
+    fn scripted(reply: &str) -> (Summarizer, Arc<Scripted>) {
+        let st = Arc::new(Scripted {
+            calls: Mutex::new(Vec::new()),
+            reply: reply.to_string(),
+        });
+        let st2 = Arc::clone(&st);
+        let sum: Summarizer = Arc::new(move |system, prompt| {
+            st2.calls.lock().unwrap().push((system, prompt));
+            let reply = st2.reply.clone();
+            Box::pin(async move { Ok(reply) })
+        });
+        (sum, st)
+    }
+
+    // The env lock is held across the compaction awaits on purpose: it must    // serialize whole tests, not single statements.
+    #[allow(clippy::await_holding_lock)]
+    /// check-context scenario 1 in Rust: a 30-turn chat in a 20k window —
+    /// older turns summarize, the last 4 stay verbatim, the transcript is
+    /// untouched, PreCompact stdout reaches the summarizer and an exit-2 hook
+    /// after it never blocks (#19/#76).
+    #[tokio::test]
+    async fn fit_context_compacts_and_saves_the_summary() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        let ws = tempfile::tempdir().expect("ws");
+        std::fs::write(ws.path().join("PRECOMPACT-SENTINEL"), "").unwrap();
+
+        let cfg = Config {
+            workspace: ws.path().to_string_lossy().into_owned(),
+            context_window: Some(20_000),
+            hooks: [(
+                "PreCompact".to_string(),
+                vec![
+                    json!({"command": "echo PRECOMPACT-OK"}),
+                    json!({"command": "echo refused 1>&2 & exit 2"}),
+                ],
+            )]
+            .into_iter()
+            .collect(),
+            ..Config::default()
+        };
+
+        let msgs = long_chat(30, 3000);
+        let n_msgs = msgs.len() + 1;
+        let mut all = msgs;
+        all.push(Entry::user("u30", "what next?"));
+        crate::history::save_chat(&Chat {
+            id: "ctx1".into(),
+            title: Some("t".into()),
+            updated: Some(1),
+            messages: Some(vec![json!({"id":"u0","role":"user"})]),
+            ..Chat::default()
+        })
+        .unwrap();
+
+        let (sum, st) = scripted(
+            "## Goal\n- SUMMARY-MARK 1\nFACTS:\n- [decision] The project uses a quokka mascot",
+        );
+        let mut sink = RecordingSink { seen: Vec::new() };
+        let system = "You are OpenClaude";
+        let fit = fit_context(
+            FitOpts {
+                chat_id: Some("ctx1"),
+                messages: all.clone(),
+                cfg: &cfg,
+                system,
+                memories: "",
+                tool_count: 10,
+                force: false,
+            },
+            &sum,
+            &mut sink,
+        )
+        .await;
+
+        assert_eq!(fit.stats.window, 20_000);
+        assert_eq!(
+            fit.stats.compacted_now, 54,
+            "everything before the last 4 turns summarized"
+        );
+        assert_eq!(fit.stats.summarized, 54);
+        assert_eq!(
+            fit.messages.len(),
+            n_msgs - 54,
+            "the last 4 turns stay verbatim"
+        );
+        assert_eq!(
+            fit.messages
+                .iter()
+                .filter(|m| matches!(m, Msg::User { .. }))
+                .count(),
+            4,
+            "4 user turns reach the model"
+        );
+        assert!(fit
+            .summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("SUMMARY-MARK"));
+
+        // The transcript on disk is untouched; the summary fields landed.
+        let saved = crate::history::load_chat("ctx1").unwrap();
+        assert!(saved
+            .summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("SUMMARY-MARK"));
+        assert_eq!(saved.summary_up_to.as_deref(), Some("a26"));
+        assert!(saved.summary_at.is_some());
+        assert_eq!(
+            saved.messages.as_ref().map(Vec::len),
+            Some(1),
+            "stored transcript unchanged"
+        );
+
+        // #19/#76: PreCompact stdout reaches the summarizer prompt; the
+        // exit-2 hook after it never blocks compaction. The 162k-char
+        // transcript chunks at window*2 = 40k, so several calls happen.
+        let calls = st.calls.lock().unwrap().clone();
+        assert!(
+            calls.len() >= 2,
+            "the transcript chunks at window*2: {}",
+            calls.len()
+        );
+        let (sys, prompt) = &calls[0];
+        assert_eq!(sys, COMPACT_PROMPT, "compact prompt verbatim");
+        assert!(
+            prompt.contains("<hook_context>") && prompt.contains("PRECOMPACT-OK"),
+            "PreCompact hook stdout must reach the summarizer: {prompt}"
+        );
+        assert!(prompt.contains("<conversation>"), "conversation block");
+        assert!(
+            !prompt.contains("<previous_summary>"),
+            "no previous summary yet"
+        );
+        assert!(
+            calls[1].1.contains("<previous_summary>\n"),
+            "later chunks chain the previous summary"
+        );
+
+        // The facts seam fired (memory is the parallel branch's; we only prove
+        // the call).
+        assert_eq!(sink.seen.len(), 1);
+        assert_eq!(sink.seen[0][0].kind, "decision");
+        let first_fit_calls = st.calls.lock().unwrap().len();
+
+        // Scenario 2: the next turn reuses the summary without summarizing.
+        let mut all2 = all.clone();
+        all2.push(Entry::assistant("a30", "done"));
+        all2.push(Entry::user("u31", "ok"));
+        let fit2 = fit_context(
+            FitOpts {
+                chat_id: Some("ctx1"),
+                messages: all2,
+                cfg: &cfg,
+                system,
+                memories: "",
+                tool_count: 10,
+                force: false,
+            },
+            &sum,
+            &mut sink,
+        )
+        .await;
+        assert_eq!(
+            st.calls.lock().unwrap().len(),
+            first_fit_calls,
+            "summarized again although the rolling summary covered it"
+        );
+        assert_eq!(fit2.stats.summarized, 54, "summary position reused");
+        assert!(fit2.summary.is_some());
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    /// A failed summarizer sends the turn uncompacted (no save, no facts).
+    #[tokio::test]
+    async fn failed_summary_keeps_the_turn_intact() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        let cfg = Config {
+            context_window: Some(1_000),
+            ..Config::default()
+        };
+        let sum: Summarizer = Arc::new(|_, _| Box::pin(async { Err("no model".into()) }));
+        let mut sink = NoopSink;
+        let msgs = long_chat(10, 500);
+        let fit = fit_context(
+            FitOpts {
+                chat_id: None,
+                messages: msgs.clone(),
+                cfg: &cfg,
+                system: "s",
+                memories: "",
+                tool_count: 1,
+                force: false,
+            },
+            &sum,
+            &mut sink,
+        )
+        .await;
+        assert_eq!(fit.summary, None);
+        assert_eq!(fit.stats.compacted_now, 0);
+        assert_eq!(fit.messages.len(), msgs.len(), "nothing was dropped");
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    /// force compaction keeps only the last turn (the /compact path).
+    #[tokio::test]
+    async fn force_compact_keeps_one_turn() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        let cfg = Config {
+            context_window: Some(20_000),
+            ..Config::default()
+        };
+        let (sum, st) = scripted("## Goal\n- FORCED\nFACTS:");
+        let mut sink = NoopSink;
+        let mut msgs = long_chat(6, 500);
+        msgs.push(Entry::user("last", "go"));
+        let fit = fit_context(
+            FitOpts {
+                chat_id: None,
+                messages: msgs.clone(),
+                cfg: &cfg,
+                system: "s",
+                memories: "",
+                tool_count: 1,
+                force: true,
+            },
+            &sum,
+            &mut sink,
+        )
+        .await;
+        assert_eq!(
+            fit.stats.compacted_now,
+            msgs.len() - 1,
+            "force keeps only the last turn"
+        );
+        assert_eq!(fit.messages.len(), 1);
+        assert_eq!(st.calls.lock().unwrap().len(), 1);
+        let prompt = &st.calls.lock().unwrap()[0].1;
+        assert!(!prompt.contains("<previous_summary>"));
+    }
+
+    /// Mock-provider summarizer (the P1 mock server): the request really
+    /// carries the compact prompt as system and the summary blocks.
+    #[tokio::test]
+    async fn summarizer_prompt_shape_against_mock_provider() {
+        let mock = spawn_mock(Arc::new(|_r: &crate::test_support::Record| {
+            (
+                200,
+                "text/event-stream".into(),
+                crate::test_support::text_turn("## Goal\n- MOCK\nFACTS:\n- [fact] A fact"),
+            )
+        }));
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        let sum = summarizer_for(client);
+        let (summary, facts) = summarize(
+            &sum,
+            Some("OLD SUMMARY"),
+            &[Entry::user("u1", "hello"), Entry::assistant("a1", "hi")],
+            10_000,
+            "hook out",
+        )
+        .await
+        .expect("summarize");
+        assert!(summary.contains("- MOCK"));
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].text, "A fact");
+
+        let reqs = mock.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(body["model"], "x");
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(
+            msgs[0]["content"], COMPACT_PROMPT,
+            "system is the compact prompt verbatim"
+        );
+        let prompt = msgs[1]["content"].as_str().unwrap();
+        assert!(
+            prompt.contains("<previous_summary>\nOLD SUMMARY\n</previous_summary>")
+                && prompt.contains("<hook_context>\nhook out\n</hook_context>")
+                && prompt
+                    .contains("<conversation>\nUSER:\nhello\n\nASSISTANT:\nhi\n</conversation>"),
+            "{prompt}"
+        );
+    }
+
+    /// #48: an overflow rejection halves the model's learned window (floor 2000).
+    #[test]
+    fn window_shrink_learning() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        let cfg = Config {
+            model: "oc_test/x".into(),
+            context_window: Some(20_000),
+            ..Config::default()
+        };
+        crate::config::save(&cfg).unwrap();
+        shrink_window(&cfg).unwrap();
+        let back = crate::config::load().unwrap();
+        assert_eq!(
+            back.context_windows
+                .as_ref()
+                .and_then(|m| m.get("oc_test/x")),
+            Some(&10_000),
+            "window halves"
+        );
+        // Floor: a 2500-token window halves to 1250 but stores 2000.
+        let small = Config {
+            context_window: Some(2_500),
+            ..cfg.clone()
+        };
+        shrink_window(&small).unwrap();
+        let back = crate::config::load().unwrap();
+        assert_eq!(
+            back.context_windows
+                .as_ref()
+                .and_then(|m| m.get("oc_test/x")),
+            Some(&2_000),
+            "floor of 2000"
+        );
+    }
+
+    /// learnOverhead persists the real input count minus the estimate.
+    #[test]
+    fn learn_overhead_persists() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        crate::history::save_chat(&Chat {
+            id: "ovh".into(),
+            ..Chat::default()
+        })
+        .unwrap();
+        learn_overhead(None, Some(9000), 100); // no chat id: nothing
+        learn_overhead(Some("ovh"), None, 100); // no real count: nothing
+        assert_eq!(crate::history::load_chat("ovh").unwrap().overhead, None);
+        learn_overhead(Some("ovh"), Some(9000), 6000);
+        assert_eq!(
+            crate::history::load_chat("ovh").unwrap().overhead,
+            Some(3000)
+        );
+        // Never negative.
+        learn_overhead(Some("ovh"), Some(10), 6000);
+        assert_eq!(crate::history::load_chat("ovh").unwrap().overhead, Some(0));
+    }
+}
