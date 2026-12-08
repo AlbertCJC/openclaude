@@ -3,7 +3,7 @@
   "productName": "OpenClaude",
   "version": "0.3.0",
   "identifier": "dev.openclaude.app",
-  "build": { "frontendDist": "../public", "beforeBuildCommand": "npm run build && node -e \"require('fs').copyFileSync(process.execPath,'src-tauri/node.exe')\" && node scripts/copy-webview2-loader.mjs" },
+  "build": { "frontendDist": "../public", "beforeBuildCommand": "npm run build && node scripts/strip-source-maps.mjs && node -e \"require('fs').copyFileSync(process.execPath,'src-tauri/node.exe')\" && node scripts/copy-webview2-loader.mjs" },
   "app": { "windows": [], "security": { "csp": null } },
   "bundle": {
     "active": true,
