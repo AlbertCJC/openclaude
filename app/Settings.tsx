@@ -48,12 +48,16 @@ function ModelTab({ cfg, onSave, groups }: { cfg: Cfg; onSave: Props['onSave']; 
   const [model, setModel] = useState(cfg.model);
   const group = groups.find(g => g.id === providerId);
   const modelRef = useRef<HTMLInputElement>(null);
+  // #48: effective window = per-model override, then the global default, then what the provider reported for this model.
+  const win = cfg.contextWindows?.[model] ?? cfg.contextWindow ?? group?.models.find(m => m.id === model)?.contextWindow;
+  const [winDraft, setWinDraft] = useState('');
+  const [winDirty, setWinDirty] = useState(false); // only a real edit may write; focus+blur must not freeze the reported value as an override
   return (
     <section className="setsec">
       <h3>Model</h3>
       <label className="field">Provider
         <select value={providerId} onChange={e => {
-          const first = groups.find(g => g.id === e.target.value)?.models[0];
+          const first = groups.find(g => g.id === e.target.value)?.models[0]?.id;
           if (first) { setModel(first); onSave({ model: first }); } else { setModel(`${e.target.value}/`); modelRef.current?.focus(); }
         }}>
           {!group && <option value={providerId}>{providerId} (no key)</option>}
@@ -63,14 +67,28 @@ function ModelTab({ cfg, onSave, groups }: { cfg: Cfg; onSave: Props['onSave']; 
       <label className="field">Model
         {group?.models.length ? (
           <select className="mono" value={model} onChange={e => { setModel(e.target.value); onSave({ model: e.target.value }); }}>
-            {!group.models.includes(model) && <option value={model}>{model}</option>}
-            {group.models.map(m => <option key={m} value={m}>{m}</option>)}
+            {!group.models.some(m => m.id === model) && <option value={model}>{model}</option>}
+            {group.models.map(m => <option key={m.id} value={m.id}>{m.id}</option>)}
           </select>
         ) : (
           <input ref={modelRef} className="mono" value={model} onChange={e => setModel(e.target.value)} onBlur={() => /^[^/]+\/.+/.test(model) && model !== cfg.model && onSave({ model })} />
         )}
       </label>
       <span className="muted">{!groups.length ? 'Add an API key in Providers & keys to list models.' : group?.error ? `Model list unavailable: ${group.error}` : `${group?.models.length ?? 0} models available`}</span>
+      <label className="field">Context window (tokens)
+        <input key={model} type="number" min={1000} inputMode="numeric" className="mono" value={winDraft || (win ? String(win) : '')}
+          onChange={e => { setWinDraft(e.target.value); setWinDirty(true); }}
+          onBlur={() => {
+            if (winDirty) {
+              const v = winDraft.trim(), n = Math.round(Number(v));
+              const rest = Object.fromEntries(Object.entries(cfg.contextWindows ?? {}).filter(([k]) => k !== model));
+              const next = v && Number.isFinite(n) && n >= 1000 ? { ...rest, [model]: n } : rest;
+              if (JSON.stringify(next) !== JSON.stringify(cfg.contextWindows ?? {})) onSave({ contextWindows: next });
+            }
+            setWinDraft(''); setWinDirty(false);
+          }} />
+      </label>
+      <span className="muted">Max input tokens for this model: {win ? win.toLocaleString() : 'unknown'}. Blank resets to the provider&apos;s reported size (or the built-in default); a number overrides it for this model. Run /compact when the context fills.</span>
       <label className="field">Reasoning effort
         <select value={cfg.effort} onChange={e => onSave({ effort: e.target.value as Cfg['effort'] })}>
           {Object.entries(EFFORTS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}

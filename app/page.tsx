@@ -349,8 +349,13 @@ export default function Page() {
   const all = cfg ? [...cfg.catalog, ...cfg.custom] : [];
   const folderName = lastSeg(cfg?.workspace);
   const needsKey = !!cfg && keyCount === 0 && !all.find(p => p.id === providerId)?.local;
+  // #48: window per model from /api/models (provider-reported, else built-in). cfg is live while groups only refetch
+  // when keys change, so the config's overrides are applied here too instead of waiting for a refetch.
+  const winMap = new Map(modelGroups?.flatMap(g => g.models.map(m => [m.id, m.contextWindow] as const)) ?? []);
+  const winOf = (m: string) => cfg?.contextWindows?.[m] ?? cfg?.contextWindow ?? winMap.get(m);
+  const tok = (n?: number) => (n == null ? undefined : n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1_000 ? `${Math.round(n / 1_000)}k` : `${n}`);
   const modelItems: MenuItem[] = !cfg ? [] : [
-    ...[cfg.model, ...recent.filter(m => m !== cfg.model && (!modelGroups || usable.has(m.split('/')[0])))].slice(0, 4).map((m, i) => ({ label: shortModel(m), checked: m === cfg.model, num: i + 1, onSelect: () => { setPop(null); pickModel(m); } })),
+    ...[cfg.model, ...recent.filter(m => m !== cfg.model && (!modelGroups || usable.has(m.split('/')[0])))].slice(0, 4).map((m, i) => ({ label: shortModel(m), right: tok(winOf(m)), checked: m === cfg.model, num: i + 1, onSelect: () => { setPop(null); pickModel(m); } })),
     { sep: true },
     { label: 'Effort', right: EFFORTS[cfg.effort] ?? cfg.effort, sub: (Object.keys(EFFORTS) as Effort[]).map(x => ({ label: EFFORTS[x], checked: x === cfg.effort, onSelect: () => { setPop(null); save({ effort: x }); } })) },
     { label: 'More models', sub: <>
@@ -359,16 +364,19 @@ export default function Page() {
         {modelGroups === null && <span className="muted pad">Loading models…</span>}
         {modelGroups?.length === 0 && <button type="button" className="menu-row" onClick={() => { setPop(null); openSettings('providers'); }}><span className="menu-text">Add an API key in Providers to list models</span></button>}
         {modelGroups?.map(g => {
-          const ms = g.models.filter(m => m.toLowerCase().includes(modelQ.toLowerCase()));
+          const ms = g.models.filter(m => m.id.toLowerCase().includes(modelQ.toLowerCase()));
           if (modelQ && !ms.length) return null;
           return <div key={g.id} role="group" aria-label={g.name}>
             <div className="menu-title">{g.name}{!g.error && ` · ${g.models.length}`}</div>
             {g.error && <span className="muted pad">Model list unavailable: {g.error}</span>}
-            {ms.map(m => (
-              <button key={m} type="button" role="menuitemradio" aria-checked={m === cfg.model} className="menu-row" onClick={() => { setPop(null); pickModel(m); }}>
-                <span className="menu-text"><span className="ellipsis">{shortModel(m)}</span></span>{m === cfg.model && <Check size={15} className="menu-check" />}
-              </button>
-            ))}
+            {ms.map(m => {
+              const w = tok(winOf(m.id));
+              return <button key={m.id} type="button" role="menuitemradio" aria-checked={m.id === cfg.model} className="menu-row" onClick={() => { setPop(null); pickModel(m.id); }}>
+                <span className="menu-text"><span className="ellipsis">{shortModel(m.id)}</span></span>
+                {w && <span className="menu-hint">{w}</span>}
+                {m.id === cfg.model && <Check size={15} className="menu-check" />}
+              </button>;
+            })}
           </div>;
         })}
       </div>

@@ -25,6 +25,8 @@ const errText = (e: unknown) => {
   const code = (e as { statusCode?: number })?.statusCode;
   return (code && AUTH_HINT[code]) || (e instanceof Error ? e.message : String(e));
 };
+// #48: after the retry an overflow still reaches the user; tell them what to do instead of the provider's raw error.
+const OVERFLOW_MSG = 'This request exceeded the model\u2019s context window. Run /compact to summarize older messages, then resend.';
 
 /** Stop (#76): the turn is over, so stdout has nowhere to add and exit 2 is a no-op; fire and forget. */
 export const fireStop = (hooks: Hooks, cwd: string, chatId?: string) =>
@@ -91,6 +93,8 @@ export async function POST(req: Request) {
   // #13: every path lookup during this stream (jail, touchesProtected, exec, jobs) resolves against this
   // chat's workspace via AsyncLocalStorage, so parallel chats in different folders can't clobber each other.
   const stream = createUIMessageStream({ onError: errText, execute: ({ writer }) => runWithWorkspace(c.workspace, async () => {
+    // The retry check above needs the raw provider text; the user-facing copy is rewritten only as it leaves.
+    const emit = (v: UIMessageChunk) => writer.write(v.type === 'error' && OVERFLOW.test(v.errorText) ? { ...v, errorText: OVERFLOW_MSG } : v);
     for (let attempt = 0; attempt < 2; attempt++) {
       const reader = (await run(attempt > 0)).getReader();
       const held: UIMessageChunk[] = [];
@@ -98,12 +102,12 @@ export async function POST(req: Request) {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (live) { writer.write(value); continue; }
+        if (live) { emit(value); continue; }
         if (value.type === 'error' && attempt === 0 && OVERFLOW.test(value.errorText)) { retry = true; await reader.cancel(); break; }
         held.push(value);
-        if (value.type !== 'start' && value.type !== 'start-step') { live = true; held.forEach(v => writer.write(v)); held.length = 0; }
+        if (value.type !== 'start' && value.type !== 'start-step') { live = true; held.forEach(emit); held.length = 0; }
       }
-      if (!retry) { held.forEach(v => writer.write(v)); return; }
+      if (!retry) { held.forEach(emit); return; }
       await shrinkWindow(c);
       c = await loadConfig();
     }

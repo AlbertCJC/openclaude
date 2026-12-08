@@ -15,7 +15,8 @@ const server = http.createServer((req, res) => {
   if (req.url!.startsWith('/bad/')) { res.writeHead(500); return res.end('nope'); }
   if (req.url!.startsWith('/good/') && req.headers.authorization !== 'Bearer k1') { res.writeHead(401); return res.end(); }
   res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ data: [{ id: 'zeta' }, { id: 'models/alpha' }] }));
+  // zeta/beta report context_length (OpenRouter/Groq style); alpha and gpt-4o do not.
+  res.end(JSON.stringify({ data: [{ id: 'zeta', context_length: 200000 }, { id: 'models/alpha' }, { id: 'gpt-4o' }, { id: 'beta', context_length: 64000 }] }));
 });
 
 async function main() {
@@ -23,18 +24,23 @@ async function main() {
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const prov = (id: string, local = false) => ({ id, name: id.toUpperCase(), baseURL: `${base}/${id}`, keyName: 'K', example: `${id}/x`, ...(local ? { local } : {}) });
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({
-    workspace: dir, model: 'good/zeta',
+    workspace: dir, model: 'good/zeta', contextWindows: { 'good/zeta': 50000 }, // #48: per-model override beats the reported value
     custom: [prov('good'), prov('bad'), prov('nokey'), prov('lan', true)],
     keys: { good: ['k1'], bad: ['k2'], nokey: [''] },
   }));
   const { GET } = await import('../app/api/models/route');
   // Ignore the built-in Ollama / LM Studio entries: they appear only if one happens to be running on this machine.
-  const get = async (q = '') => ((await (await GET(new Request(`http://x/api/models${q}`))).json()).groups as { id: string; models: string[]; error?: string }[])
+  const get = async (q = '') => ((await (await GET(new Request(`http://x/api/models${q}`))).json()).groups as { id: string; models: { id: string; contextWindow: number }[]; error?: string }[])
     .filter(x => !['ollama', 'lmstudio'].includes(x.id));
 
   let g = await get();
   assert.deepStrictEqual(g.map(x => x.id), ['good', 'bad', 'lan'], JSON.stringify(g));
-  assert.deepStrictEqual(g[0].models, ['good/alpha', 'good/zeta']);
+  assert.deepStrictEqual(g[0].models, [
+    { id: 'good/alpha', contextWindow: 8000 },     // not reported, not in the table -> conservative default (#48)
+    { id: 'good/beta', contextWindow: 64000 },     // the provider's context_length
+    { id: 'good/gpt-4o', contextWindow: 128000 },  // built-in table when the provider doesn't report one
+    { id: 'good/zeta', contextWindow: 50000 },     // per-model override in config
+  ], JSON.stringify(g[0]));
   assert(g[1].error?.startsWith('500') && !g[1].models.length, JSON.stringify(g[1]));
   assert(!hits.some(h => h.startsWith('/nokey/')), 'provider without a key was queried');
 
