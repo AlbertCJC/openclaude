@@ -149,6 +149,7 @@ export default function Page() {
   const [listening, setListening] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<FileUIPart[]>([]);
+  const [queue, setQueue] = useState<{ text: string; files: FileUIPart[] }[]>([]); // #68: messages submitted while busy
   const [drag, setDrag] = useState(false);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const answer = (toolCallId: string, tool: string, output: string) => addToolOutput({ tool: tool as any, toolCallId, output: output as any });
@@ -183,11 +184,11 @@ export default function Page() {
     fetch('/api/chats', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: chatId, title: t, updated: Date.now(), messages, workspace: cfg?.workspace }) })
       .then(refreshChats);
   }, [busy, messages, chatId, title]); // eslint-disable-line react-hooks/exhaustive-deps -- workspace captured at save time
-  const newChat = () => { stop(); setMessages([]); setShownId(null); setTitle(''); setChatId(newId()); setView('chat'); };
+  const newChat = () => { stop(); setMessages([]); setQueue([]); setShownId(null); setTitle(''); setChatId(newId()); setView('chat'); };
   const openChat = async (id: string) => {
     const c = await fetch(`/api/chats?id=${encodeURIComponent(id)}`).then(r => (r.ok ? r.json() : null));
     if (!c) return setNote('Conversation not found.');
-    stop(); setChatId(c.id); setTitle(c.title); setMessages(c.messages); setShownId(null); setNote(''); setView('chat');
+    stop(); setQueue([]); setChatId(c.id); setTitle(c.title); setMessages(c.messages); setShownId(null); setNote(''); setView('chat');
   };
   const [resumeOpen, setResumeOpen] = useState(false);
   const status_ = (what: string) => fetch(`/api/status?what=${what}&id=${encodeURIComponent(chatId)}`).then(r => r.json());
@@ -260,22 +261,49 @@ export default function Page() {
       return sendMessage({ text: `/${name}${arg ? ' ' + arg : ''}`, metadata: { skill: name, skillText } });
     });
 
+  // Shared dispatch: run a composed message through slash-command handling or send it.
+  // Returns true when the item starts a turn (busy will follow), false for local commands.
+  const deliver = (text: string, sent: FileUIPart[]): boolean => {
+    const cmd = parseCommand(text, allCommands);
+    if (cmd?.skill) { runSkill(cmd.name, cmd.arg); return true; }
+    if (cmd) { runCommand(cmd.name, cmd.arg); return false; }
+    const refs = sent.filter(f => !f.url.startsWith('data:')).map(f => `@${f.url}`).join(' ');
+    sendMessage({ text: refs ? `${text}${text && !text.endsWith(' ') ? ' ' : ''}${refs}` : text, files: sent.filter(f => f.url.startsWith('data:')) });
+    return true;
+  };
+  const QUEUE_CAP = 5;
   const submit = (e?: React.FormEvent) => {
     e?.preventDefault();
-    if ((!input.trim() && !files.length) || busy) return;
-    const cmd = parseCommand(input, allCommands);
-    if (cmd?.skill) runSkill(cmd.name, cmd.arg);
-    else if (cmd) runCommand(cmd.name, cmd.arg);
-    else {
-      const refs = files.filter(f => !f.url.startsWith('data:')).map(f => `@${f.url}`).join(' ');
-      sendMessage({ text: refs ? `${input}${input && !input.endsWith(' ') ? ' ' : ''}${refs}` : input, files: files.filter(f => f.url.startsWith('data:')) });
-      setFiles([]);
+    if (!input.trim() && !files.length) return;
+    const text = input;
+    const sent = files;
+    if (busy) {
+      // #68: buffer instead of dropping; drop the oldest when full.
+      const full = queue.length >= QUEUE_CAP;
+      setQueue(full ? [...queue.slice(1), { text, files: sent }] : [...queue, { text, files: sent }]);
+      if (full) setNote(`Queue full (${QUEUE_CAP}): dropped the oldest queued message.`);
+      setFiles([]); // consume attachments now so they aren't sent twice later
+    } else {
+      if (!parseCommand(text, allCommands)) setFiles([]); // text send consumes attachments; commands leave them for the next message
+      deliver(text, sent);
     }
-    const h = loadHistory().filter(x => x !== input);
-    try { localStorage.setItem(HISTORY_KEY, JSON.stringify([...h, input].slice(-50))); } catch { /* private mode: history just won't persist */ }
+    const h = loadHistory().filter(x => x !== text);
+    try { localStorage.setItem(HISTORY_KEY, JSON.stringify([...h, text].slice(-50))); } catch { /* private mode: history just won't persist */ }
     hist.current = { i: -1, draft: '' };
     setInput('');
   };
+  // #68: on each busy→idle transition, send exactly one queued message (it may make the turn busy again).
+  // Local slash commands don't flip `busy`, so keep draining while `drain` says the last item was one.
+  const wasBusy = useRef(busy);
+  const drain = useRef(false);
+  useEffect(() => {
+    const becameIdle = wasBusy.current && !busy;
+    wasBusy.current = busy;
+    if (busy || !queue.length || (!becameIdle && !drain.current)) return;
+    const [next, ...rest] = queue;
+    setQueue(rest);
+    drain.current = !deliver(next.text, next.files);
+  }, [busy, queue]); // eslint-disable-line react-hooks/exhaustive-deps -- deliver reads fresh sendMessage/command handlers each run
   // Shell-style recall (#50): ↑ on the first line / ↓ on the last line walk sent messages; past the newest restores the draft.
   const recall = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     const t = e.currentTarget, h = loadHistory(), { i, draft } = hist.current;
@@ -550,6 +578,7 @@ export default function Page() {
             </details>
           )}
           {note && <pre className="note">{note}<button type="button" className="iconbtn" aria-label="Dismiss" onClick={() => setNote('')}><X size={14} /></button></pre>}
+          {queue.length > 0 && <pre className="note">Queued {queue.length} message{queue.length > 1 ? 's' : ''} · sends when the reply finishes</pre>}
           {resumeOpen && (
             <div className="slashmenu" role="listbox" aria-label="Resume conversation">
               <div className="row" style={{ padding: '4px 10px' }}><b>Resume a conversation</b><span style={{ flex: 1 }} />
