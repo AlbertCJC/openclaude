@@ -621,6 +621,12 @@ export default function Page() {
               ))}
             </div>
           )}
+          {ctx && Math.round((ctx.used / ctx.window) * 100) >= 90 && (
+            <div className="ctx-banner" role="status">
+              Context almost full. Compact now?
+              <button type="button" className="chip warn" onClick={compactNow}>Compact</button>
+            </div>
+          )}
           <div className={`box${drag ? ' dragover' : ''}`} onDragEnter={e => { e.preventDefault(); setDrag(true); }} onDragOver={e => e.preventDefault()} onDragLeave={e => { e.preventDefault(); setDrag(false); }} onDragEnd={e => { e.preventDefault(); setDrag(false); }} onDrop={e => { e.preventDefault(); setDrag(false); attach(e.dataTransfer.files); }}>
             {files.length > 0 && <>
               {files.filter(f => f.mediaType.startsWith('image/')).map((f, j) => (

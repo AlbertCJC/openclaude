@@ -1,5 +1,6 @@
 'use client';
 import { useEffect, useState } from 'react';
+import { ChevronUp } from 'lucide-react';
 import type { CtxParts, CtxStats } from '@/lib/context';
 
 const ROWS: { key: keyof CtxParts; label: string }[] = [
@@ -11,7 +12,8 @@ const ROWS: { key: keyof CtxParts; label: string }[] = [
   { key: 'toolOutputs', label: 'Tool calls & results' },
 ];
 const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n));
-const level = (pct: number) => (pct >= 85 ? 'bad' : pct >= 60 ? 'warn' : '');
+// #49: normal <70%, warning 70–90%, error 90%+ (the ring, chip text and banner share these).
+const level = (pct: number) => (pct >= 90 ? 'bad' : pct >= 70 ? 'warn' : '');
 
 export function ContextRing({ pct, size = 16 }: { pct: number; size?: number }) {
   const r = (size - 3) / 2, c = 2 * Math.PI * r;
@@ -41,10 +43,14 @@ export function ContextMeter({ stats, model, chatId, open, onToggle, onCompact, 
   const scale = stats.used / est;
   return (
     <>
-      <button type="button" className={`chip ctx-chip ${level(pct)}`} aria-haspopup="dialog" aria-expanded={open} onClick={onToggle}
-        title={`Context: ${stats.used.toLocaleString()} / ${stats.window.toLocaleString()} tokens`}>
+      {/* #49: the counter itself runs /compact; the chevron opens the details popover. */}
+      <button type="button" className={`chip ctx-chip ${level(pct)}`} onClick={onCompact}
+        title={`Context: ${stats.used.toLocaleString()} / ${stats.window.toLocaleString()} tokens (${pct}%). Run /compact to free space.`}>
         <span role="img" aria-label={`Context ${pct}% used`} className="ctx-icon"><ContextRing pct={pct} />{stats.summarized > 0 && <span className="ctx-dot" />}</span>
-        <span>{pct}%</span>
+        <span>{k(stats.used)} / {k(stats.window)}</span>
+      </button>
+      <button type="button" className="chip" aria-haspopup="dialog" aria-expanded={open} aria-label="Context details" title="Context details" onClick={onToggle}>
+        <ChevronUp size={13} />
       </button>
       {open && (
         <div className="menu left">
