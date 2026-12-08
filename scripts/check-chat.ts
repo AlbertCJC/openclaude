@@ -1,4 +1,5 @@
-// POST /api/chat runs a tool approval only if this server issued it, and only once. Run: npm test
+// POST /api/chat runs a tool approval only if this server issued it, and only once; a write tool
+// pauses the turn until the signed approval resumes it (#20). Run: npm test
 import assert from 'assert';
 import fs from 'fs';
 import http from 'http';
@@ -12,17 +13,21 @@ fs.mkdirSync(ws);
 process.env.OPENCLAUDE_DATA = path.join(dir, 'data'); // DATA is read at module load
 fs.mkdirSync(process.env.OPENCLAUDE_DATA);
 
-// Fake OpenAI-compatible model: asks for one bash call, then answers in text.
+// Fake OpenAI-compatible model, scripted per turn: a bash call and its answer, then (#20) a
+// write_file call and its answer. Forged/edited approvals fail validation before any model call.
 const sse = (chunks: object[]) => chunks.map(c => `data: ${JSON.stringify({ id: '1', object: 'chat.completion.chunk', created: 0, model: 'x', ...c })}\n\n`).join('') + 'data: [DONE]\n\n';
+const textTurn = sse([{ choices: [{ index: 0, delta: { role: 'assistant', content: 'done' }, finish_reason: null }] }, { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }]);
+const askTurn = (id: string, name: string, args: object) => sse([
+  { choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: null }] },
+  { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }]);
+const script = [askTurn('call_1', 'bash', { command: 'echo ok> ran.txt' }), textTurn,
+  askTurn('call_2', 'write_file', { path: 'note.txt', content: 'hello' }), textTurn];
 let calls = 0;
 const model = http.createServer((req, res) => {
   req.resume();
   req.on('end', () => {
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-    res.end(calls++ === 0
-      ? sse([{ choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'echo ok> ran.txt' }) } }] }, finish_reason: null }] },
-        { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }])
-      : sse([{ choices: [{ index: 0, delta: { role: 'assistant', content: 'done' }, finish_reason: null }] }, { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }]));
+    res.end(script[Math.min(calls++, script.length - 1)]);
   });
 });
 
@@ -67,6 +72,23 @@ async function main() {
   edited.parts[0].approval.id = 'other';
   assert(/signature/i.test(await (await chat([user, edited])).text()));
   assert(!fs.existsSync(ran), 'edited approval executed bash');
+
+  // 5. #20: a write tool pauses the turn — the stream asks for approval, nothing is written;
+  // the signed approval resumes it — the file appears and the turn finishes with text.
+  const note = path.join(ws, 'note.txt');
+  const paused = (await (await chat([user])).text()).split('\n').filter(l => l.startsWith('data: {')).map(l => JSON.parse(l.slice(6)));
+  const wAsk = paused.find(e => e.type === 'tool-approval-request');
+  assert(wAsk?.signature, `no signed approval request for write_file: ${JSON.stringify(paused).slice(0, 500)}`);
+  assert(paused.some(e => e.type === 'tool-input-available' && e.toolName === 'write_file' && e.toolCallId === wAsk.toolCallId),
+    `approval is not for the write_file call: ${JSON.stringify(paused).slice(0, 500)}`);
+  assert(!fs.existsSync(note), 'write_file ran during the approval pause');
+
+  const wApproved = { id: 'a2', role: 'assistant', parts: [{ type: 'tool-write_file', toolCallId: wAsk.toolCallId, state: 'approval-responded',
+    input: { path: 'note.txt', content: 'hello' }, approval: { id: wAsk.approvalId, approved: true, signature: wAsk.signature } }] };
+  const resumed = (await (await chat([user, wApproved])).text()).split('\n').filter(l => l.startsWith('data: {')).map(l => JSON.parse(l.slice(6)));
+  assert.strictEqual(fs.readFileSync(note, 'utf8'), 'hello', 'approved write_file did not run');
+  assert(resumed.some(e => e.type === 'text-delta' && e.delta === 'done'), `turn did not finish after resume: ${JSON.stringify(resumed).slice(0, 500)}`);
+  assert(!resumed.some(e => e.type === 'error'), JSON.stringify(resumed).slice(0, 500));
 
   model.close();
   fs.rmSync(dir, { recursive: true, force: true });
