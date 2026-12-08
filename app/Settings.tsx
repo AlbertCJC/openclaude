@@ -412,6 +412,10 @@ function PermissionsTab({ cfg, onSave }: { cfg: Cfg; onSave: Props['onSave'] }) 
         <input aria-label="Command prefix" placeholder="npm test" className="mono" style={{ flex: 1 }} value={pre} onChange={e => setPre(e.target.value)} />
         <button type="submit">Add</button>
       </form>
+      <RuleList field="denyRules" label="Deny rules" hint="Matching calls are refused before anything else — deny beats allow commands, skill grants and auto mode. Syntax: Tool(pattern), e.g. Write(secrets/**), Bash(rm *), or a bare tool name (Bash) for every call."
+        rules={cfg.denyRules ?? []} onSave={onSave} />
+      <RuleList field="askRules" label="Ask rules" hint="Matching calls always show the approval prompt, even in Auto. Same syntax, e.g. Read(./secrets/**), Bash(git push *)."
+        rules={cfg.askRules ?? []} onSave={onSave} />
       <b style={{ marginTop: 16 }}>Trusted workspaces</b>
       <span className="muted">Hooks in these folders&apos; .claude/settings.json are allowed to run. Use /trust in a chat to add the current folder.</span>
       {trusted.length === 0 && <span className="muted">(none)</span>}
@@ -420,6 +424,26 @@ function PermissionsTab({ cfg, onSave }: { cfg: Cfg; onSave: Props['onSave'] }) 
           <button className="iconbtn" aria-label={`Untrust ${x}`} onClick={() => onSave({ trustedWorkspaces: trusted.filter(y => y !== x) })}><Trash size={15} /></button></div>
       ))}
     </section>
+  );
+}
+
+/** One add/remove row list for denyRules / askRules (#75). */
+function RuleList({ field, label, hint, rules, onSave }: { field: 'denyRules' | 'askRules'; label: string; hint: string; rules: string[]; onSave: Props['onSave'] }) {
+  const [pre, setPre] = useState('');
+  return (
+    <>
+      <b style={{ marginTop: 16 }}>{label}</b>
+      <span className="muted">{hint}</span>
+      {rules.length === 0 && <span className="muted">(none)</span>}
+      {rules.map(x => (
+        <div key={x} className="row listrow"><code style={{ flex: 1 }} className="ellipsis">{x}</code>
+          <button className="iconbtn" aria-label={`Remove ${x}`} onClick={() => onSave({ [field]: rules.filter(y => y !== x) })}><Trash size={15} /></button></div>
+      ))}
+      <form className="row" onSubmit={e => { e.preventDefault(); const v = pre.trim(); if (v) onSave({ [field]: [...new Set([...rules, v])] }); setPre(''); }}>
+        <input aria-label={label} placeholder="Write(secrets/**)" className="mono" style={{ flex: 1 }} value={pre} onChange={e => setPre(e.target.value)} />
+        <button type="submit">Add</button>
+      </form>
+    </>
   );
 }
 

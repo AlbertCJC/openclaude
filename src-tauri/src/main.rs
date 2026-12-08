@@ -10,7 +10,7 @@ use tauri::{Manager, RunEvent, Webview, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
-const PROTECTED: [&str; 5] = ["hooks", "allowBash", "trustedWorkspaces", "mcpServers", "custom"]; // keep in sync with lib/config.ts
+const PROTECTED: [&str; 7] = ["hooks", "allowBash", "denyRules", "askRules", "trustedWorkspaces", "mcpServers", "custom"]; // keep in sync with lib/config.ts
 
 struct Shell { base: String, token: String, admin: String }
 static SHELL: OnceLock<Shell> = OnceLock::new();
