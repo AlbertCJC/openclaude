@@ -17,7 +17,7 @@ type H = { type?: string; command?: string; if?: string; async?: boolean; asyncR
 export type Entry = {
   name: string; description?: string; version?: string; category?: string; strict?: boolean;
   source: string | { source: string; repo?: string; url?: string; path?: string; ref?: string; sha?: string };
-  skills?: Paths; commands?: Paths; hooks?: unknown; mcpServers?: unknown;
+  skills?: Paths; commands?: Paths; agents?: Paths; hooks?: unknown; mcpServers?: unknown;
 };
 export type Installed = { enabled: boolean; path: string; marketplace: string; entry?: Entry };
 
@@ -48,6 +48,8 @@ export async function readPlugin(dir: string, entry?: Entry, id = '') {
   for (const p of arr(man.skills)) if (p !== './skills') await addSkills(inRoot(root, p));
   for (const p of man.commands && typeof man.commands === 'object' && !Array.isArray(man.commands) ? [] : man.commands ? arr(man.commands) : ['./commands'])
     if (await exists(inRoot(root, p))) skillRoots.push({ dir: inRoot(root, p), source: 'plugin', kind: 'commands', prefix: name, vars });
+  const agentDirs: string[] = [];
+  for (const p of arr((man.agents ?? './agents') as Paths)) { const full = inRoot(root, p); if (await exists(full)) agentDirs.push(full); }
 
   const hookSets = [await readJson(path.join(root, 'hooks', 'hooks.json'))];
   for (const h of arr(man.hooks as Paths) as unknown[]) hookSets.push(typeof h === 'string' ? await readJson(inRoot(root, h)) : h);
@@ -63,22 +65,23 @@ export async function readPlugin(dir: string, entry?: Entry, id = '') {
 
   const ignored = [
     ...Object.keys(hooks).filter(e => !HOOK_EVENTS.includes(e)).map(e => `hook ${e}`),
-    ...(await Promise.all(['agents', 'output-styles', 'monitors', 'bin', 'themes', 'workflows', '.lsp.json'].map(async p => ((await exists(path.join(root, p))) ? p : '')))),
-    ...['agents', 'lspServers', 'channels', 'outputStyles', 'workflows', 'userConfig'].filter(k => man[k]),
+    ...(await Promise.all(['output-styles', 'monitors', 'bin', 'themes', 'workflows', '.lsp.json'].map(async p => ((await exists(path.join(root, p))) ? p : '')))),
+    ...['lspServers', 'channels', 'outputStyles', 'workflows', 'userConfig'].filter(k => man[k]),
   ].filter(Boolean);
   const hookCommands = Object.entries(hooks).filter(([e]) => HOOK_EVENTS.includes(e)).flatMap(([e, l]) =>
     (l as H[]).flatMap(x => (x.hooks ?? [x]).filter(y => y.command && (y.type ?? 'command') === 'command' && !y.if).map(y => `${e}: ${y.command}`)));
-  return { name, version: man.version as string | undefined, description: (man.description ?? entry?.description) as string | undefined, skillRoots, hooks, mcpServers, ignored, hookCommands, compatible: skillRoots.length > 0 || hookCommands.length > 0 || Object.keys(mcpServers).length > 0 };
+  return { name, version: man.version as string | undefined, description: (man.description ?? entry?.description) as string | undefined, skillRoots, hooks, mcpServers, agentDirs, ignored, hookCommands, compatible: skillRoots.length > 0 || hookCommands.length > 0 || Object.keys(mcpServers).length > 0 || agentDirs.length > 0 };
 }
 
-/** Skills, hooks and MCP servers from enabled plugins. */
+/** Skills, hooks, MCP servers and agent definitions from enabled plugins. */
 export async function pluginLayers(c: Pick<Config, 'plugins'>) {
-  const out = { skillRoots: [] as Root[], hooks: {} as Record<string, unknown[]>, mcpServers: {} as Record<string, McpServer> };
+  const out = { skillRoots: [] as Root[], hooks: {} as Record<string, unknown[]>, mcpServers: {} as Record<string, McpServer>, agents: [] as { dir: string; prefix: string }[] };
   for (const [id, p] of Object.entries(c.plugins ?? {})) {
     if (!p.enabled) continue;
     const r = await readPlugin(p.path, p.entry, id).catch(() => null);
     if (!r) continue;
     out.skillRoots.push(...r.skillRoots);
+    out.agents.push(...r.agentDirs.map(dir => ({ dir, prefix: r.name })));
     Object.assign(out.mcpServers, r.mcpServers);
     for (const [ev, l] of Object.entries(r.hooks)) out.hooks[ev] = [...(out.hooks[ev] ?? []), ...l];
   }

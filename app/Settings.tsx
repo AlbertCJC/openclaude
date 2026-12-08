@@ -447,7 +447,7 @@ function RuleList({ field, label, hint, rules, onSave }: { field: 'denyRules' | 
   );
 }
 
-export type InstalledPlugin = { id: string; enabled: boolean; name?: string; version?: string; description?: string; compatible?: boolean; ignored?: string[]; skills?: number; hooks?: string[]; mcp?: string[]; error?: string };
+export type InstalledPlugin = { id: string; enabled: boolean; name?: string; version?: string; description?: string; compatible?: boolean; ignored?: string[]; skills?: number; agents?: number; hooks?: string[]; mcp?: string[]; error?: string };
 type Market = { name: string; source?: string; cached?: boolean; error?: string; plugins?: { name: string; description?: string; category?: string; supported: boolean; installed: boolean }[] };
 
 /** Enabling a plugin runs its hooks and MCP servers, so show exactly what will run first. */
@@ -481,7 +481,7 @@ function PluginsTab() {
   return (
     <section className="setsec">
       <h3>Plugins</h3>
-      <span className="muted">Claude Code plugins: skills, commands, hooks and MCP servers in one package. New plugins install disabled; enabling one lets its hooks and MCP servers run commands on your computer.</span>
+      <span className="muted">Claude Code plugins: skills, commands, hooks, agents and MCP servers in one package. New plugins install disabled; enabling one lets its hooks and MCP servers run commands on your computer.</span>
       {err && <div className="errtext">{err}</div>}
       <b>Installed</b>
       {data.installed.length === 0 && <span className="muted">(none)</span>}
@@ -493,7 +493,7 @@ function PluginsTab() {
               : <label className="row"><input type="checkbox" checked={p.enabled} disabled={!!busy} onChange={() => (p.enabled ? act(p.id, { action: 'disable', id: p.id }) : enable(p))} /> Enabled</label>}
             <button className="iconbtn" aria-label={`Uninstall ${p.id}`} disabled={!!busy} onClick={() => confirm(`Uninstall ${p.id}?`) && act(p.id, { action: 'uninstall', id: p.id })}><Trash size={15} /></button>
           </div>
-          {p.error ? <span className="errtext">{p.error}</span> : <span className="muted">{p.description} · {p.skills} skill folder(s) · {p.hooks?.length ?? 0} hook(s) · {p.mcp?.length ?? 0} MCP server(s)</span>}
+          {p.error ? <span className="errtext">{p.error}</span> : <span className="muted">{p.description} · {p.skills} skill folder(s) · {p.agents ?? 0} agent(s) · {p.hooks?.length ?? 0} hook(s) · {p.mcp?.length ?? 0} MCP server(s)</span>}
           {!!p.ignored?.length && <span className="muted">Not supported in OpenClaude (ignored): {p.ignored.join(', ')}</span>}
         </div>
       ))}

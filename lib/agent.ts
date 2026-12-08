@@ -6,6 +6,7 @@ import { resolveModel, type Config } from './config';
 import { buildSystem } from './systemPrompt';
 import { getMcp } from './mcp';
 import { listSkills, loadSkill } from './skills';
+import { listAgents, type AgentDef } from './agents';
 import { CC_NAMES, loadHooks, runHooks } from './hooks';
 import { pluginLayers } from './plugins';
 import { addSchedule, deleteSchedule, listSchedules } from './schedule';
@@ -93,6 +94,14 @@ export function makeModel(c: Config, spec = c.model) {
   return { model: p(modelId), provider, embedding: () => p.embeddingModel(modelId) };
 }
 
+/** #78: the task subagent's system prompt — a chosen agent definition's body, else the default read-only prompt. */
+export function taskSystem(agents: AgentDef[], agent: string | undefined, fallback: string) {
+  if (!agent) return fallback;
+  const def = agents.find(a => a.name === agent);
+  if (!def) throw new Error(`Unknown agent: ${agent}`);
+  return def.prompt;
+}
+
 /** Everything a chat turn (interactive or scheduled) needs. Throws a user-facing Error on bad config. */
 export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?: boolean; skill?: string; chatId?: string } = {}) {
   if (!c.workspace || unsafeWorkspace(c.workspace)) throw new Error('Open a project folder first. Your home folder or a drive root is too broad to work in.');
@@ -110,13 +119,17 @@ export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?
     if (!hostInPrompt(i.url, userPrompt)) throw new Error('Subagent may only fetch hosts named in the user prompt; fetch it from the main agent instead.');
     return web_fetch.execute!(i, o);
   } } as typeof web_fetch;
+  // #78: loaded agent definitions, offered on the task tool so the model can pick one.
+  const agents = await listAgents(c);
+  const agentList = agents.map(a => `- ${a.name}: ${a.description ?? 'subagent'}`).join('\n');
   const extra = {
     task: tool({
-      description: 'Delegate a broad read-only research task to a subagent (list/read/grep/web). Returns only its final answer.',
-      inputSchema: z.object({ description: z.string(), prompt: z.string() }),
-      execute: async ({ prompt }, { abortSignal }) => (await generateText({
+      description: 'Delegate a broad read-only research task to a subagent (list/read/grep/web). Returns only its final answer.'
+        + (agentList ? `\nAgents (the optional "agent" input makes its definition the subagent's system prompt):\n${agentList}` : ''),
+      inputSchema: z.object({ description: z.string(), prompt: z.string(), agent: z.string().optional().describe('Name of a loaded agent definition whose body becomes the subagent system prompt') }),
+      execute: async ({ prompt, agent }, { abortSignal }) => (await generateText({
         model, providerOptions, abortSignal, stopWhen: isStepCount(15),
-        system: `You are a read-only research subagent in workspace ${c.workspace}. Investigate, then reply with a concise conclusion citing path:line.`,
+        system: taskSystem(agents, agent, `You are a read-only research subagent in workspace ${c.workspace}. Investigate, then reply with a concise conclusion citing path:line.`),
         prompt, tools: { list_files, read_file, grep, web_search, ...(opts.headless ? {} : { web_fetch: subagentFetch }) },
       })).text,
     }),

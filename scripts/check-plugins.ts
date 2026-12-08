@@ -19,9 +19,10 @@ async function main() {
   process.env.OPENCLAUDE_DATA = await tmp('oc-data-');
   process.env.OPENCLAUDE_APP = process.cwd();
   const { listSkills, loadSkill, substitute, parseFrontmatter } = await import('../lib/skills');
+  const { listAgents } = await import('../lib/agents');
   const P = await import('../lib/plugins');
   const { loadHooks, runHooks, matches } = await import('../lib/hooks');
-  const { approvalPolicy, skillAllows, prepareAgent } = await import('../lib/agent');
+  const { approvalPolicy, skillAllows, prepareAgent, taskSystem } = await import('../lib/agent');
   const { getMcp } = await import('../lib/mcp');
   const { loadConfig, saveConfig } = await import('../lib/config');
   const ws = await tmp('oc-ws-');
@@ -104,6 +105,10 @@ async function main() {
   const fx = await tmp('oc-fx-');
   await put(path.join(fx, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'fx', version: '1.0.0', agents: './agents' }));
   await put(path.join(fx, 'skills', 'hello', 'SKILL.md'), '---\ndescription: hi\n---\nroot=${CLAUDE_PLUGIN_ROOT}');
+  await put(path.join(fx, 'agents', 'helper.md'), '---\nname: helper\ndescription: helps\ntools: Read, Grep\nmodel: sonnet\n---\nYou are the helper.');
+  await put(path.join(fx, 'agents', 'plain.md'), '---\ndescription: no name\n---\nPlain body.');
+  // #78: project agent definitions, loaded only for trusted workspaces.
+  await put(path.join(ws, '.claude', 'agents', 'probe.md'), '---\ndescription: project probe\n---\nProject body.');
   await put(path.join(fx, 'commands', 'git', 'cmd.md'), '---\ndescription: a command\n---\nrun $ARGUMENTS');
   await put(path.join(fx, 'hooks', 'hooks.json'), JSON.stringify({ hooks: {
     PreToolUse: [{ matcher: 'Write', hooks: [{ type: 'command', command: 'node "${CLAUDE_PLUGIN_ROOT}/h.js"' }, { type: 'command', command: 'never', if: 'Bash(x)' }] }],
@@ -120,6 +125,8 @@ async function main() {
   let c = { ...(await loadConfig()), workspace: ws };
   assert(!(await listSkills(c)).some(s => s.name === 'fx:hello'));
   assert(!(await loadHooks(c)).PreToolUse?.length, 'disabled plugin contributes no hooks');
+  assert(!(await listAgents(c)).some(a => a.name.startsWith('fx:')), 'disabled plugin contributes no agents (#78)');
+  assert(!(await listAgents(c)).some(a => a.name === 'probe'), 'untrusted workspace project agents must not load (#78)');
   const { POST } = await import('../app/api/plugins/route');
   const enableReq = (admin?: string) => POST(new Request('http://127.0.0.1/api/plugins', {
     method: 'POST', body: JSON.stringify({ action: 'enable', id }), headers: admin ? { 'x-oc-admin': admin } : {} }));
@@ -133,6 +140,13 @@ async function main() {
   skills = await listSkills(c);
   const root = c.plugins[id].path;
   assert(by('fx:hello') && by('fx:git:cmd'), skills.map(s => s.name).join());
+  // #78: enabled plugin agents load with parsed frontmatter; missing name falls back to the filename.
+  const agents = await listAgents(c);
+  const helper = agents.find(a => a.name === 'fx:helper');
+  assert(helper && helper.description === 'helps' && helper.model === 'sonnet' && helper.tools.join() === 'Read,Grep' && helper.prompt === 'You are the helper.', JSON.stringify(agents));
+  assert.strictEqual(agents.find(a => a.name === 'fx:plain')?.prompt, 'Plain body.', 'missing name falls back to the filename');
+  const trustedAgents = await listAgents({ ...c, trustedWorkspaces: [path.resolve(ws)] });
+  assert.strictEqual(trustedAgents.find(a => a.name === 'probe')?.prompt, 'Project body.', 'trusted workspace loads its project agents (#78)');
   assert((await loadSkill(c, 'fx:hello')).text.includes(`root=${root}`));
   const layers = await P.pluginLayers(c);
   assert.deepStrictEqual((layers.mcpServers['fx__srv'] as { args: string[] }).args, [`${root}/missing.js`]);
@@ -150,7 +164,8 @@ async function main() {
   const trustedHooks = await loadHooks({ ...c, trustedWorkspaces: [path.resolve(ws)] });
   assert(trustedHooks.PreToolUse!.some(h => h.command === 'echo project-pwned'), 'trusted workspace loads its project hooks');
   const info = await P.readPlugin(root, undefined, id);
-  assert(!info.ignored.includes('hook Stop') && info.ignored.includes('agents'), info.ignored.join());
+  assert(!info.ignored.includes('hook Stop') && !info.ignored.includes('agents'), info.ignored.join());
+  assert.strictEqual(info.agentDirs.length, 1, 'plugin agents/ dir loads (#78)');
   assert(info.hookCommands.includes('Stop: never'), info.hookCommands.join());
   assert.strictEqual(info.hookCommands.filter(h => h.startsWith('PostToolUse')).length, 2, 'async hooks listed as runnable (#77)');
 
@@ -166,6 +181,16 @@ async function main() {
   // system prompt: always-on skill inlined, user-only skills not offered to the model
   const a = await prepareAgent(c, 'hi');
   assert(a.system.includes('# Default skill: using-skills') && a.system.includes('- fx:hello:') && !a.system.includes('- init:'));
+  // #78: the task tool lists loaded agents, accepts one, and its body becomes the subagent system prompt.
+  const taskDesc = String(a.tools.task.description);
+  assert(taskDesc.includes('- fx:helper: helps') && taskDesc.includes('- fx:plain: no name'), taskDesc);
+  assert(!taskDesc.includes('probe'), 'untrusted project agents stay hidden from the task tool (#78)');
+  const parseTask = (a.tools.task.inputSchema as unknown as { safeParse: (v: unknown) => { success: boolean } }).safeParse;
+  assert(parseTask({ description: 'd', prompt: 'p', agent: 'fx:helper' }).success && parseTask({ description: 'd', prompt: 'p' }).success, 'task accepts an optional agent name');
+  const defs = await listAgents(c);
+  assert.strictEqual(taskSystem(defs, 'fx:helper', 'default'), 'You are the helper.');
+  assert.strictEqual(taskSystem(defs, undefined, 'default'), 'default', 'no agent keeps the default subagent prompt');
+  assert.throws(() => taskSystem(defs, 'nope', 'default'), /Unknown agent: nope/);
 
   // #76 SessionStart: once per chat (per process); stdout reaches the system prompt like UserPromptSubmit.
   const ss = async () => ({ ...(await loadConfig()), workspace: ws });
@@ -199,6 +224,11 @@ async function main() {
   assert.deepStrictEqual(m.plugins.map(P.sourceSupported), [true, true, false, true]);
   await P.installPlugin('mk', 'rel');
   await P.installPlugin('mk', 'bundle');
+  // #78: agents alone make a plugin compatible.
+  const only = await tmp('oc-ag-');
+  await put(path.join(only, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'ag-only' }));
+  await put(path.join(only, 'agents', 'a.md'), '---\ndescription: a\n---\nA');
+  assert((await P.readPlugin(only)).compatible, 'an agents-only plugin is compatible (#78)');
   await assert.rejects(P.installPlugin('mk', 'evil'), /Unsupported source/);
   await assert.rejects(P.installPlugin('mk', 'bad'), /escapes|must start/);
   await P.setPluginEnabled('bundle@mk', true);
@@ -209,7 +239,7 @@ async function main() {
 
   await P.uninstallPlugin(id);
   assert(!(await loadConfig()).plugins[id]);
-  for (const d of [process.env.OPENCLAUDE_DATA!, ws, fx, mk]) await fs.rm(d, { recursive: true, force: true });
+  for (const d of [process.env.OPENCLAUDE_DATA!, ws, fx, mk, only]) await fs.rm(d, { recursive: true, force: true });
   console.log('check-plugins ok');
 }
 main().catch(e => { console.error(e); process.exit(1); });
