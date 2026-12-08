@@ -15,9 +15,19 @@ regex.workspace = true
 hostname.workspace = true
 base64.workspace = true
 indexmap.workspace = true
-tokio.workspace = true
+# `net` so `Builder::enable_all` turns on the IO driver for memory's embed thread.
+tokio = { workspace = true, features = ["net"] }
 reqwest.workspace = true
 futures-util.workspace = true
+# P3a: pinned exactly - rmcp's API churn stays inside mcp.rs (rust-desktop-plan.md).
+rmcp = { version = "=3.12.1", default-features = false, features = [
+    "client",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+    "reqwest",
+] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+http = "1"
 
 [dev-dependencies]
 tempfile = "3"
