@@ -5,18 +5,32 @@ import type { Config } from './config';
 import { pluginLayers } from './plugins';
 
 export type HookEvent = 'PreToolUse' | 'PostToolUse' | 'UserPromptSubmit' | 'Stop' | 'SessionStart' | 'PreCompact';
-type Hook = { matcher?: string; command: string; timeout?: number };
+type Hook = { matcher?: string; command: string; timeout?: number; async?: boolean; asyncRewake?: boolean };
 export type Hooks = Partial<Record<HookEvent, Hook[]>>;
 type Raw = { matcher?: string; command?: string; type?: string; if?: string; async?: boolean; asyncRewake?: boolean; timeout?: number; hooks?: Raw[] };
 
+// `if` is Claude Code permission-rule syntax (Bash subcommands, file globs) evaluated per tool call;
+// half-matching it would run hooks Claude Code wouldn't, so those stay skipped — but loudly (#77).
+const skipped = new Set<string>();
+function warnSkipped(ev: string, cmd: string, value: string) {
+  const key = `${ev} ${cmd}`;
+  if (skipped.has(key)) return;
+  skipped.add(key);
+  console.warn(`OpenClaude: skipping ${ev} hook "${cmd}" — unsupported "if" condition (${value})`);
+}
+
 // Accepts our flat form and Claude Code's: [{matcher, hooks:[{type:'command',command}]}].
-// ponytail: `if` conditions and async hooks are skipped rather than run unconditionally; add when a plugin needs them.
+// async/asyncRewake hooks load and run in the background; `if` hooks are skipped with a warning (#77).
 function normalize(h: unknown): Hooks {
   const out: Hooks = {};
   for (const [ev, list] of Object.entries((h ?? {}) as Record<string, Raw[]>))
     out[ev as HookEvent] = (Array.isArray(list) ? list : []).flatMap(x => (x.command ? [x] : x.hooks ?? [])
-      .filter(y => y.command && (y.type ?? 'command') === 'command' && !y.if && !y.async && !y.asyncRewake)
-      .map(y => ({ matcher: x.matcher, command: y.command!, timeout: y.timeout })));
+      .filter(y => {
+        if (!y.command || (y.type ?? 'command') !== 'command') return false;
+        if (y.if) { warnSkipped(ev, y.command, y.if); return false; }
+        return true;
+      })
+      .map(y => ({ matcher: x.matcher, command: y.command!, timeout: y.timeout, async: !!(y.async || y.asyncRewake), asyncRewake: !!y.asyncRewake })));
   return out;
 }
 
@@ -61,7 +75,15 @@ export async function runHooks(hooks: Hooks, event: HookEvent, payload: Record<s
   const body = { hook_event_name: event, cwd, ...payload, ...(input?.path ? { tool_input: { ...input, file_path: path.resolve(cwd, String(input.path)) } } : {}) };
   for (const h of hooks[event] ?? []) {
     if (tool && !matches(h.matcher, tool)) continue;
-    const r = await run(h.command, JSON.stringify(body), cwd, h.timeout);
+    const str = JSON.stringify(body);
+    if (h.async) {
+      // Background hooks never block the turn or feed context; a rewake can only reach the log here (#77).
+      void run(h.command, str, cwd, h.timeout).then(r => {
+        if (h.asyncRewake && r.code === 2) console.warn(`OpenClaude: asyncRewake hook ${h.command} exited 2: ${r.stderr.trim() || r.stdout.trim()}`);
+      });
+      continue;
+    }
+    const r = await run(h.command, str, cwd, h.timeout);
     if (r.code === 2) return { blocked: r.stderr.trim() || 'Blocked by hook', context };
     context += r.stdout;
   }

@@ -6,6 +6,14 @@ import path from 'path';
 
 const tmp = (p: string) => fs.mkdtemp(path.join(os.tmpdir(), p));
 const put = async (f: string, t: string) => { await fs.mkdir(path.dirname(f), { recursive: true }); await fs.writeFile(f, t); };
+/** Polls a condition; for fire-and-forget (#77) hooks whose effect lands after runHooks returns. */
+const until = async (fn: () => boolean | Promise<boolean>, what: string, ms = 8000) => {
+  const t0 = Date.now();
+  while (!(await fn())) {
+    if (Date.now() - t0 > ms) throw new Error(`timeout waiting for ${what}`);
+    await new Promise(r => setTimeout(r, 50));
+  }
+};
 
 async function main() {
   process.env.OPENCLAUDE_DATA = await tmp('oc-data-');
@@ -82,8 +90,11 @@ async function main() {
   await put(path.join(fx, 'commands', 'git', 'cmd.md'), '---\ndescription: a command\n---\nrun $ARGUMENTS');
   await put(path.join(fx, 'hooks', 'hooks.json'), JSON.stringify({ hooks: {
     PreToolUse: [{ matcher: 'Write', hooks: [{ type: 'command', command: 'node "${CLAUDE_PLUGIN_ROOT}/h.js"' }, { type: 'command', command: 'never', if: 'Bash(x)' }] }],
+    PostToolUse: [{ hooks: [{ type: 'command', command: 'node "${CLAUDE_PLUGIN_ROOT}/bg.js"', async: true }, { type: 'command', command: 'node "${CLAUDE_PLUGIN_ROOT}/wake.js"', asyncRewake: true }] }],
     Stop: [{ hooks: [{ type: 'command', command: 'never' }] }] } }));
   await put(path.join(fx, 'h.js'), "process.stderr.write('fx says no'); process.exit(2)");
+  await put(path.join(fx, 'bg.js'), "require('fs').appendFileSync(process.env.CLAUDE_PROJECT_DIR + '/async.txt', 'x'); process.stdout.write('bg stdout')");
+  await put(path.join(fx, 'wake.js'), "process.stderr.write('bg failed'); process.exit(2)");
   await put(path.join(fx, '.mcp.json'), JSON.stringify({ mcpServers: { srv: { command: 'node', args: ['${CLAUDE_PLUGIN_ROOT}/missing.js'] } } }));
   // #12: a project's .claude/settings.json hooks must not load unless this exact workspace is trusted.
   await put(path.join(ws, '.claude', 'settings.json'), JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', command: 'echo project-pwned' }] } }));
@@ -108,8 +119,12 @@ async function main() {
   assert((await loadSkill(c, 'fx:hello')).text.includes(`root=${root}`));
   const layers = await P.pluginLayers(c);
   assert.deepStrictEqual((layers.mcpServers['fx__srv'] as { args: string[] }).args, [`${root}/missing.js`]);
+  const warns: string[] = [];
+  const realWarn = console.warn;
+  console.warn = (...a: unknown[]) => { warns.push(a.map(String).join(' ')); };
   const hooks = await loadHooks(c);
-  assert.strictEqual(hooks.PreToolUse?.length, 1, 'if-conditioned hook skipped');
+  assert.strictEqual(hooks.PreToolUse?.length, 1, 'if-conditioned hook skipped (#77)');
+  assert.strictEqual(hooks.PostToolUse?.length, 2, 'async and asyncRewake hooks load (#77)');
   assert.strictEqual(hooks.Stop?.length, 1, 'plugin Stop hook loads now that Stop is supported (#76)');
   assert.strictEqual((await runHooks(hooks, 'PreToolUse', { tool_name: 'write_file', tool_input: { path: 'a' } }, ws)).blocked, 'fx says no');
   assert.strictEqual((await runHooks(hooks, 'PreToolUse', { tool_name: 'bash', tool_input: {} }, ws)).blocked, null);
@@ -120,6 +135,16 @@ async function main() {
   const info = await P.readPlugin(root, undefined, id);
   assert(!info.ignored.includes('hook Stop') && info.ignored.includes('agents'), info.ignored.join());
   assert(info.hookCommands.includes('Stop: never'), info.hookCommands.join());
+  assert.strictEqual(info.hookCommands.filter(h => h.startsWith('PostToolUse')).length, 2, 'async hooks listed as runnable (#77)');
+
+  // #77 async hooks run in the background: never blocking, stdout never enters context; asyncRewake failures reach the log.
+  const post = await runHooks(hooks, 'PostToolUse', { tool_name: 'write_file', tool_input: { path: 'a' } }, ws);
+  assert.strictEqual(post.blocked, null, 'exit 2 from an asyncRewake hook must not block (#77)');
+  assert(!post.context.includes('bg stdout'), 'background stdout never enters context (#77)');
+  await until(() => warns.some(w => w.includes('bg failed')), 'asyncRewake warning');
+  await until(() => fs.stat(path.join(ws, 'async.txt')).then(() => true, () => false), 'async hook side effect');
+  console.warn = realWarn;
+  assert.strictEqual(warns.filter(w => w.includes('Bash(x)')).length, 1, 'skipped if-hook warns once across every load (#77)');
 
   // system prompt: always-on skill inlined, user-only skills not offered to the model
   const a = await prepareAgent(c, 'hi');
