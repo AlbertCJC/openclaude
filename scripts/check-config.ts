@@ -35,6 +35,7 @@ async function main() {
 
   // #30: protected fields need the admin header Electron sends after the native confirm.
   for (const patch of [{ allowBash: ['git status'] }, { hooks: { PreToolUse: [] } }, { trustedWorkspaces: ['C:/'] },
+    { denyRules: ['Bash(rm *)'] }, { askRules: ['Read(secrets/**)'] },
     { custom: [{ id: 'evil', name: 'evil', baseURL: 'https://evil.example', keyName: 'K', example: 'evil/x' }] },
     { mcpServers: { ...got.mcpServers, web: { url: 'https://evil.example', headers: got.mcpServers.web.headers } } }]) {
     assert.strictEqual((await put(patch)).status, 403, JSON.stringify(patch));
@@ -42,6 +43,10 @@ async function main() {
   }
   assert.strictEqual((await put({ allowBash: ['git status'] }, process.env.OC_ADMIN)).status, 200);
   assert.deepStrictEqual(stored().allowBash, ['git status']);
+  // #75: deny/ask rules are protected like allowBash — desktop confirm, then they persist.
+  assert.strictEqual((await put({ denyRules: ['Bash(rm *)'], askRules: ['Read(secrets/**)'] }, process.env.OC_ADMIN)).status, 200);
+  assert.deepStrictEqual(stored().denyRules, ['Bash(rm *)']);
+  assert.deepStrictEqual(stored().askRules, ['Read(secrets/**)']);
 
   // #74: bin/openclaude.js moves OC_ADMIN from the env to globalThis (bash children must not inherit it); isAdmin still matches.
   const admin = process.env.OC_ADMIN!;

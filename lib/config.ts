@@ -40,6 +40,8 @@ export type Config = {
   hooks: Record<string, unknown[]>;    // Claude Code settings.json hook format also accepted
   trustedWorkspaces: string[];         // project .claude/settings.json hooks only run here
   allowBash: string[];                 // command prefixes that skip approval
+  denyRules?: string[];                // "Tool(pattern)" rules: matching calls are denied (#75)
+  askRules?: string[];                 // "Tool(pattern)" rules: matching calls always ask (#75)
   search: SearchProvider;              // auto = first keyed provider, then DuckDuckGo
   plugins: Record<string, Installed>;  // "name@marketplace" -> install dir; enabled = trusted to run its hooks/MCP
   marketplaces: Record<string, { source: string }>; // owner/repo, https git URL or local folder
@@ -67,11 +69,12 @@ export const ConfigPatch = z.object({
   keys: z.record(z.string(), z.array(z.string())), custom: z.array(ProviderSchema), model: z.string(), workspace: z.string(),
   mode: z.enum(['ask', 'auto', 'plan']), effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']), mcpServers: z.record(z.string(), McpSchema),
   hooks: z.record(z.string(), z.array(z.unknown())), trustedWorkspaces: z.array(z.string()), allowBash: z.array(z.string()),
+  denyRules: z.array(z.string()), askRules: z.array(z.string()),
   search: z.enum(['auto', 'brave', 'tavily', 'duckduckgo']),
   contextWindow: z.number().int().min(1000), contextWindows: z.record(z.string(), z.number().int().min(1000)), embeddingModel: z.string(), memory: z.boolean(),
 }).partial().strict();
 /** Fields that let the agent run commands or send keys elsewhere: only the desktop confirm dialog may change them. */
-export const PROTECTED = ['hooks', 'allowBash', 'trustedWorkspaces', 'mcpServers', 'custom'] as const;
+export const PROTECTED = ['hooks', 'allowBash', 'denyRules', 'askRules', 'trustedWorkspaces', 'mcpServers', 'custom'] as const;
 
 // Electron main sets OC_ADMIN per launch and sends it only after the user approves a native confirm dialog.
 // bin/openclaude.js moves it out of process.env (see globalThis.__ocAdmin) so the agent's bash tool can't read it; env stays a fallback for tests.

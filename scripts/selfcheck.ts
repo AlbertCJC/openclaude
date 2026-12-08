@@ -60,6 +60,18 @@ async function main() {
   assert.strictEqual(approvalPolicy('kill_job', {}, plan), undefined);
   assert.strictEqual(approvalPolicy('kill_job', { id: 'j1' }, ask), undefined);
 
+  // #75: deny beats allowBash, skill grants and auto; ask rules force a prompt even in auto; plan mode still wins over ask.
+  const denied = (rule: string) => ({ type: 'denied' as const, reason: `Denied by permission rule: ${rule}` });
+  assert.deepStrictEqual(approvalPolicy('bash', { command: 'rm x' }, { ...ctx, ...w, allowBash: ['rm x'], denyRules: ['Bash(rm *)'] }), denied('Bash(rm *)'));
+  assert.deepStrictEqual(approvalPolicy('write_file', { path: 'secrets/key.pem' }, { ...ctx, ...w, allowedTools: ['Write'], denyRules: ['Write(secrets/**)'] }), denied('Write(secrets/**)'));
+  assert.deepStrictEqual(approvalPolicy('bash', { command: 'git diff' }, { ...plan, ...w, denyRules: ['Bash'] }), denied('Bash')); // deny even in plan mode, with the rule's reason
+  assert.strictEqual(approvalPolicy('bash', { command: 'git status' }, { ...ctx, ...w, allowBash: ['git status'], askRules: ['Bash(git status)'] }), 'user-approval'); // ask beats allowBash in auto
+  assert.strictEqual(approvalPolicy('write_file', { path: 'a' }, { ...ctx, ...w, askRules: ['Write'] }), 'user-approval'); // ask forces asking in auto
+  assert.strictEqual(approvalPolicy('read_file', { path: 'secrets/x' }, { ...ctx, askRules: ['Read(secrets/**)'] }), 'user-approval'); // reads too
+  assert.deepStrictEqual(approvalPolicy('write_file', { path: 'a' }, { ...plan, ...w, askRules: ['Write'] }), { type: 'denied', reason: 'Plan mode is read-only' }); // ask never weakens plan
+  assert.strictEqual(approvalPolicy('bash', { command: 'git status' }, { ...ctx, ...w, allowBash: ['git status'], denyRules: ['Bash(rm *)'] }), undefined); // non-matching deny changes nothing
+  assert.strictEqual(approvalPolicy('bash', { command: 'git status' }, { ...ctx, ...w, allowBash: ['git status'], askRules: ['Read(secrets/**)'] }), undefined); // pattern rule skips other tools
+
   const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-'));
   setWorkspace(ws);
   await fs.writeFile(path.join(ws, 'n.ipynb'), JSON.stringify({ cells: [{ cell_type: 'code', source: ['print(1)\n'], metadata: {}, outputs: [{ text: ['1\n'] }] }], metadata: {}, nbformat: 4, nbformat_minor: 5 }));

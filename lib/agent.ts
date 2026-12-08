@@ -40,15 +40,38 @@ export function skillAllows(name: string, input: unknown, rules: string[] = []) 
   });
 }
 
-type PolicyCtx = Pick<Config, 'mode' | 'allowBash'> & { isWrite: boolean; userPrompt: string; headless?: boolean; allowedTools?: string[] };
+/** #75: a permission rule `Tool(pattern)` or bare `Tool`. Same parse style as skillAllows; the pattern is a glob
+  (`*` = any characters) over the bash command or the file path, so `Read(secrets/**)`, `Bash(rm *)`, `Bash(git add:*)`.
+  Other tools match by name only — a pattern rule never applies to them. */
+export function ruleMatches(name: string, input: unknown, rule: string) {
+  const m = /^([\w-]+)(?:\((.*)\))?$/.exec(rule.trim());
+  if (!m || (m[1] !== name && m[1] !== CC_NAMES[name] && !(name === 'edit_file' && m[1] === 'MultiEdit'))) return false;
+  if (m[2] === undefined || m[2] === '*') return true;
+  const i = (input ?? {}) as { command?: unknown; path?: unknown };
+  const target = name === 'bash' ? String(i.command ?? '')
+    : ['read_file', 'write_file', 'edit_file', 'notebook_edit'].includes(name) ? String(i.path ?? '')
+    : '';
+  if (!target) return false;
+  const glob = (s: string) => s.replace(/^\.\//, '').replace(/\\/g, '/');
+  const re = glob(m[2].replace(/:\s*\*$/, ' *')).split('*').map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*');
+  return new RegExp(`^${re}$`).test(glob(target));
+}
+
+type PolicyCtx = Pick<Config, 'mode' | 'allowBash' | 'denyRules' | 'askRules'> & { isWrite: boolean; userPrompt: string; headless?: boolean; allowedTools?: string[] };
 
 // SessionStart (#76): chats already started this process, like the route's approval bookkeeping.
 const SESSION_STARTED = new Set<string>();
 
 /** Approval decision after PreToolUse hooks: undefined = run, 'user-approval' = ask, or denied. */
 export function approvalPolicy(name: string, input: unknown, c: PolicyCtx) {
+  // #75: deny rules beat everything — plan mode, protected folders, skill grants, allowBash, auto.
+  const denied = (c.denyRules ?? []).find(r => ruleMatches(name, input, r));
+  if (denied) return { type: 'denied' as const, reason: `Denied by permission rule: ${denied}` };
   // Schedules create unattended persistence: always ask, in every mode (#28).
   if (name === 'schedule_create' || name === 'schedule_delete') return c.mode === 'plan' ? { type: 'denied' as const, reason: 'Plan mode is read-only' } : 'user-approval' as const;
+  // #75: ask rules force the prompt even in auto (or under allowBash/skill grants); plan mode still denies its writes.
+  if ((c.askRules ?? []).some(r => ruleMatches(name, input, r)))
+    return c.mode === 'plan' && c.isWrite ? { type: 'denied' as const, reason: 'Plan mode is read-only' } : 'user-approval' as const;
   // web_fetch can exfiltrate via the URL (#29): ask in headless runs, and for hosts the user didn't name.
   if (name === 'web_fetch') {
     const url = String((input as { url?: string })?.url ?? '');

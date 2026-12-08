@@ -63,6 +63,7 @@ What runs unattended depends on the tool and the permission mode. This table is 
 | `kill_job` (stops a job the agent started) | run | run | run |
 
 - Protected writes always ask, whatever a skill's `allowed-tools` grants.
+- **Deny/ask rules** (#75): `denyRules` / `askRules` in Settings → Permissions take `Tool(pattern)` entries — a bare tool name (`Bash`) matches every call, a glob pattern matches the bash command or the file path (`Read(secrets/**)`, `Bash(rm *)`, `Bash(git add:*)`); other tools match by name only. Deny beats everything else (plan mode, allow commands, skill grants, auto); ask rules force the approval prompt even in Auto. Both are protected settings: changing them needs the desktop confirm, like Allow commands.
 - MCP tools count as writes unless their server is marked *trust read-only hints* (Settings → MCP).
 - In a headless run anything that would ask is denied instead.
 - Known gap (#73): the "host must appear in your prompt" exfiltration guard applies to `web_fetch` only. `bash` (curl/wget) and MCP HTTP tools are not checked against your prompt — they rely on this approval table (`bash` asks outside Allow commands; MCP tools ask as writes).
