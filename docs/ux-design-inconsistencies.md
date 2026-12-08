@@ -2,7 +2,7 @@
 
 Planning-phase deliverable: a catalog of UI/UX design inconsistencies across the design engine (`app/globals.css`) and the five UI files (`app/page.tsx`, `app/Settings.tsx`, `app/ContextMeter.tsx`, `app/Menu.tsx`, `app/layout.tsx`), each with `file:line` references and a proposed fix.
 
-**No TSX/CSS changes are included here.** This is the audit catalog only; implementation belongs to a follow-up implementation issue.
+**The original catalog (sections 1–7 below) makes no code changes.** Implementation landed separately in PRs #64–#66; section 8 verifies the checklist against the current tree and records the two small follow-up fixes made with it.
 
 ## Scope
 
@@ -97,9 +97,40 @@ Issue #59 mentions a "UI/UX promax" but nothing by that name exists in the repo 
 
 **Proposed fix:** Clarify whether "promax" refers to an external design file; if so, add it to the repo (or a pointer to it) and align the token catalog to it; otherwise drop the reference from the issue.
 
+**Re-verified 2026-12-09:** `git grep -in promax` on the current tree matches only this document. No file, token, component, or comment by that name exists. Treat as unresolvable external jargon until the issue author confirms; not a repo defect.
+
 ## 7. What's consistent (intentional exceptions)
 
 - ContextMeter.tsx L5-12: `ROWS` correctly uses `var(--ctx-N)` tokens for part colors.
 - Context meter ring/track/fill (globals.css L188-195) use token colors consistently.
 - `.ctx-chip.warn`/`.ctx-chip.bad` (globals.css L189) and `.chip.warn`/`.chip.mode-plan`/`.chip.mode-auto` (L41, L132) show the intended token-driven variant pattern.
 - Menu.tsx is fully class-based (`.menu-panel`, `.menu-row`, `.menu-sep`, `.menu-title`, `.menu-text`, `.menu-desc`, `.menu-icon`, `.menu-hint`, `.menu-check`, `.menu-sub`) — the cleanest reference implementation in scope.
+
+---
+
+## 8. Current-state verification (2026-12-09, after PRs #64–#67 and later UI work)
+
+Sections 1–7 record the audit as of commit 55fd64c (PR #64). This section re-checks every issue-#59 checklist item against the current tree. References here are current; earlier sections' line numbers reflect the tree at 55fd64c.
+
+| #59 checklist item | Status | Evidence |
+|---|---|---|
+| Clarify "UI/UX promax" | Resolved as unresolvable jargon | Re-grep matches only this doc (`docs/ux-design-inconsistencies.md` §6). No file/token/component by that name. Needs author confirmation to drop from the issue. |
+| Audit design tokens in `app/globals.css` | Done — PR #64 | §1–§2 above. Tokens consolidated into one `:root` pair by PR #65 (f4b77f4); spacing scale `--space-1..4` added by PR #66 (`app/globals.css:1`). |
+| Audit token usage across page/Settings/Menu/ContextMeter/layout | Done — PR #64 | §1/§3/§7 above. ContextMeter inline colors replaced with `.ctx-sw-N` classes by PR #66 (`app/globals.css:189-194`); only the dynamic segment width stays inline (`app/ContextMeter.tsx:63`). |
+| Inline styles vs CSS classes | Mostly resolved; remainder cataloged as acceptable | PR #66 removed the fully-inline Import/Reconnect buttons from Settings (old §3, Settings.tsx L266/L353-358). Remaining inline styles are dynamic or one-off: `app/page.tsx:466` (grid columns driven by `artW` state), `app/page.tsx:604-606` (slashmenu paddings), `style={{ flex: 1 }}` spacers (`app/page.tsx:659,669`; `app/ContextMeter.tsx:73`; `app/Settings.tsx:172,175,194,408,412,423,439,443,528`), `app/Settings.tsx:151-153` (positioned search icon). None duplicates an existing class; converting them was judged churn, not a fix. |
+| Spacing and button inconsistencies | Mostly resolved; button hierarchy deferred | PR #66: gaps in `.row`/`.setsec`/`.field`/`.menu-row`/`.dropup button` now use `var(--space-*)` (`app/globals.css:10,51,53,163,174`); `--space-4` was defined but unused — now applied at its exact `16px` sites (`app/globals.css:39,49`). Checkbox accent color: three inline `accentColor` props removed from `app/Settings.tsx` in favor of one `input[type=checkbox]` rule (`app/globals.css:7`), which also fixes the previously unstyled plugin "Enabled" checkbox (`app/Settings.tsx:493`). The proposed `.btn` scale (§4) is a visual redesign → new issue. |
+| Catalog with file:line references | Done — PR #64 | This document (`docs/ux-design-inconsistencies.md`). Sections 1–7 keep original refs; §8 carries current refs. |
+
+Post-audit UI work (message queue #68, up-arrow recall #50, context banner #49, permission rules #75, plugin agents #78) checked: it follows the class/token patterns (e.g. `.ctx-banner` at `app/globals.css:225`); no new fully-inline styles beyond the spacer pattern above.
+
+### Small fixes included with this verification
+
+1. **`--space-4` defined but unused** → applied at the three exact `16px` sites (`.rowmenu button` gap, `.setclose` top/right). Zero visual change.
+2. **Checkbox accent color inconsistent** → one `input[type=checkbox] { accent-color:var(--accent) }` rule (`app/globals.css:7`), three inline `style={{ accentColor }}` props deleted from `app/Settings.tsx`. Only visible change: the plugin "Enabled" checkbox (`app/Settings.tsx:493`) now matches the others.
+
+### What remains (candidates for follow-up issues; not blockers for #59)
+
+- Button hierarchy: a `.btn`/`.btn-danger` scale and classes for classless buttons (§4) — visual redesign.
+- Radius and type scale: `--radius-*` and font-size tokens still don't exist (§2); most spacing values are hardcoded beyond `--space-1..4`.
+- `#5b8def` hardcoded in `.status .spin` (`app/globals.css:137`) — no palette token fits; needs a design decision.
+- "UI/UX promax": confirm with the issue author whether an external spec exists (§6).
