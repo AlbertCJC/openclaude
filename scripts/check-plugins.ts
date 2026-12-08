@@ -83,6 +83,22 @@ async function main() {
   // hook matchers (Claude Code rules + tool aliases)
   assert(matches('Edit|Write', 'write_file') && matches('', 'bash') && matches('*', 'x') && !matches('Bash', 'read_file') && matches('Notebook.*', 'notebook_edit'));
 
+  // #19: normalize accepts both hook shapes and drops everything that is not a plain command hook.
+  const nh = await loadHooks({ ...base, hooks: {
+    PreToolUse: [
+      { matcher: 'Bash', hooks: [{ type: 'command', command: 'a' }, { type: 'promise', command: 'b' }, { type: 'command', command: 'c', async: true }, { type: 'command', command: 'd', if: 'x' }] },
+      { matcher: 'read', command: 'e', timeout: 7 },
+      'garbage',
+    ],
+    Stop: 'not-an-array',
+  } as unknown as Record<string, unknown[]> });
+  assert.strictEqual(nh.PreToolUse?.length, 2, JSON.stringify(nh.PreToolUse));
+  assert.strictEqual(nh.PreToolUse![0].command, 'a', 'nested Claude Code form keeps only type:command');
+  assert.strictEqual(nh.PreToolUse![0].matcher, 'Bash', 'matcher comes from the outer entry');
+  assert.strictEqual(nh.PreToolUse![1].command, 'e');
+  assert.strictEqual(nh.PreToolUse![1].timeout, 7, 'timeout passes through');
+  assert.deepStrictEqual(nh.Stop, [], 'a non-array event value yields no hooks');
+
   // local plugin: installs disabled, contributes only once enabled
   const fx = await tmp('oc-fx-');
   await put(path.join(fx, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'fx', version: '1.0.0', agents: './agents' }));

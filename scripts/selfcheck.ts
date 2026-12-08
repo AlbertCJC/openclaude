@@ -1,6 +1,7 @@
 // Self-check for phase-2 server logic. Run: npm test
 import assert from 'assert';
 import { promises as fs } from 'fs';
+import { existsSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { cronMatches, missedTimes } from '../lib/schedule';
@@ -54,6 +55,8 @@ async function main() {
   assert.strictEqual(approvalPolicy('write_file', { path: 'a' }, { ...ask, ...w }), 'user-approval');
   assert.strictEqual(approvalPolicy('write_file', { path: '.git/config' }, { ...ctx, ...w }), 'user-approval'); // protected asks even in auto
   assert.strictEqual(approvalPolicy('bash', { command: 'git status' }, { ...ask, ...w, allowBash: ['git status'] }), undefined);
+  assert.strictEqual(approvalPolicy('bash', { command: 'npm run lint' }, { ...ask, ...w, allowBash: ['npm'] }), undefined); // prefix match
+  assert.strictEqual(approvalPolicy('bash', { command: 'npmx run' }, { ...ask, ...w, allowBash: ['npm'] }), 'user-approval'); // prefix needs a word boundary
   assert.strictEqual(approvalPolicy('bash', { command: 'rm x' }, { ...ask, ...w }), 'user-approval');
   assert.strictEqual(approvalPolicy('bash', { command: 'rm x' }, { ...ctx, ...w }), 'user-approval'); // shell always asks outside allowBash
   assert.strictEqual(approvalPolicy('bash_output', {}, plan), undefined); // job read/stop: always run
@@ -95,6 +98,39 @@ async function main() {
   assert.strictEqual(blocked.blocked, 'no bash');
   const skipped = await runHooks({ PreToolUse: [{ matcher: 'bash', command: 'exit 2' }] }, 'PreToolUse', { tool_name: 'read_file' }, ws);
   assert.strictEqual(skipped.blocked, null);
+
+  // #19: runHooks contract — file_path bridge, default block message, non-2 exits are context not
+  // blocks, a block stops later hooks, stdout accumulates, and timeout bounds a hung hook.
+  const echo = path.join(ws, 'echo.js');
+  await fs.writeFile(echo, "process.stdin.on('data', d => process.stdout.write(d))");
+  const br = await runHooks({ PreToolUse: [{ matcher: 'write_file', command: `node "${echo}"` }] },
+    'PreToolUse', { tool_name: 'write_file', tool_input: { path: 'a.txt', content: 'x' } }, ws);
+  const body = JSON.parse(br.context) as { hook_event_name: string; cwd: string; tool_input: { file_path: string } };
+  assert.strictEqual(body.hook_event_name, 'PreToolUse');
+  assert.strictEqual(body.cwd, ws);
+  assert.strictEqual(body.tool_input.file_path, path.join(ws, 'a.txt'), 'path must be bridged to file_path for Claude Code hooks');
+  const noMsg = await runHooks({ PreToolUse: [{ matcher: 'bash', command: 'node -e "process.exit(2)"' }] }, 'PreToolUse', { tool_name: 'bash' }, ws);
+  assert.strictEqual(noMsg.blocked, 'Blocked by hook', 'exit 2 with empty stderr gets the default message');
+  const partial = await runHooks({ PreToolUse: [{ matcher: 'bash', command: "node -e \"process.stdout.write('partial'); process.exit(1)\"" }] }, 'PreToolUse', { tool_name: 'bash' }, ws);
+  assert.strictEqual(partial.blocked, null, 'exit 1 must not block');
+  assert.strictEqual(partial.context, 'partial', 'non-blocking stdout still reaches the context');
+  const stopper = await runHooks({ PreToolUse: [
+    { matcher: 'bash', command: "node -e \"require('fs').appendFileSync('after.txt','x'); process.exit(2)\"" },
+    { matcher: 'bash', command: "node -e \"require('fs').appendFileSync('after2.txt','x')\"" },
+  ] }, 'PreToolUse', { tool_name: 'bash' }, ws);
+  assert.notStrictEqual(stopper.blocked, null);
+  assert.ok(existsSync(path.join(ws, 'after.txt')) && !existsSync(path.join(ws, 'after2.txt')), 'a block must stop later hooks');
+  const acc = await runHooks({ PreToolUse: [
+    { matcher: 'bash', command: 'node -e "process.stdout.write(\'a\')"' },
+    { matcher: 'bash', command: 'node -e "process.stdout.write(\'b\')"' },
+  ] }, 'PreToolUse', { tool_name: 'bash' }, ws);
+  assert.strictEqual(acc.context, 'ab', 'stdout accumulates across hooks');
+  const t0 = Date.now();
+  // chdir away first: the shell dies at the timeout but the grandchild lives on, and its cwd would lock ws.
+  const hung = await runHooks({ PreToolUse: [{ matcher: 'bash', command: 'node -e "process.chdir(require(\'os\').tmpdir()); setTimeout(()=>{},3000)"', timeout: 1 }] }, 'PreToolUse', { tool_name: 'bash' }, ws);
+  const took = Date.now() - t0;
+  assert.strictEqual(hung.blocked, null, 'a timed-out hook fails, it does not block');
+  assert.ok(took < 2500, `timeout must bound the wait, took ${took}ms`);
 
   const id = startJob('node -e "console.log(42)"', ws);
   await new Promise(r => setTimeout(r, 1500));

@@ -16,12 +16,14 @@ fs.mkdirSync(process.env.OPENCLAUDE_DATA);
 // Fake OpenAI-compatible model. Non-streaming calls are the summarizer; streaming calls are the chat turn.
 const sse = (chunks: object[]) => chunks.map(c => `data: ${JSON.stringify({ id: '1', object: 'chat.completion.chunk', created: 0, model: 'x', ...c })}\n\n`).join('') + 'data: [DONE]\n\n';
 const turns: { messages: { role: string; content: unknown }[] }[] = [];
+const sumBodies: string[] = []; // non-streaming requests: the summarizer, memory reconcile
 let summaries = 0, overflowLeft = 0; // streaming calls left that the model rejects as too long
 const model = http.createServer((req, res) => {
   let body = '';
   req.on('data', d => (body += d));
   req.on('end', () => {
     const b = JSON.parse(body);
+    if (!b.stream) sumBodies.push(JSON.stringify(b));
     if (!b.stream && b.max_tokens === 20) { // memory reconcile's ADD/UPDATE/NOOP decision
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ id: 'd', object: 'chat.completion', created: 0, model: 'x', choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'NOOP' } }] }));
@@ -81,6 +83,12 @@ async function main() {
   fs.writeFileSync(cfgFile, JSON.stringify({
     workspace: ws, model: 'oc_test/x', mode: 'ask', contextWindow: 20000,
     custom: [{ id: 'oc_test', name: 'test', baseURL: `http://127.0.0.1:${port}/v1`, keyName: 'K', example: 'oc_test/x', local: true }],
+    // #19 PreCompact: stdout reaches the summarizer; the second hook blocks (exit 2) but must not
+    // stop compaction — fitContext only reads context, never blocked.
+    hooks: { PreCompact: [
+      { command: `node -e "process.stdout.write('PRECOMPACT-OK')"` },
+      { command: `node -e "process.stderr.write('refused'); process.exit(2)"` },
+    ] },
   }));
   const { POST } = await import('../app/api/chat/route');
   const { saveChat, loadChat } = await import('../lib/history');
@@ -113,6 +121,8 @@ async function main() {
   const finish = ev.find(e => e.type === 'finish')?.messageMetadata?.context;
   assert(start && start.window === 20000 && start.compactedNow === 54 && start.summarized === 54 && !start.real, JSON.stringify(start));
   assert(finish?.real && finish.used === 9005, JSON.stringify(finish));
+  // #19: PreCompact hook stdout lands in the summarizer prompt; the exit-2 hook after it must not stop compaction.
+  assert(sumBodies.some(s => s.includes('<hook_context>') && s.includes('PRECOMPACT-OK')), 'PreCompact hook stdout must reach the summarizer');
 
   // 2. Next turn reuses the summary without summarizing again (still under 75%).
   const n = summaries;

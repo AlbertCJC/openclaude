@@ -27,9 +27,21 @@ runWithWorkspace(ws2, () => {
 });
 
 assert.ok(jail('README.md').endsWith('README.md'));
+assert.strictEqual(jail('.'), ws); // the workspace root itself is inside the jail
 assert.ok(jail('..foo').endsWith('..foo')); // a name starting with dots is not a parent ref
-for (const bad of ['../x', '../../Windows/win.ini', 'C:/Windows/win.ini', '/etc/passwd'])
+for (const bad of ['../x', '..', '../../Windows/win.ini', 'C:/Windows/win.ini', '/etc/passwd'])
   assert.throws(() => jail(bad), /outside workspace/, bad);
+if (process.platform === 'win32') {
+  assert.throws(() => jail('..\\Windows\\win.ini'), /outside workspace/, 'backslash escape');
+  // Trailing dots: where Win32 resolves "data." to "data" the jail must reject the resolved target;
+  // where the name stays literal the path is a different file that must never reach the data dir.
+  const probe = (() => { try { return jail('data./config.json'); } catch (e) { assert.match(String(e.message), /app data dir/, 'trailing-dot data dir'); return null; } })();
+  if (probe) {
+    fs.mkdirSync(path.dirname(probe), { recursive: true });
+    fs.writeFileSync(probe, 'pwned');
+    assert.notStrictEqual(fs.readFileSync(path.join(ws, 'data', 'config.json'), 'utf8'), 'pwned', 'trailing-dot write must not reach the data dir');
+  }
+}
 
 // #26: app data dir is off-limits even inside the workspace, whatever the case or spelling.
 for (const bad of ['data/config.json', 'data', './data/../data/config.json', process.platform === 'win32' ? 'DATA/Config.json' : 'data/x'])
@@ -39,14 +51,21 @@ for (const bad of ['data/config.json', 'data', './data/../data/config.json', pro
 try {
   fs.symlinkSync(outside, path.join(ws, 'link'), 'junction');
   assert.throws(() => jail('link/secret.txt'), /outside workspace/);
+  const td = (() => { try { return jail('link./secret.txt'); } catch (e) { assert.match(String(e.message), /outside workspace/, 'trailing-dot junction escape'); return null; } })();
+  if (td) assert.throws(() => fs.readFileSync(td), /ENOENT/, 'literal trailing-dot path must not read through the junction');
   fs.symlinkSync(path.join(ws, 'data'), path.join(ws, 'dlink'), 'junction');
   assert.throws(() => jail('dlink/config.json'), /outside workspace|app data dir/);
+  const tdd = (() => { try { return jail('dlink./config.json'); } catch (e) { assert.match(String(e.message), /outside workspace|app data dir/, 'trailing-dot data junction'); return null; } })();
+  if (tdd) assert.throws(() => fs.readFileSync(tdd), /ENOENT/, 'literal trailing-dot path must not read the data dir');
 } catch (e) { if (e.code !== 'EPERM') throw e; console.log('symlink tests skipped (no permission)'); }
 
 // #7: allowBash only auto-approves a plain single command.
 const allow = ['git status', 'npm test'];
 assert.ok(bashAutoAllowed('git status', allow));
 assert.ok(bashAutoAllowed('git status --short', allow));
+assert.ok(!bashAutoAllowed('git status', []), 'no allow list, no auto-approval');
+assert.ok(!bashAutoAllowed('git status', ['']), 'an empty allow entry never matches');
+assert.ok(!bashAutoAllowed('git státus', ['git státus']), 'non-ASCII commands are never auto-approved');
 for (const bad of ['git status\nrm -rf x', 'git status\r\nrm x', 'git status\trm', 'git status & del x', 'git status && x', 'git status | x',
   'git status; x', 'git status `x`', 'git status $(x)', 'git status %COMSPEC%', 'git status ^& x', 'git status (x)', 'git status > f',
   'git status "x"', 'git statusx', ' git status'])
@@ -56,8 +75,11 @@ for (const bad of ['git status\nrm -rf x', 'git status\r\nrm x', 'git status\trm
 for (const [name, input] of [['write_file', { path: '.claude/settings.json' }], ['edit_file', { path: '.Claude\\settings.json' }],
   ['notebook_edit', { path: 'sub/.claude./x' }], ['bash', { command: 'echo x > .claude/settings.json' }],
   ['bash', { command: 'node x.js .claude' }], ['write_file', { path: '.git/hooks/pre-commit' }], ['edit_file', { path: '.git/config' }],
-  ['write_file', { path: '.husky/pre-commit' }], ['write_file', { path: '.vscode/tasks.json' }], ['bash', { command: 'node x.js .git/hooks/post-checkout' }], ['bash', { command: `type ${path.join(ws, 'data', 'config.json')}` }]])
+  ['write_file', { path: '.husky/pre-commit' }], ['write_file', { path: '.vscode/tasks.json' }], ['bash', { command: 'node x.js .git/hooks/post-checkout' }], ['bash', { command: `type ${path.join(ws, 'data', 'config.json')}` }],
+  ['bash', { command: 'cp src .CLAUDE/settings.json' }]]) // case-insensitive on every platform
   assert.ok(touchesProtected(name, input), `${name} ${JSON.stringify(input)}`);
+if (process.platform === 'win32') // the data-dir check folds case on Windows
+  assert.ok(touchesProtected('bash', { command: `type ${path.join(ws, 'data', 'config.json').toUpperCase()}` }), 'uppercase data path in command');
 for (const [name, input] of [['write_file', { path: 'src/claude.ts' }], ['write_file', { path: '.github/workflows/ci.yml' }], ['write_file', { path: 'docs/git.md' }], ['bash', { command: 'git status' }], ['read_file', { path: '.claude/x' }]])
   assert.ok(!touchesProtected(name, input), `${name} ${JSON.stringify(input)}`);
 
