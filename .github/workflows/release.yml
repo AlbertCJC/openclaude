@@ -1,0 +1,81 @@
+# Tag-triggered release: builds the NSIS installer and attaches it to a GitHub release.
+#
+# Required secrets for code signing (build proceeds UNSIGNED without them, with a
+# warning in the job summary):
+#   WINDOWS_CERTIFICATE           Base64-encoded .pfx code-signing certificate
+#                                 (certutil -encode certificate.pfx base64cert.txt)
+#   WINDOWS_CERTIFICATE_PASSWORD  Export password of the .pfx
+#
+# Digest (sha256) and timestamp URL are set inline below; adjust if your
+# certificate issuer requires a different timestamp server.
+#
+# Note: Tauri v2 has no env var for the Windows signing thumbprint
+# (TAURI_SIGNING_* only covers updater/RPM keys), so the thumbprint is passed
+# to the bundler via `tauri build --config` after importing the .pfx into the
+# runner's cert store.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # Windows: the app ships Windows-only and check-jail asserts Windows path rules.
+    runs-on: windows-latest
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Same gates as ci.yml, same order.
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Import code-signing certificate
+        id: signing
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if (-not $env:WINDOWS_CERTIFICATE -or -not $env:WINDOWS_CERTIFICATE_PASSWORD) {
+            "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "### :warning: Code signing skipped`n`nSecrets \`WINDOWS_CERTIFICATE\` / \`WINDOWS_CERTIFICATE_PASSWORD\` not configured - the installer will be **unsigned** (SmartScreen warning for downloaders)." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+            exit 0
+          }
+          $certPath = Join-Path $env:RUNNER_TEMP 'certificate.pfx'
+          $b64Path = Join-Path $env:RUNNER_TEMP 'tempCert.txt'
+          Set-Content -Path $b64Path -Value $env:WINDOWS_CERTIFICATE
+          certutil -decode $b64Path $certPath
+          Remove-Item $b64Path
+          $cert = Import-PfxCertificate -FilePath $certPath -CertStoreLocation Cert:\CurrentUser\My -Password (ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText)
+          Remove-Item $certPath
+          "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "thumbprint=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "### Code signing`n`nCertificate imported, thumbprint \`$($cert.Thumbprint)\`." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+      - run: npm run build
+      - name: Build NSIS installer
+        shell: pwsh
+        env:
+          CERT_THUMBPRINT: ${{ steps.signing.outputs.thumbprint }}
+        run: |
+          if ($env:CERT_THUMBPRINT) {
+            $cfg = '{"bundle":{"windows":{"certificateThumbprint":"' + $env:CERT_THUMBPRINT + '","digestAlgorithm":"sha256","timestampUrl":"http://timestamp.digicert.com"}}}'
+            npx tauri build --config $cfg
+          } else {
+            npx tauri build
+          }
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: src-tauri/target/release/bundle/nsis/*.exe
