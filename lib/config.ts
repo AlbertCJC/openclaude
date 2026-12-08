@@ -1,6 +1,7 @@
-import { promises as fs } from 'fs';
+import { promises as fs, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import os from 'os';
 import path from 'path';
-import { timingSafeEqual } from 'crypto';
+import { createCipheriv, createDecipheriv, randomBytes, scryptSync, timingSafeEqual } from 'crypto';
 import { z } from 'zod';
 import type { McpServer } from './mcp';
 import type { Installed } from './plugins';
@@ -89,29 +90,61 @@ const FILE = path.join(DATA, 'config.json');
 const DEFAULTS: Config = { keys: {}, custom: [], model: 'open_router/openrouter/free', workspace: '', mode: 'ask', effort: 'medium', mcpServers: {}, hooks: {}, trustedWorkspaces: [], allowBash: [], search: 'auto', plugins: {},
   marketplaces: { 'anthropic-agent-skills': { source: 'anthropics/skills' }, 'claude-plugins-official': { source: 'anthropics/claude-plugins-official' } } };
 
-// API keys are stored as "enc:<base64>" when the Electron main process provides safeStorage (src-tauri/src/main.rs).
-// ponytail: outside Electron (next dev, tests) keys stay plaintext; an enc: key there is kept as-is, unusable but not lost.
+// API keys are stored as "enc:<base64>" when the desktop shell provides OC_KEY (AES-256-GCM key, DPAPI-protected on
+// disk; src-tauri/src/main.rs -> bin/openclaude.js sets globalThis.__ocCrypto).
+// Without OC_KEY (next dev, npx, macOS/Linux) they are stored as "enc2:<base64>": AES-256-GCM under a machine-bound
+// key, scrypt(username@hostname@arch, per-install salt in data/.key) — node:crypto only, no native deps (#72).
+// Threat model: enc2 is obfuscation, not protection against an attacker with your user account — they can read the
+// salt file and run the same derivation. Real at-rest protection is the desktop app's OC_KEY/DPAPI flow.
+// An enc:/enc2: key that fails to decrypt (wrong machine/user) is kept as-is, unusable but never dropped or garbled.
 type KeyCrypto = { enc(s: string): string; dec(b64: string): string };
 const keyCrypto = () => (globalThis as { __ocCrypto?: KeyCrypto }).__ocCrypto;
 const ENC = 'enc:';
+const ENC2 = 'enc2:';
+const SALT = path.join(DATA, '.key');
 const mapKeys = (keys: Config['keys'], f: (k: string) => string) => Object.fromEntries(Object.entries(keys ?? {}).map(([p, ks]) => [p, ks.map(f)]));
+
+// Per-install salt (random, stored next to the config) + stable machine identity -> derived key, cached per salt.
+let derived: { salt: string; key: Buffer } | null = null;
+function enc2key(): Buffer {
+  let salt: string;
+  try { salt = readFileSync(SALT, 'utf8'); } catch {
+    salt = randomBytes(16).toString('hex');
+    mkdirSync(DATA, { recursive: true });
+    writeFileSync(SALT, salt, { mode: 0o600 });
+  }
+  if (derived?.salt !== salt) {
+    let user: string;
+    try { user = os.userInfo().username; } catch { user = process.env.USER ?? process.env.USERNAME ?? ''; }
+    derived = { salt, key: scryptSync(`${user}@${os.hostname()}:${os.arch()}`, salt, 32) };
+  }
+  return derived.key;
+}
+// Same iv||tag||ct layout as bin/openclaude.js's OC_KEY crypto.
+const enc2 = (s: string) => { const iv = randomBytes(12), c = createCipheriv('aes-256-gcm', enc2key(), iv); const d = Buffer.concat([c.update(s, 'utf8'), c.final()]); return Buffer.concat([iv, c.getAuthTag(), d]).toString('base64'); };
+const dec2 = (b64: string) => { const r = Buffer.from(b64, 'base64'), c = createDecipheriv('aes-256-gcm', enc2key(), r.subarray(0, 12)); c.setAuthTag(r.subarray(12, 28)); return Buffer.concat([c.update(r.subarray(28)), c.final()]).toString('utf8'); };
 const decrypt = (k: string) => {
   const kc = keyCrypto();
-  if (!k.startsWith(ENC) || !kc) return k;
-  try { return kc.dec(k.slice(ENC.length)); } catch { return k; }
+  if (k.startsWith(ENC)) { if (!kc) return k; try { return kc.dec(k.slice(ENC.length)); } catch { return k; } }
+  if (k.startsWith(ENC2)) { try { return dec2(k.slice(ENC2.length)); } catch { return k; } }
+  return k;
 };
 
 export async function loadConfig(): Promise<Config> {
   let raw: Partial<Config>;
   try { raw = JSON.parse(await fs.readFile(FILE, 'utf8')); } catch { return { ...DEFAULTS }; }
-  const c: Config = { ...DEFAULTS, ...raw, keys: mapKeys(raw.keys ?? {}, decrypt) };
-  if (keyCrypto() && Object.values(raw.keys ?? {}).flat().some(k => !k.startsWith(ENC))) await saveConfig(c); // migrate plaintext keys
+  const rawKeys = raw.keys ?? {};
+  const c: Config = { ...DEFAULTS, ...raw, keys: mapKeys(rawKeys, decrypt) };
+  // migrate: plaintext -> current format (enc: with OC_KEY, enc2: without); enc2 -> enc: once OC_KEY appears.
+  const kc = keyCrypto();
+  const stale = (k: string) => (!k.startsWith(ENC) && !k.startsWith(ENC2)) || (!!kc && k.startsWith(ENC2) && decrypt(k) !== k);
+  if (Object.values(rawKeys).flat().some(stale)) await saveConfig(c); // an enc2: that fails to decrypt is not stale, so a foreign machine's config is left untouched
   return c;
 }
 
 export async function saveConfig(c: Config) {
   const kc = keyCrypto();
-  const keys = kc ? mapKeys(c.keys, k => (k.startsWith(ENC) ? k : ENC + kc.enc(k))) : c.keys;
+  const keys = mapKeys(c.keys, k => (k.startsWith(ENC) || k.startsWith(ENC2)) ? k : kc ? ENC + kc.enc(k) : ENC2 + enc2(k));
   await fs.mkdir(DATA, { recursive: true });
   await fs.writeFile(FILE, JSON.stringify({ ...c, keys }, null, 2), { mode: 0o600 });
 }

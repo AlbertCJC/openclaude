@@ -65,7 +65,7 @@ fn start_sidecar(app_dir: &Path, node: &Path, data: &Path, token: &str, admin: &
         .env("OPENCLAUDE_DATA", data).env("OPENCLAUDE_APP", app_dir).env("OC_TOKEN", token).env("OC_ADMIN", admin)
         .env("WORKSPACE", std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default())
         .stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
-    if let Some(k) = master_key(data) { cmd.env("OC_KEY", k); } else { log("no DPAPI key; API keys stay plaintext"); }
+    if let Some(k) = master_key(data) { cmd.env("OC_KEY", k); } else { log("no DPAPI key; API keys use the machine-bound enc2 fallback"); }
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); } // CREATE_NO_WINDOW
     let mut child = cmd.spawn().map_err(|e| format!("spawn {}: {e}", node.display()))?;
