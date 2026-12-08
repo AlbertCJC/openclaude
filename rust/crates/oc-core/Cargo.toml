@@ -1,0 +1,21 @@
+[package]
+name = "oc-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+aes-gcm.workspace = true
+scrypt.workspace = true
+rand.workspace = true
+url.workspace = true
+regex.workspace = true
+hostname.workspace = true
+base64.workspace = true
+indexmap.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+junction = "1"
