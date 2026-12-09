@@ -6,10 +6,11 @@
 //! marked that server `trusted` — annotations from an untrusted server are
 //! ignored, so `read_only` is `annotations.readOnlyHint && server.trusted`.
 //!
-//! Integration phase (after the P2 branch merges): the agent loop calls
-//! [`list_tools`] for its tool set, [`call_tool`] for execution and
-//! [`get_mcp`] / [`status`] for the settings UI. Nothing here touches
-//! `agent.rs`, so the two branches cannot conflict.
+//! P3b wires the agent loop: `agent::prepare` merges plugin-layer + config
+//! servers through [`get_mcp`], registers every connected tool as
+//! `mcp__<server>__<tool>` and executes it with [`call_tool`]; the snapshot's
+//! `status` (including connection failures) reaches the caller, never a
+//! crash.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;

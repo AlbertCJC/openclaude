@@ -3,12 +3,14 @@
 //! `scripts/check-jail.mjs` (see docs/rust-desktop-plan.md).
 
 pub mod agent;
+pub mod agents;
 pub mod commands;
 pub mod config;
 pub mod context;
 pub mod history;
 pub mod hooks;
 pub mod jail;
+pub mod plugins;
 pub mod policy;
 pub mod prompt;
 pub mod provider;

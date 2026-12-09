@@ -6,11 +6,10 @@
 //! this one read and write the same file.
 //!
 //! The embedder is injected (`&Embed`) so tests run offline; production code
-//! passes [`embedder`]. Integration phase (after the P2 branch merges): the
-//! agent loop calls [`recall`] before each turn, the `memory_*` tools call
-//! [`add_memory`]/[`search_memory`], and compaction calls
-//! [`extract_from_summary`] — none of that touches `agent.rs`/`context.rs`
-//! from here.
+//! passes [`embedder`]. P3b wires the call sites: `agent::prepare` calls
+//! [`recall`] before each turn, the `memory_*` tools call
+//! [`add_memory`]/[`search_memory`], and compaction extracts through
+//! [`StoreSink`] — storage itself stays behind this module's API.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -46,8 +45,9 @@ pub struct Fact {
 }
 
 /// The embedding function for a text (`Embed` in lib/memory.ts). Sync and
-/// injectable: tests stub it, [`embedder`] wraps the HTTP call.
-pub type Embed = dyn Fn(&str) -> Vec<f32>;
+/// injectable: tests stub it, [`embedder`] wraps the HTTP call. `Send + Sync`
+/// so the agent's tool closures can hold one across `.await`.
+pub type Embed = dyn Fn(&str) -> Vec<f32> + Send + Sync;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MemoryError {
@@ -107,7 +107,7 @@ fn store_exists() -> bool {
 /// Test-only: drop the connection so the next call reopens at the new
 /// `OPENCLAUDE_DATA`.
 #[cfg(test)]
-fn close() {
+pub(crate) fn close() {
     let mut guard = DB.lock().unwrap_or_else(|e| e.into_inner());
     *guard = None;
 }
@@ -413,9 +413,120 @@ pub fn extract_from_summary(
     Ok(count)
 }
 
+/// The ADD/UPDATE <id>/NOOP vote: a chat model answers with one token-ish
+/// verdict (the default `decide` in lib/memory.ts's `reconcile`).
+pub type Decide = Box<dyn Fn(&str, &[Memory]) -> String + Send + Sync>;
+
+/// The compaction memory sink: `context::MemorySink` backed by this module's
+/// [`reconcile`]. Every error is swallowed — extraction never breaks a
+/// compaction (the TS `.catch(() => {})` around `reconcile`).
+pub struct StoreSink {
+    embed: Option<Box<Embed>>,
+    decide: Decide,
+}
+
+impl StoreSink {
+    /// Production sink: config embedder + the model vote
+    /// ([`model_decide`]); a missing provider just votes `ADD`.
+    pub fn new(cfg: &Config) -> Self {
+        StoreSink {
+            embed: embedder(cfg),
+            decide: model_decide(cfg),
+        }
+    }
+
+    /// Injectable sink for tests (stub embedder, scripted vote).
+    pub fn with(embed: Option<Box<Embed>>, decide: Decide) -> Self {
+        StoreSink { embed, decide }
+    }
+}
+
+impl crate::context::MemorySink for StoreSink {
+    fn reconcile(
+        &mut self,
+        facts: &[crate::context::Fact],
+        workspace: &str,
+        chat_id: Option<&str>,
+    ) {
+        let facts: Vec<Fact> = facts
+            .iter()
+            .map(|f| Fact {
+                text: f.text.clone(),
+                kind: f.kind.clone(),
+            })
+            .collect();
+        let _ = reconcile(
+            &facts,
+            workspace,
+            chat_id,
+            self.embed.as_deref(),
+            &*self.decide,
+        );
+    }
+}
+
+/// The default vote: one small completion through the configured chat model
+/// (verbatim prompt from lib/memory.ts). Any failure — no keys, no provider,
+/// network — votes `ADD`, exactly like the TS `.catch(() => 'ADD')`.
+pub fn model_decide(cfg: &Config) -> Decide {
+    let client = config::resolve_model(cfg, &cfg.model)
+        .ok()
+        .map(|(provider, model_id, keys)| {
+            crate::provider::ChatClient::new(
+                provider.base_url,
+                keys,
+                provider.local.unwrap_or(false),
+                model_id,
+            )
+        });
+    Box::new(move |fact: &str, near: &[Memory]| {
+        let Some(client) = client.clone() else {
+            return "ADD".to_string();
+        };
+        let prompt = vote_prompt(fact, near);
+        // The caller is inside the agent's async runtime: run the completion
+        // on a short-lived thread with its own runtime (the `embedder` pattern).
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()
+                .map(|rt| {
+                    rt.block_on(async {
+                        client
+                            .chat(
+                                "",
+                                &[crate::provider::Msg::User { content: prompt }],
+                                &[],
+                                crate::config::Effort::Medium,
+                                &mut |_| {},
+                            )
+                            .await
+                    })
+                })
+        })
+        .join()
+        .ok()
+        .flatten()
+        .and_then(Result::ok)
+        .map(|c| c.content)
+        .unwrap_or_else(|| "ADD".to_string())
+    })
+}
+
+/// The reconcile vote prompt, verbatim from lib/memory.ts.
+fn vote_prompt(fact: &str, near: &[Memory]) -> String {
+    format!(
+        "Existing memories:\n{}\n\nNew fact: {fact}\n\nReply with exactly one of: ADD (new information), UPDATE <id> (replaces or corrects that memory), NOOP (already known).",
+        near.iter()
+            .map(|m| format!("[{}] {}", m.id, m.text))
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
+}
+
 /// `embedderFor` in lib/memory.ts: the embedding function for
-/// `cfg.embedding_model`, or `None` when vector search is off.
-///
+/// `cfg.embedding_model`, or `None` when vector search is off.///
 /// The HTTP call runs on a short-lived OS thread with its own runtime:
 /// callers sit inside the agent's async runtime, where building (or dropping)
 /// a second runtime panics. Endpoint and key resolution reuse
@@ -779,5 +890,89 @@ mod tests {
     #[test]
     fn embedder_is_off_without_an_embedding_model() {
         assert!(embedder(&Config::default()).is_none());
+    }
+
+    /// The compaction sink (P3b): `StoreSink` turns `context::Fact`s into
+    /// stored memories, running the model vote only for facts that have
+    /// neighbours — and swallowing every error (fail-silent).
+    #[test]
+    fn store_sink_persists_compaction_facts() {
+        use crate::context::MemorySink;
+        use std::sync::Arc;
+
+        let _guard = env_lock();
+        let dir = TempDir::new().expect("tempdir");
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        close();
+        let ws = "W";
+        add_memory(
+            "The dev server rust port is live",
+            "fact",
+            ws,
+            None,
+            None,
+            None,
+        )
+        .expect("seed");
+
+        let votes = Arc::new(Mutex::new(0usize));
+        let v2 = Arc::clone(&votes);
+        let mut sink = StoreSink::with(
+            None,
+            Box::new(move |_fact: &str, near: &[Memory]| {
+                *v2.lock().unwrap() += 1;
+                assert!(
+                    near.iter().any(|m| m.text.contains("rust port")),
+                    "neighbours: {near:?}"
+                );
+                "ADD".to_string()
+            }),
+        );
+        sink.reconcile(
+            &[crate::context::Fact {
+                kind: "decision".into(),
+                text: "Ship the rust port".into(),
+            }],
+            ws,
+            Some("chat-1"),
+        );
+        assert_eq!(
+            *votes.lock().unwrap(),
+            1,
+            "the vote ran for a fact with neighbours"
+        );
+        let rows = list_memories(ws, 10).expect("list");
+        assert!(
+            rows.iter()
+                .any(|m| m.kind == "decision" && m.text == "Ship the rust port"),
+            "{rows:?}"
+        );
+        close();
+    }
+
+    /// The default vote: verbatim prompt, and `ADD` when there is no provider
+    /// to ask (the TS `.catch(() => 'ADD')` path).
+    #[test]
+    fn model_decide_votes_add_without_a_provider() {
+        let c = Config {
+            model: "nope/nope".into(),
+            ..Config::default()
+        };
+        let decide = model_decide(&c);
+        assert_eq!(decide("anything", &[]), "ADD");
+
+        let near = vec![Memory {
+            id: 7,
+            text: "known".into(),
+            kind: "fact".into(),
+            workspace: "W".into(),
+            created_at: 0,
+        }];
+        let prompt = vote_prompt("a new fact", &near);
+        assert!(
+            prompt.starts_with("Existing memories:\n[7] known\n\nNew fact: a new fact\n\nReply with exactly one of: ADD"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("NOOP (already known)"), "{prompt}");
     }
 }

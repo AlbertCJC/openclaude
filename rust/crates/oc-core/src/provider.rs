@@ -13,6 +13,7 @@ use crate::config::Effort;
 use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// A parsed tool call: id, function name and the accumulated argument string.
@@ -72,11 +73,12 @@ impl Serialize for Msg {
     }
 }
 
-/// A tool offered to the model (the `tools` array entry).
+/// A tool offered to the model (the `tools` array entry). `Cow` because MCP
+/// tools (P3b) carry runtime names/descriptions, the built-ins static ones.
 #[derive(Debug, Clone)]
 pub struct ToolDef {
-    pub name: &'static str,
-    pub description: &'static str,
+    pub name: Cow<'static, str>,
+    pub description: Cow<'static, str>,
     pub parameters: Value,
 }
 
@@ -139,6 +141,9 @@ fn reasoning_effort(effort: Effort) -> Option<&'static str> {
     }
 }
 
+/// `Clone` so a turn can hand its client to the `task` subagent loop (the
+/// subagent reuses the main turn's model, like lib/agent.ts).
+#[derive(Clone)]
 pub struct ChatClient {
     http: reqwest::Client,
     base_url: String,

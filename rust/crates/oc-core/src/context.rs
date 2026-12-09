@@ -5,8 +5,8 @@
 //! same OVERFLOW regex.
 //!
 //! Memory extraction seam: compaction hands durable facts to a `MemorySink`
-//! (default: no-op). The parallel branch owns memory storage — this module
-//! only calls the trait.
+//! (default: no-op). P3b provides the real implementation —
+//! `memory::StoreSink` — which this module only calls through the trait.
 
 use crate::commands::COMPACT_PROMPT;
 use crate::config::{window_for, Config};
@@ -1055,6 +1055,106 @@ mod tests {
         assert_eq!(st.calls.lock().unwrap().len(), 1);
         let prompt = &st.calls.lock().unwrap()[0].1;
         assert!(!prompt.contains("<previous_summary>"));
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    /// P3b MemorySink hookup: compaction's FACTS block flows through
+    /// `memory::StoreSink` into memory.db — the decide vote runs when the
+    /// fact has neighbours — and `memory: false` stops extraction at the
+    /// fit_context gate.
+    #[tokio::test]
+    async fn compaction_extracts_facts_into_memory() {
+        let _g = env_lock();
+        let data = tempfile::tempdir().expect("data");
+        std::env::set_var("OPENCLAUDE_DATA", data.path());
+        crate::memory::close();
+        let ws = tempfile::tempdir().expect("ws");
+        let workspace = ws.path().to_string_lossy().into_owned();
+        crate::memory::add_memory(
+            "The dev server rust port is live",
+            "fact",
+            &workspace,
+            None,
+            None,
+            None,
+        )
+        .expect("seed");
+        let cfg = Config {
+            workspace: workspace.clone(),
+            context_window: Some(20_000),
+            ..Config::default()
+        };
+        let msgs = long_chat(6, 500);
+        let (sum, _st) = scripted("## Goal\n- x\nFACTS:\n- [decision] Ship the rust port");
+
+        let votes = Arc::new(Mutex::new(0usize));
+        let v2 = Arc::clone(&votes);
+        let mut sink = crate::memory::StoreSink::with(
+            None,
+            Box::new(move |_fact: &str, _near: &[crate::memory::Memory]| {
+                *v2.lock().unwrap() += 1;
+                "ADD".to_string()
+            }),
+        );
+        let fit = fit_context(
+            FitOpts {
+                chat_id: None,
+                messages: msgs.clone(),
+                cfg: &cfg,
+                system: "s",
+                memories: "",
+                tool_count: 1,
+                force: true,
+            },
+            &sum,
+            &mut sink,
+        )
+        .await;
+        assert!(fit.stats.compacted_now > 0, "the summary ran");
+        assert_eq!(
+            *votes.lock().unwrap(),
+            1,
+            "the decide vote ran for a fact with neighbours"
+        );
+        let rows = crate::memory::list_memories(&workspace, 10).expect("list");
+        assert!(
+            rows.iter()
+                .any(|m| m.kind == "decision" && m.text == "Ship the rust port"),
+            "the extracted fact was stored: {rows:?}"
+        );
+
+        // memory: false: same compaction, no extraction.
+        let off_votes = Arc::new(Mutex::new(0usize));
+        let o2 = Arc::clone(&off_votes);
+        let mut off_sink = crate::memory::StoreSink::with(
+            None,
+            Box::new(move |_fact: &str, _near: &[crate::memory::Memory]| {
+                *o2.lock().unwrap() += 1;
+                "ADD".to_string()
+            }),
+        );
+        let mut cfg_off = cfg.clone();
+        cfg_off.memory = Some(false);
+        fit_context(
+            FitOpts {
+                chat_id: None,
+                messages: msgs,
+                cfg: &cfg_off,
+                system: "s",
+                memories: "",
+                tool_count: 1,
+                force: true,
+            },
+            &sum,
+            &mut off_sink,
+        )
+        .await;
+        assert_eq!(
+            *off_votes.lock().unwrap(),
+            0,
+            "memory: false stops extraction"
+        );
+        crate::memory::close();
     }
 
     /// Mock-provider summarizer (the P1 mock server): the request really
