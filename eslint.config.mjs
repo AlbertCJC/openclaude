@@ -24,7 +24,7 @@ const eslintConfig = [
     ],
   },
   {
-    // CommonJS on purpose: Electron main process, the npx launcher, and scripts inside bundled skills.
+    // CommonJS on purpose: the npx launcher, the desktop auth shim, and scripts inside bundled skills.
     files: ["desktop/**/*.js", "bin/**/*.js", "skills/**/*.js"],
     rules: { "@typescript-eslint/no-require-imports": "off" },
   },

@@ -10,7 +10,7 @@ process.env.OPENCLAUDE_DATA = dir; // DATA is read at module load
 const file = path.join(dir, 'config.json');
 const KEY = 'sk-or-v1-plaintextkey123';
 fs.writeFileSync(file, JSON.stringify({ keys: { open_router: [KEY] } }));
-// Reversible stand-in for Electron safeStorage.
+// Reversible stand-in for the desktop's `enc:` crypto (safeStorage/DPAPI).
 (globalThis as Record<string, unknown>).__ocCrypto = {
   enc: (s: string) => Buffer.from([...s].reverse().join('')).toString('base64'),
   dec: (b: string) => [...Buffer.from(b, 'base64').toString()].reverse().join(''),

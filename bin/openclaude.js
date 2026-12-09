@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// `npx @albertcjc/openclaude`: token-gated Next server opened in the default browser. The Tauri app (src-tauri) runs it as
-// `--foreground --no-open` with OC_TOKEN/OC_KEY/OC_ADMIN set and reads the URL from stdout.
+// `npx @albertcjc/openclaude`: token-gated Next server opened in the default browser.
 // On Windows it runs in the background with a tray icon (Open / Quit); `--foreground` keeps it in the terminal.
 const http = require('http');
 const fs = require('fs');

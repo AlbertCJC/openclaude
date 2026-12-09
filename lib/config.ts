@@ -77,7 +77,7 @@ export const ConfigPatch = z.object({
 /** Fields that let the agent run commands or send keys elsewhere: only the desktop confirm dialog may change them. */
 export const PROTECTED = ['hooks', 'allowBash', 'denyRules', 'askRules', 'trustedWorkspaces', 'mcpServers', 'custom'] as const;
 
-// Electron main sets OC_ADMIN per launch and sends it only after the user approves a native confirm dialog.
+// The x-oc-admin header is sent only after the user approves the confirm dialog (the web UI through its desktop shim; tests directly).
 // bin/openclaude.js moves it out of process.env (see globalThis.__ocAdmin) so the agent's bash tool can't read it; env stays a fallback for tests.
 export function isAdmin(req: Request) {
   const want = Buffer.from((globalThis as { __ocAdmin?: string }).__ocAdmin ?? process.env.OC_ADMIN ?? '');

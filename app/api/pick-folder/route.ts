@@ -1,7 +1,7 @@
 import { execFile } from 'child_process';
 
 // Browser mode (npx / dev): show the Explorer-style Windows folder picker from the local server (IFileOpenDialog with
-// FOS_PICKFOLDERS, the same dialog Electron uses). The desktop app uses window.desktop.pickFolder instead.
+// FOS_PICKFOLDERS). The Rust desktop uses its native folder dialog instead.
 const PS = `Add-Type -AssemblyName System.Windows.Forms
 Add-Type -TypeDefinition @'
 using System; using System.Runtime.InteropServices;
