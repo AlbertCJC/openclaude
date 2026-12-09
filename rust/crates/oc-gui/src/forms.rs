@@ -83,7 +83,7 @@ pub fn unmask_vals(
 // ------------------------------------------------------------------ diff
 
 /// Only the entries that differ, so a long harmless value can't push the
-/// real change out of view (port of src-tauri/src/main.rs `diff_lines`).
+/// real change out of view (port of the retired Tauri shell's `diff_lines`).
 pub fn diff_lines(a: &Value, b: &Value) -> Vec<String> {
     let j = |x: &Value| x.to_string();
     if a.is_array() || b.is_array() {

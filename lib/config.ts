@@ -90,8 +90,8 @@ const FILE = path.join(DATA, 'config.json');
 const DEFAULTS: Config = { keys: {}, custom: [], model: 'open_router/openrouter/free', workspace: '', mode: 'ask', effort: 'medium', mcpServers: {}, hooks: {}, trustedWorkspaces: [], allowBash: [], search: 'auto', plugins: {},
   marketplaces: { 'anthropic-agent-skills': { source: 'anthropics/skills' }, 'claude-plugins-official': { source: 'anthropics/claude-plugins-official' } } };
 
-// API keys are stored as "enc:<base64>" when the desktop shell provides OC_KEY (AES-256-GCM key, DPAPI-protected on
-// disk; src-tauri/src/main.rs -> bin/openclaude.js sets globalThis.__ocCrypto).
+// API keys are stored as "enc:<base64>" when a host provides OC_KEY (AES-256-GCM key, DPAPI-protected on
+// disk; bin/openclaude.js exposes it as globalThis.__ocCrypto when the env sets it).
 // Without OC_KEY (next dev, npx, macOS/Linux) they are stored as "enc2:<base64>": AES-256-GCM under a machine-bound
 // key, scrypt(username@hostname@arch, per-install salt in data/.key) — node:crypto only, no native deps (#72).
 // Threat model: enc2 is obfuscation, not protection against an attacker with your user account — they can read the

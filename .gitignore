@@ -43,10 +43,6 @@ next-env.d.ts
 /dist-desktop
 /release
 
-src-tauri/target/
-src-tauri/node.exe
-src-tauri/gen/
-src-tauri/WebView2Loader.dll
-
 # rust workspace (P0+; CI uses a shared CARGO_TARGET_DIR outside the repo)
 rust/target/
+rust/installer/OpenClaude-Setup.exe

@@ -2,7 +2,8 @@
 //! schedules/memory panels. Engine in `oc-core`, bridge in `engine.rs`,
 //! state in `app.rs`, rendering in `views.rs`, settings forms in
 //! `settings.rs` (validated by the pure `forms.rs`), panels in `panels.rs`,
-//! headless-tested rules in `logic.rs` (docs/rust-desktop-plan.md).
+//! headless-tested rules in `logic.rs`, native shell (tray, single-instance,
+//! autostart) in `shell.rs` (docs/rust-desktop-plan.md).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -12,11 +13,22 @@ mod forms;
 mod logic;
 mod panels;
 mod settings;
+mod shell;
 mod views;
 
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    // Second launch focuses the running window instead of opening a twin.
+    // On failure we proceed unguarded (best-effort; one instance is still
+    // what the user gets in practice).
+    let instance = single_instance::SingleInstance::new("dev.openclaude.app").ok();
+    if instance.as_ref().is_some_and(|i| !i.is_single()) {
+        shell::focus_existing();
+        return Ok(());
+    }
+    let _instance = instance; // hold the lock for the process lifetime
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 780.0])
@@ -24,9 +36,14 @@ fn main() -> eframe::Result {
             .with_title("OpenClaude"),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "OpenClaude",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
-    )
+        Box::new(|cc| {
+            shell::spawn_tray(cc.egui_ctx.clone());
+            Ok(Box::new(app::App::new(cc)))
+        }),
+    );
+    shell::stop_tray();
+    result
 }

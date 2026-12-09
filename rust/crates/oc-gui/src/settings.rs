@@ -1763,6 +1763,20 @@ impl App {
         );
 
         ui.add_space(8.0);
+        ui.strong("Startup");
+        let mut autostart = crate::shell::autostart::enabled();
+        if ui
+            .checkbox(&mut autostart, "Start OpenClaude when I sign in")
+            .changed()
+        {
+            crate::shell::autostart::set(autostart);
+        }
+        ui.label(
+            RichText::new("Adds OpenClaude to Windows startup; the window opens at sign-in.")
+                .weak(),
+        );
+
+        ui.add_space(8.0);
         ui.label(
             RichText::new(
                 "One home per setting: approval mode lives in Permissions, reasoning effort and \

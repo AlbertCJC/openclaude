@@ -26,7 +26,7 @@ export async function POST(req: Request) {
   try {
     if (b.action === 'install') return Response.json({ id: await installPlugin(b.marketplace!, b.name!) });
     if (b.action === 'install-local') return Response.json({ id: await installLocal(b.path!) });
-    // Enabling runs the plugin's hooks and MCP servers, so it needs the desktop app's native confirm (src-tauri/src/main.rs confirm-plugin).
+    // Enabling runs the plugin's hooks and MCP servers, so it needs the desktop app's native confirm (rust/crates/oc-gui/src/settings.rs).
     // Installs always land disabled (lib/plugins.ts), so they need no check.
     if (b.action === 'enable' && !isAdmin(req)) return new Response('Plugins can only be enabled from the desktop app, after confirming.', { status: 403 });
     if (b.action === 'enable' || b.action === 'disable') { await setPluginEnabled(b.id!, b.action === 'enable'); return Response.json({ ok: true }); }
