@@ -850,7 +850,7 @@ impl App {
     }
 
     pub fn window(&self) -> u64 {
-        config::window_for(&self.cfg, &self.cfg.model)
+        config::window_for(&self.cfg, &self.cfg.model, None)
     }
 
     /// TS `shortModel`-style title for the current chat before the engine

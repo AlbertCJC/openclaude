@@ -6,19 +6,21 @@ OpenClaude is a Claude-style assistant that works with any OpenAI-compatible mod
 
 ## Stack
 
-- Next.js 15.5 (App Router) + React 19 + TypeScript, served on `127.0.0.1` (`npm run dev`, turbopack)
-- Agent core in `lib/` (TypeScript, runs inside the Next server)
-- Native Rust desktop in `rust/` (`oc-gui` egui app with tray, single-instance and autostart; `oc-core` engine runs in-process, no sidecar); `desktop/auth.js` gates the packaged server
-- CLI entry `bin/openclaude.js` → npm package `@albertcjc/openclaude` (Node >= 22.13)
-- No test framework: `npm test` runs plain assert-based check scripts in `scripts/` via `tsx`
+Two engines after the Rust desktop project (see `docs/rust-desktop-plan.md`); they share data on
+disk (`~/.openclaude`), not code.
+
+- **Web / npx (unchanged):** Next.js 15.5 (App Router) + React 19 + TypeScript on `127.0.0.1` (`npm run dev`, turbopack); agent core in `lib/` runs inside the Next server; `bin/openclaude.js` → npm package `@albertcjc/openclaude` (Node >= 22.13); `desktop/auth.js` gates the npx server's token
+- **Desktop (Rust):** `rust/` workspace — `oc-core` engine (config/provider/tools/agent/policy/hooks/skills/mcp/memory/history/context, the `lib/` port with its assertions in `cargo test`), `oc-cli` headless binary, `oc-gui` egui app (tray, single-instance, autostart, rfd native confirm/dialogs, NSIS installer via `rust/installer/`); runs in-process, no sidecar, no webview
+- No TS test framework: `npm test` runs plain assert-based check scripts in `scripts/` via `tsx`; the Rust side is `cargo test --workspace`
 - `middleware.ts` blocks non-local hosts and mismatched origins on `/api/*` (CSRF / DNS-rebind)
 
 ## Layout
 
 - `app/` — one chat page (`page.tsx`, plus `Menu`/`Settings`/`Providers`/`ContextMeter`) and route handlers under `app/api/`: `chat`, `chats`, `compact`, `config`, `memory`, `models`, `pick-folder`, `plugins`, `skills`, `status`, `upload`
 - `lib/` — agent core: `agent.ts` (agent loop, `approvalPolicy`), `tools.ts` (tool definitions, path jail, workspace storage), `config.ts` (zod config, `PROTECTED`, `isAdmin`, `mask`), `systemPrompt.ts`, `context.ts`, `skills.ts`, `plugins.ts`, `hooks.ts`, `mcp.ts`, `memory.ts`, `schedule.ts`, `jobs.ts`, `history.ts`, `commands.ts`
-- `scripts/` — the test suite (`npm test`): `check-keys`, `check-jail`, `check-config`, `check-chat`, `check-context`, `check-memory`, `check-models`, `selfcheck`, `check-plugins`
-- `skills/` — bundled skills; `docs/` — plans and design notes; user settings/keys/chats live in the data dir (`OPENCLAUDE_DATA`, default `data/`), not in the repo
+- `scripts/` - the test suite (`npm test`): `check-keys`, `check-jail`, `check-config`, `check-chat`, `check-context`, `check-memory`, `check-models`, `selfcheck`, `check-plugins`
+- `rust/` - the Rust workspace: `crates/oc-core` (engine + the ported `check-*` assertions), `crates/oc-cli`, `crates/oc-gui` (egui app, `forms.rs`/`settings.rs` settings layer), `installer/` (NSIS). `src-tauri/` was deleted in P5.
+- `skills/` - bundled skills; `docs/` - plans and design notes; user settings/keys/chats live in the data dir (`OPENCLAUDE_DATA`, default `data/`), not in the repo
 
 ## Commands
 
@@ -32,19 +34,21 @@ OpenClaude is a Claude-style assistant that works with any OpenAI-compatible mod
 | `npm run desktop` | `cargo run --manifest-path rust/Cargo.toml -p oc-gui` |
 | `npm run dist` | Release exe + NSIS installer (`rust/installer/build.ps1`) |
 
-CI (`.github/workflows/ci.yml`) runs typecheck, lint, test and build on `windows-latest` with Node 22 — the jail checks assert Windows path rules.
+CI (`.github/workflows/ci.yml`) runs typecheck, lint, test and build on `windows-latest` with Node 22 — the jail checks assert Windows path rules. `.github/workflows/rust.yml` runs the Rust gates (`cargo fmt --check`, `clippy --workspace --all-targets -- -D warnings`, `test --workspace`, `build --workspace`) when `rust/**` changes.
 
 ## Invariants
 
-- **Workspace jail.** Every file-tool path goes through `jail(p)` (`lib/tools.ts`): it must resolve inside the current workspace (realpath of nearest existing ancestor, so symlinks/junctions/8.3 names are caught) and never inside the app data dir, where `config.json` holds API keys. `unsafeWorkspace` additionally rejects a home dir or drive root as workspace. Tools must not reach the filesystem with raw `fs` calls that skip `jail`.
-- **Protected writes always ask.** `touchesProtected` (writes under `.claude`, `.git`, `.husky`, `.vscode`, or bash touching those folders or the data dir) returns `user-approval` in every mode — including Auto — and is checked in `approvalPolicy` **before** a skill's `allowed-tools` grant (`lib/agent.ts`). Never reorder those checks; the README table below is the spec.
-- **Approval table is the spec.** The "Approval policy" table in `README.md` defines what runs per tool and permission mode; `approvalPolicy` in `lib/agent.ts` implements it, asserted by `scripts/selfcheck.ts` and `scripts/check-plugins.ts`. Change both together.
-- **Admin token flow.** `PROTECTED` fields (`hooks`, `allowBash`, `denyRules`, `askRules`, `trustedWorkspaces`, `mcpServers`, `custom`) can only change through `PUT /api/config` with an `x-oc-admin` header that timing-safe-matches `OC_ADMIN` (`isAdmin`, `lib/config.ts`). `bin/openclaude.js` moves `OC_ADMIN` off `process.env` onto `globalThis.__ocAdmin` before the agent starts, so the bash tool and hook child processes can't read it. Don't read the admin token from env in agent-facing code, and don't move a field out of `PROTECTED` without the same desktop confirm (`app/page.tsx` mirrors the list).
+- **Workspace jail.** Every file-tool path goes through `jail(p)` (`lib/tools.ts`): it must resolve inside the current workspace (realpath of nearest existing ancestor, so symlinks/junctions/8.3 names are caught) and never inside the app data dir, where `config.json` holds API keys. `unsafeWorkspace` additionally rejects a home dir or drive root as workspace. Tools must not reach the filesystem with raw `fs` calls that skip `jail`. The Rust engine has the same jail in `rust/crates/oc-core/src/jail.rs` (port of `check-jail`); path rules are asserted on both sides.
+- **Protected writes always ask.** `touchesProtected` (writes under `.claude`, `.git`, `.husky`, `.vscode`, or bash touching those folders or the data dir) returns `user-approval` in every mode - including Auto - and is checked in `approvalPolicy` **before** a skill's `allowed-tools` grant (`lib/agent.ts`). Never reorder those checks; the README table below is the spec. `oc-core::policy` mirrors the order.
+- **Approval table is the spec.** The "Approval policy" table in `README.md` defines what runs per tool and permission mode; `approvalPolicy` in `lib/agent.ts` implements it, asserted by `scripts/selfcheck.ts` and `scripts/check-plugins.ts`. The Rust engine implements the same table in `rust/crates/oc-core/src/policy.rs` (`readme_approval_table_rows`). Change the table, both implementations, and their tests together.
+- **Admin token flow (web API).** `PROTECTED` fields (`hooks`, `allowBash`, `denyRules`, `askRules`, `trustedWorkspaces`, `mcpServers`, `custom`) can only change through `PUT /api/config` with an `x-oc-admin` header that timing-safe-matches `OC_ADMIN` (`isAdmin`, `lib/config.ts`). `bin/openclaude.js` moves `OC_ADMIN` off `process.env` onto `globalThis.__ocAdmin` before the agent starts, so the bash tool and hook child processes can't read it. Don't read the admin token from env in agent-facing code, and don't move a field out of `PROTECTED` without the same confirm (`app/page.tsx` mirrors the list). The Rust GUI never calls this route: it classifies the same 7 fields in-process (`forms::PROTECTED` / `protected_changed`) and asks through a native rfd dialog before writing `config.json` — keep both lists identical.
+- **Dual-engine drift rule.** Every new TS feature in `lib/`/`app/` must land with a Rust counterpart issue in `oc-core`/`oc-gui`, or be labeled web-only in the ledger in `docs/rust-desktop-plan.md`. A behavior change to a ported assertion changes both `scripts/check-*` and the matching `cargo test` in the same PR.
 - **Secrets never leave in plain text.** `GET /api/config` masks keys and MCP `env`/`headers` via `mask()`; `scripts/check-config.ts` asserts no plaintext in the response. `saveConfig` writes `config.json` with mode `0600`; API keys are `enc:` (OC_KEY/DPAPI) in the desktop app and `enc2:` (machine-bound scrypt key, see `lib/config.ts`) everywhere else — never plaintext at rest. `bin/openclaude.js` deletes `OC_TOKEN`/`OC_KEY` from the env the agent inherits. Never log or return raw keys.
 - **Per-request workspace.** Chat and scheduled runs execute inside `runWithWorkspace` (`AsyncLocalStorage` in `lib/tools.ts`), so parallel chats in different folders don't clobber each other. Tool implementations must resolve paths through `ws()` (the store), not the process-global `WORKSPACE`; `setWorkspace` is only the fallback for tests and the single-user CLI.
 
 ## Source of truth
 
-- `README.md` → "Approval policy" table = spec for `lib/agent.ts:approvalPolicy`
+- `README.md` → "Approval policy" table = spec for `lib/agent.ts:approvalPolicy` **and** `oc-core::policy`
+- `docs/rust-desktop-plan.md` = phase status, the test-port mapping, and the web-only/cut ledger (the parity contract between the two engines)
 - `docs/plan-priority-issues.md` = status and evidence for the security/correctness work (#12, #13, #28, #29, #35, #69–#74)
-- `npm test` = the gate; when behavior changes, the matching `scripts/check-*` assertion changes with it
+- `npm test` = the web gate and `cargo test --workspace` = the Rust gate; when behavior changes, the matching assertion changes with it

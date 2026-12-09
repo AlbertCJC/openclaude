@@ -47,6 +47,10 @@ Optional: type `/init` to have it write a `CLAUDE.md` describing the project.
 
 Your settings, keys and chats are stored in `%USERPROFILE%\.openclaude`.
 
+## Desktop app (Rust)
+
+The Windows app installed above is written in Rust — a native UI (`rust/` workspace: `oc-core` engine, `oc-cli` headless runner, `oc-gui` egui app) with a tray icon, single-instance behaviour and native file/confirm dialogs. It needs no Node.js and no webview, reads and writes the same `%USERPROFILE%\.openclaude` data as the web server, and ships as an NSIS installer attached to every GitHub release (what `install.ps1` downloads). The web and `npx` paths are unchanged. To work on it from source: `npm run desktop` runs the app via cargo, `npm run dist` builds the release exe + installer.
+
 ## Tools
 
 The model has 23 built-in tools, plus whatever the MCP servers add:

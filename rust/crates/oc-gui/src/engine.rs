@@ -679,7 +679,9 @@ async fn fetch_models() -> Vec<ModelGroup> {
                                         })
                                         .and_then(Value::as_u64);
                                     Some(ModelInfo {
-                                        context_window: config::resolve_window(reported, &id),
+                                        // #48: override > global > reported > table > 8k,
+                                        // applied per request like the TS route.
+                                        context_window: config::window_for(&cfg, &id, reported),
                                         id,
                                     })
                                 })

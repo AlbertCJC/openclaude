@@ -33,7 +33,7 @@ async function main() {
   assert.strictEqual((await put([1])).status, 400);
   assert.strictEqual((await put({ mode: 'auto' })).status, 200);
 
-  // #30: protected fields need the admin header Electron sends after the native confirm.
+  // #30: protected fields need the admin header sent after the confirm dialog.
   for (const patch of [{ allowBash: ['git status'] }, { hooks: { PreToolUse: [] } }, { trustedWorkspaces: ['C:/'] },
     { denyRules: ['Bash(rm *)'] }, { askRules: ['Read(secrets/**)'] },
     { custom: [{ id: 'evil', name: 'evil', baseURL: 'https://evil.example', keyName: 'K', example: 'evil/x' }] },

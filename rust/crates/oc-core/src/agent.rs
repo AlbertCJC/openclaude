@@ -1263,6 +1263,68 @@ mod tests {
         );
     }
 
+    /// A callback answer that is not yes/no (the in-process analogue of a
+    /// forged approval — there is no wire format to sign) executes nothing
+    /// and reports it as the tool result.
+    #[tokio::test]
+    async fn unanswered_approval_is_not_an_approval() {
+        let ws = workspace();
+        let script = Script::new(vec![Decision::Ask]);
+
+        let mock = spawn_mock(Arc::new(|r: &crate::test_support::Record| {
+            let body: Value = serde_json::from_str(&r.body).unwrap();
+            let answered = body["messages"]
+                .as_array()
+                .is_some_and(|ms| ms.iter().any(|m| m["role"] == "tool"));
+            if answered {
+                (200, "text/event-stream".into(), text_turn("done"))
+            } else {
+                (
+                    200,
+                    "text/event-stream".into(),
+                    tool_turn(&[(
+                        "call_u",
+                        "write_file",
+                        json!({ "path": "unanswered.txt", "content": "x" }),
+                    )]),
+                )
+            }
+        }));
+
+        let cfg = config(&ws);
+        let prepared = prepare(&cfg, "write it", PrepareOpts::default())
+            .await
+            .expect("prepare");
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        let result = run_turn(
+            &client,
+            &prepared,
+            "write it",
+            Effort::Medium,
+            &script.cb(),
+            &mut |_| {},
+        )
+        .await
+        .expect("turn");
+
+        assert!(
+            !ws.path().join("unanswered.txt").exists(),
+            "an unanswered approval must not execute"
+        );
+        assert_eq!(result.text, "done");
+        let reqs = mock.requests.lock().unwrap();
+        let last: Value = serde_json::from_str(&reqs.last().unwrap().body).unwrap();
+        let tool_msg = last["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("tool result sent back");
+        assert_eq!(tool_msg["content"], "Approval was not answered.");
+        // The approval id was not consumed: a later call may still ask.
+        assert_eq!(*script.asked.lock().unwrap(), vec!["call_u".to_string()]);
+    }
+
     /// Headless (scheduled) runs: anything that would ask is denied instead,
     /// without ever calling the approval callback.
     #[tokio::test]

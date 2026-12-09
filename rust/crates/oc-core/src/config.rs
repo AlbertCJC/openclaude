@@ -284,15 +284,16 @@ pub fn resolve_window(reported: Option<u64>, model: &str) -> u64 {
         .unwrap_or(FALLBACK_WINDOW)
 }
 
-/// Tokens a model accepts: per-model override, then the global default, then
-/// what's built in (`windowFor` in lib/config.ts).
-pub fn window_for(c: &Config, model: &str) -> u64 {
+/// Tokens a model accepts (#48): per-model override, then the global default,
+/// then what the provider reported, then the built-in table, then 8k
+/// (`windowFor` in lib/config.ts).
+pub fn window_for(c: &Config, model: &str, reported: Option<u64>) -> u64 {
     c.context_windows
         .as_ref()
         .and_then(|m| m.get(model))
         .copied()
         .or(c.context_window)
-        .unwrap_or_else(|| resolve_window(None, model))
+        .unwrap_or_else(|| resolve_window(reported, model))
 }
 
 /// Mirror of the TS `Config` type, field for field. Unknown top-level fields
@@ -818,6 +819,35 @@ mod tests {
             disk().contains("enc:ZZZ") && !disk().contains("enc2:enc:"),
             "enc: keys pass through save unchanged"
         );
+    }
+
+    /// #48 / check-models.ts: override > global > reported > table > 8k.
+    #[test]
+    fn window_for_precedence_chain_48() {
+        let base = Config::default();
+        // Nothing set, unknown model: the conservative floor.
+        assert_eq!(window_for(&base, "prov/alpha", None), FALLBACK_WINDOW);
+        // No override, not reported: the built-in table (gpt-4o = 128k).
+        assert_eq!(window_for(&base, "prov/gpt-4o", None), 128_000);
+        // Reported beats the table (zeta reports 200k; no table entry).
+        assert_eq!(window_for(&base, "prov/zeta", Some(200_000)), 200_000);
+        // The provider's report beats the built-in table (gpt-4o reports 64k here).
+        assert_eq!(window_for(&base, "prov/gpt-4o", Some(64_000)), 64_000);
+        // Global default beats the report.
+        let global = Config {
+            context_window: Some(50_000),
+            ..Config::default()
+        };
+        assert_eq!(window_for(&global, "prov/zeta", Some(200_000)), 50_000);
+        // Per-model override beats everything (#48: check-models expects 50000
+        // for good/zeta even though the provider reports 200000).
+        let over = Config {
+            context_window: Some(50_000),
+            context_windows: Some([("good/zeta".to_string(), 50_000u64)].into_iter().collect()),
+            ..Config::default()
+        };
+        assert_eq!(window_for(&over, "good/zeta", Some(200_000)), 50_000);
+        assert_eq!(window_for(&over, "prov/zeta", Some(200_000)), 50_000);
     }
 
     /// Unknown top-level fields (the TS engine spreads raw JSON) survive load+save.

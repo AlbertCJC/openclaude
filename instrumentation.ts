@@ -1,4 +1,4 @@
-// Next runs register() once when the server boots (dev, `next start`, and the Electron in-process server).
+// Next runs register() once when the server boots (dev, `next start`, and the npx launcher's server).
 export async function register() {
   // Imports stay inside this check so the edge build drops them (they need fs/child_process).
   if (process.env.NEXT_RUNTIME === 'nodejs') {
