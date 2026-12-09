@@ -1,18 +1,15 @@
-# Tag-triggered release: builds the NSIS installer and attaches it to a GitHub release.
+# Tag-triggered release: builds the native Rust desktop (oc-gui.exe), packs
+# the minimal NSIS installer (exe only — no node.exe, no web assets, unlike
+# the retired Tauri bundle) and attaches both to a GitHub release.
 #
-# Required secrets for code signing (build proceeds UNSIGNED without them, with a
-# warning in the job summary):
+# Required secrets for code signing (build proceeds UNSIGNED without them, with
+# a warning in the job summary):
 #   WINDOWS_CERTIFICATE           Base64-encoded .pfx code-signing certificate
 #                                 (certutil -encode certificate.pfx base64cert.txt)
 #   WINDOWS_CERTIFICATE_PASSWORD  Export password of the .pfx
 #
 # Digest (sha256) and timestamp URL are set inline below; adjust if your
 # certificate issuer requires a different timestamp server.
-#
-# Note: Tauri v2 has no env var for the Windows signing thumbprint
-# (TAURI_SIGNING_* only covers updater/RPM keys), so the thumbprint is passed
-# to the bundler via `tauri build --config` after importing the .pfx into the
-# runner's cert store.
 name: Release
 
 on:
@@ -39,6 +36,7 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
+      - run: npm run build
       - uses: dtolnay/rust-toolchain@stable
       - name: Import code-signing certificate
         id: signing
@@ -49,7 +47,7 @@ jobs:
         run: |
           if (-not $env:WINDOWS_CERTIFICATE -or -not $env:WINDOWS_CERTIFICATE_PASSWORD) {
             "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            "### :warning: Code signing skipped`n`nSecrets \`WINDOWS_CERTIFICATE\` / \`WINDOWS_CERTIFICATE_PASSWORD\` not configured - the installer will be **unsigned** (SmartScreen warning for downloaders)." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+            "### :warning: Code signing skipped`n`nSecrets \`WINDOWS_CERTIFICATE\` / \`WINDOWS_CERTIFICATE_PASSWORD\` not configured - the exe and installer will be **unsigned** (SmartScreen warning for downloaders)." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
             exit 0
           }
           $certPath = Join-Path $env:RUNNER_TEMP 'certificate.pfx'
@@ -62,20 +60,55 @@ jobs:
           "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "thumbprint=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "### Code signing`n`nCertificate imported, thumbprint \`$($cert.Thumbprint)\`." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-      - run: npm run build
-      - name: Build NSIS installer
+      - name: Locate signtool
+        id: signtool
+        if: steps.signing.outputs.signed == 'true'
+        shell: pwsh
+        run: |
+          $st = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -match '\\x64\\' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $st) { throw 'signtool.exe not found in the Windows SDK' }
+          "path=$($st.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - name: Build oc-gui (release)
+        id: rust-build
+        shell: pwsh
+        working-directory: rust
+        run: |
+          cargo build --release -p oc-gui
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Resolve the target dir (honors CARGO_TARGET_DIR) instead of guessing.
+          $meta = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
+          "exe=$($meta.target_directory)\release\oc-gui.exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - name: Sign oc-gui.exe
+        if: steps.signing.outputs.signed == 'true'
         shell: pwsh
         env:
           CERT_THUMBPRINT: ${{ steps.signing.outputs.thumbprint }}
+          SIGNTOOL: ${{ steps.signtool.outputs.path }}
+          EXE: ${{ steps.rust-build.outputs.exe }}
         run: |
-          if ($env:CERT_THUMBPRINT) {
-            $cfg = '{"bundle":{"windows":{"certificateThumbprint":"' + $env:CERT_THUMBPRINT + '","digestAlgorithm":"sha256","timestampUrl":"http://timestamp.digicert.com"}}}'
-            npx tauri build --config $cfg
-          } else {
-            npx tauri build
-          }
+          & $env:SIGNTOOL sign /sha1 $env:CERT_THUMBPRINT /fd sha256 /tr http://timestamp.digicert.com /td sha256 $env:EXE
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Install NSIS
+        run: choco install nsis -y --no-progress
+      - name: Build installer
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File rust/installer/build.ps1 -NoBuild
+      - name: Sign installer
+        if: steps.signing.outputs.signed == 'true'
+        shell: pwsh
+        env:
+          CERT_THUMBPRINT: ${{ steps.signing.outputs.thumbprint }}
+          SIGNTOOL: ${{ steps.signtool.outputs.path }}
+        run: |
+          & $env:SIGNTOOL sign /sha1 $env:CERT_THUMBPRINT /fd sha256 /tr http://timestamp.digicert.com /td sha256 rust\installer\OpenClaude-Setup.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: src-tauri/target/release/bundle/nsis/*.exe
+          files: |
+            ${{ steps.rust-build.outputs.exe }}
+            rust/installer/OpenClaude-Setup.exe

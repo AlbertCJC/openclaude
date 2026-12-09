@@ -27,8 +27,8 @@
     "build": "next build --turbopack",
     "start": "next start",
     "lint": "eslint .",
-    "desktop": "next build && tauri dev",
-    "dist": "tauri build",
+    "desktop": "cargo run --manifest-path rust/Cargo.toml -p oc-gui",
+    "dist": "powershell -NoProfile -ExecutionPolicy Bypass -File rust/installer/build.ps1",
     "typecheck": "tsc --noEmit",
     "test": "tsx scripts/check-keys.ts && tsx scripts/check-jail.mjs && tsx scripts/check-config.ts && tsx scripts/check-chat.ts && tsx scripts/check-context.ts && tsx scripts/check-memory.ts && tsx scripts/check-models.ts && tsx scripts/selfcheck.ts && tsx scripts/check-plugins.ts"
   },
@@ -47,7 +47,6 @@
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3",
-    "@tauri-apps/cli": "^2.13.0",
     "@types/node": "^22.20.7",
     "@types/react": "^19",
     "@types/react-dom": "^19",

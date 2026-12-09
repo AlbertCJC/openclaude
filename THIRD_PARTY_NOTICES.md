@@ -1,6 +1,6 @@
 # Third-party notices
 
-OpenClaude is MIT licensed (see [LICENSE](LICENSE)). It depends on the open-source packages below, each under its own license. Full license texts ship inside each package in `node_modules/<package>/LICENSE`. The Windows desktop shell is built with [Tauri](https://github.com/tauri-apps/tauri) 2 (MIT OR Apache-2.0); it bundles no Electron or Chromium — the web view is the Windows WebView2 runtime.
+OpenClaude is MIT licensed (see [LICENSE](LICENSE)). It depends on the open-source packages below, each under its own license. Full license texts ship inside each package in `node_modules/<package>/LICENSE`. The Windows desktop app is written in Rust (egui); it bundles no Electron, Chromium or WebView2.
 
 ## Runtime dependencies
 | Package | License |
@@ -15,7 +15,6 @@ OpenClaude is MIT licensed (see [LICENSE](LICENSE)). It depends on the open-sour
 ## Build and desktop tooling
 | Package | License |
 |---|---|
-| @tauri-apps/cli (Tauri 2 desktop shell; `src-tauri/` uses tauri, tauri-plugin-dialog/opener/single-instance) | MIT OR Apache-2.0 |
 | typescript | Apache-2.0 |
 | eslint, eslint-config-next, @eslint/eslintrc | MIT |
 | @types/node, @types/react, @types/react-dom | MIT |

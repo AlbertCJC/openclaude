@@ -8,7 +8,7 @@ OpenClaude is a Claude-style assistant that works with any OpenAI-compatible mod
 
 - Next.js 15.5 (App Router) + React 19 + TypeScript, served on `127.0.0.1` (`npm run dev`, turbopack)
 - Agent core in `lib/` (TypeScript, runs inside the Next server)
-- Tauri 2 desktop shell in `src-tauri/` (tray, native confirm dialog); `desktop/auth.js` gates the packaged server
+- Native Rust desktop in `rust/` (`oc-gui` egui app with tray, single-instance and autostart; `oc-core` engine runs in-process, no sidecar); `desktop/auth.js` gates the packaged server
 - CLI entry `bin/openclaude.js` → npm package `@albertcjc/openclaude` (Node >= 22.13)
 - No test framework: `npm test` runs plain assert-based check scripts in `scripts/` via `tsx`
 - `middleware.ts` blocks non-local hosts and mismatched origins on `/api/*` (CSRF / DNS-rebind)
@@ -29,8 +29,8 @@ OpenClaude is a Claude-style assistant that works with any OpenAI-compatible mod
 | `npm run lint` | `eslint .` |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm test` | Chain of `tsx scripts/check-*` + `selfcheck` |
-| `npm run desktop` | `next build && tauri dev` |
-| `npm run dist` | `tauri build` |
+| `npm run desktop` | `cargo run --manifest-path rust/Cargo.toml -p oc-gui` |
+| `npm run dist` | Release exe + NSIS installer (`rust/installer/build.ps1`) |
 
 CI (`.github/workflows/ci.yml`) runs typecheck, lint, test and build on `windows-latest` with Node 22 — the jail checks assert Windows path rules.
 

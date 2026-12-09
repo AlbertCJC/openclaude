@@ -1,0 +1,55 @@
+; OpenClaude native desktop installer (docs/rust-desktop-plan.md P5).
+;
+; Ships exactly ONE file: oc-gui.exe. The Rust app needs no node.exe, no
+; .next, no node_modules — unlike the retired Tauri bundle, which shipped the
+; whole Next.js server as sidecar resources.
+;
+; Built by rust/installer/build.ps1, which sets OC_GUI_EXE to the release exe
+; and passes VERSION (from package.json) as /DVERSION=. NSIS locally:
+; `choco install nsis`.
+
+!ifndef VERSION
+  !define VERSION "0.0.0"
+!endif
+
+Name "OpenClaude ${VERSION}"
+OutFile "OpenClaude-Setup.exe"
+InstallDir "$LOCALAPPDATA\Programs\OpenClaude"
+InstallDirRegKey HKCU "Software\OpenClaude" "InstallDir"
+RequestExecutionLevel user
+Unicode true
+SetCompressor /SOLID lzma
+
+; Icons come straight from the shared asset (rust/assets/icon.ico).
+Icon "..\assets\icon.ico"
+UninstallIcon "..\assets\icon.ico"
+
+Page directory
+Page instfiles
+
+Section "Install"
+  SetOutPath $INSTDIR
+  File /oname=oc-gui.exe "$ENV{OC_GUI_EXE}"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  CreateDirectory "$SMPROGRAMS\OpenClaude"
+  CreateShortCut "$SMPROGRAMS\OpenClaude\OpenClaude.lnk" "$INSTDIR\oc-gui.exe"
+
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenClaude" "DisplayName" "OpenClaude"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenClaude" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenClaude" "DisplayIcon" "$INSTDIR\oc-gui.exe"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenClaude" "UninstallString" "$INSTDIR\Uninstall.exe"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenClaude" "Publisher" "OpenClaude"
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenClaude" "NoModify" 1
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenClaude" "NoRepair" 1
+SectionEnd
+
+Section "Uninstall"
+  Delete "$INSTDIR\oc-gui.exe"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir $INSTDIR
+  Delete "$SMPROGRAMS\OpenClaude\OpenClaude.lnk"
+  RMDir "$SMPROGRAMS\OpenClaude"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenClaude"
+  DeleteRegKey HKCU "Software\OpenClaude"
+SectionEnd

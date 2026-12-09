@@ -122,7 +122,9 @@ impl Tagged {
 
 pub struct Engine {
     rt: tokio::runtime::Runtime,
-    cmd_tx: Sender<Cmd>,
+    // Async channel: a std mpsc recv() would block a worker thread and
+    // Runtime::drop would wait for it forever on shutdown.
+    cmd_tx: tokio::sync::mpsc::UnboundedSender<Cmd>,
     ev_rx: Receiver<Marked>,
     /// The supervisor task: owns the current turn handle for Cancel.
     supervisor: tokio::task::JoinHandle<()>,
@@ -135,7 +137,7 @@ impl Engine {
             .enable_all()
             .build()
             .expect("tokio runtime");
-        let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
         let (ev_tx, ev_rx) = mpsc::channel::<Marked>();
         let supervisor = rt.spawn(supervisor(cmd_rx, ev_tx, repaint));
         Engine {
@@ -163,9 +165,13 @@ impl Drop for Engine {
     }
 }
 
-async fn supervisor(cmd_rx: Receiver<Cmd>, ev_tx: Sender<Marked>, repaint: Repaint) {
+async fn supervisor(
+    mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
+    ev_tx: Sender<Marked>,
+    repaint: Repaint,
+) {
     let mut current: Option<tokio::task::JoinHandle<()>> = None;
-    while let Ok(cmd) = cmd_rx.recv() {
+    while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             Cmd::Cancel => {
                 if let Some(h) = current.take() {
