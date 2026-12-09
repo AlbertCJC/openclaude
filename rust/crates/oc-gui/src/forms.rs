@@ -681,7 +681,8 @@ mod tests {
         assert!(c.context_windows.is_none());
     }
 
-    /// PROTECTED = the 7 config fields a native confirm must gate (#24).
+    /// PROTECTED = the 7 config fields a native confirm must gate (#24) —
+    /// every field of the TS `PROTECTED` list, one assert each (check-config).
     #[test]
     fn protected_classification() {
         let old = Config::default();
@@ -692,6 +693,30 @@ mod tests {
             &patch(json!({"allowBash": ["npm"], "model": "groq/x"})),
         );
         assert_eq!(changed, vec!["allowBash"]);
+        // Each PROTECTED field alone is a change that must confirm.
+        let cases: Vec<Value> = vec![
+            json!({"hooks": {"PreToolUse": []}}),
+            json!({"allowBash": ["npm"]}),
+            json!({"denyRules": ["Bash(rm *)"]}),
+            json!({"askRules": ["Read(secrets/**)"]}),
+            json!({"trustedWorkspaces": ["C:/proj"]}),
+            json!({"mcpServers": {"s": {"command": "node"}}}),
+            json!({"custom": [{"id": "p", "name": "p", "baseURL": "https://x",
+                               "keyName": "K", "example": "e"}]}),
+        ];
+        let names = [
+            "hooks",
+            "allowBash",
+            "denyRules",
+            "askRules",
+            "trustedWorkspaces",
+            "mcpServers",
+            "custom",
+        ];
+        for (p, want) in cases.into_iter().zip(names) {
+            let changed = protected_changed(&old, &patch(p.clone()));
+            assert_eq!(changed, vec![want], "for {p}");
+        }
         let changed = protected_changed(
             &old,
             &patch(json!({
@@ -711,7 +736,7 @@ mod tests {
     }
 
     #[test]
-    fn diff_lines_matches_the_tauri_port() {
+    fn diff_lines_shows_only_changed_entries() {
         assert_eq!(
             diff_lines(&json!(["git status"]), &json!(["git status", "ls"])),
             vec!["+ \"ls\""]

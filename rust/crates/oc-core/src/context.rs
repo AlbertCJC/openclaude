@@ -434,7 +434,7 @@ fn now_ms() -> i64 {
 /// compaction.
 pub async fn fit_context(o: FitOpts<'_>, sum: &Summarizer, sink: &mut dyn MemorySink) -> Fit {
     let chat = o.chat_id.and_then(|id| crate::history::load_chat(id).ok());
-    let window = window_for(o.cfg, &o.cfg.model);
+    let window = window_for(o.cfg, &o.cfg.model, None);
     let overhead = chat
         .as_ref()
         .and_then(|c| c.overhead)
@@ -592,7 +592,7 @@ pub fn is_overflow(msg: &str) -> bool {
 /// it so the next estimate compacts earlier (halving, floor 2000).
 pub fn shrink_window(c: &Config) -> Result<(), String> {
     let mut fresh = crate::config::load().map_err(|e| e.to_string())?;
-    let half = (window_for(c, &c.model) / 2).max(2000);
+    let half = (window_for(c, &c.model, None) / 2).max(2000);
     let mut cw = fresh.context_windows.clone().unwrap_or_default();
     cw.insert(c.model.clone(), half);
     fresh.context_windows = Some(cw);

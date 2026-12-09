@@ -536,9 +536,8 @@ fn key_for(c: &Config, id: &str) -> String {
 }
 
 /// `webSearch` in lib/tools.ts: preferred provider first (even without a key),
-/// else every keyed provider, DuckDuckGo always last; first non-empty answer
-/// wins, otherwise `web_search failed (…)`.
-async fn web_search_with(query: &str, c: &Config) -> Result<String, String> {
+/// else every keyed provider, DuckDuckGo always last, duplicates dropped.
+fn search_order(c: &Config) -> Vec<String> {
     let mut order: Vec<String> = Vec::new();
     if c.search != SearchProvider::Auto {
         order.push(c.search.as_str().to_string());
@@ -556,6 +555,28 @@ async fn web_search_with(query: &str, c: &Config) -> Result<String, String> {
             seen.push(id);
         }
     }
+    seen
+}
+
+/// TS hit rendering: `title — url`, then a one-line snippet capped at 300 chars.
+fn format_hits(hits: &[Hit]) -> String {
+    hits.iter()
+        .map(|h| {
+            let mut line = format!("{} \u{2014} {}", h.title, h.url);
+            if let Some(sn) = &h.snippet {
+                let sn: String = ws_collapse(sn).chars().take(300).collect();
+                line.push_str(&format!("\n  {sn}"));
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `webSearch` in lib/tools.ts: first non-empty answer wins, otherwise
+/// `web_search failed (…)`.
+async fn web_search_with(query: &str, c: &Config) -> Result<String, String> {
+    let seen = search_order(c);
 
     let client = reqwest::Client::new();
     let mut errors: Vec<String> = Vec::new();
@@ -615,18 +636,7 @@ async fn web_search_with(query: &str, c: &Config) -> Result<String, String> {
                     errors.push(format!("{id}: no results"));
                     continue;
                 }
-                let text = hits
-                    .iter()
-                    .map(|h| {
-                        let mut line = format!("{} \u{2013} {}", h.title, h.url);
-                        if let Some(sn) = &h.snippet {
-                            let sn: String = ws_collapse(sn).chars().take(300).collect();
-                            line.push_str(&format!("\n  {sn}"));
-                        }
-                        line
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let text = format_hits(&hits);
                 return Ok(if text.is_empty() {
                     "No results".to_string()
                 } else {
@@ -1143,5 +1153,62 @@ mod tests {
         // straight to DuckDuckGo).
         let c = Config::default();
         assert!(key_for(&c, "brave").is_empty());
+    }
+
+    /// selfcheck's webSearch matrix, minus the network: which providers are
+    /// tried in which order.
+    #[test]
+    fn search_order_matrix() {
+        let mut c = Config::default(); // auto, no keys
+        assert_eq!(search_order(&c), vec!["duckduckgo"]);
+
+        c.keys.insert("brave".into(), vec!["k".into()]);
+        assert_eq!(search_order(&c), vec!["brave", "duckduckgo"]);
+        c.keys.insert("tavily".into(), vec!["t".into()]);
+        assert_eq!(search_order(&c), vec!["brave", "tavily", "duckduckgo"]);
+
+        // An explicit provider is tried first even without a key, and
+        // DuckDuckGo stays the fallback.
+        c.search = SearchProvider::Tavily;
+        assert_eq!(search_order(&c), vec!["tavily", "duckduckgo"]);
+        c.search = SearchProvider::Duckduckgo;
+        assert_eq!(search_order(&c), vec!["duckduckgo"], "deduped");
+        c.search = SearchProvider::Brave;
+        c.keys.shift_remove("brave");
+        assert_eq!(search_order(&c), vec!["brave", "duckduckgo"]);
+    }
+
+    /// TS `${title} — ${url}` + one-line snippet capped at 300 chars.
+    #[test]
+    fn hit_format_matches_ts() {
+        let hits = vec![Hit {
+            title: "B".into(),
+            url: "https://b.dev".into(),
+            snippet: Some("snip".into()),
+        }];
+        assert_eq!(format_hits(&hits), "B \u{2014} https://b.dev\n  snip");
+        assert_eq!(
+            format_hits(&[Hit {
+                title: "T".into(),
+                url: "https://t.dev".into(),
+                snippet: None,
+            }]),
+            "T \u{2014} https://t.dev"
+        );
+        // Whitespace collapses, then the cap applies.
+        let long = Hit {
+            title: "L".into(),
+            url: "https://l.dev".into(),
+            snippet: Some(format!("a\n  b {}", "x".repeat(400))),
+        };
+        let out = format_hits(&[long]);
+        let second = out.lines().nth(1).expect("snippet line");
+        assert!(second.starts_with("  a b x"), "{second}");
+        assert!(
+            second.chars().count() <= 2 + 300,
+            "{}",
+            second.chars().count()
+        );
+        assert_eq!(format_hits(&[]), "");
     }
 }

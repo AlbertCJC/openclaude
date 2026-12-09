@@ -632,6 +632,12 @@ mod tests {
             overflow_action("rate limit exceeded", 0),
             OverflowAction::Fail("rate limit exceeded".into())
         );
+        // #48: the user copy offers /compact and never leaks the provider's raw error.
+        assert!(OVERFLOW_MSG.contains("/compact"), "{OVERFLOW_MSG}");
+        assert!(
+            !OVERFLOW_MSG.contains("maximum context length"),
+            "{OVERFLOW_MSG}"
+        );
     }
 
     // ---- transcript ----
