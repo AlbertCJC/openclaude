@@ -2940,6 +2940,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui_commonmark",
+ "indexmap",
  "oc-core",
  "rand 0.8.8",
  "reqwest 0.12.28",

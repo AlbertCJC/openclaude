@@ -36,6 +36,22 @@ pub enum Pop {
     Context,
 }
 
+/// What the main area shows: the chat, or one of the P4b panels.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Chat,
+    Settings,
+    Schedules,
+    Memory,
+}
+
+/// Background-thread results (plugin loads/install, memory search) drained
+/// once per frame, like the engine's events.
+pub enum Bg {
+    Plugins(Result<crate::settings::PluginData, String>),
+    Memory(Result<Vec<oc_core::memory::Memory>, String>),
+}
+
 pub struct App {
     pub engine: Engine,
     pub cfg: Config,
@@ -71,6 +87,13 @@ pub struct App {
     pub renaming: Option<(String, String)>,
     pub confirm_del: Option<String>,
     pub md_caches: HashMap<String, CommonMarkCache>,
+    /// P4b: which panel owns the main area.
+    pub view: View,
+    pub st: crate::settings::SettingsUi,
+    pub sched: crate::panels::SchedUi,
+    pub mem: crate::panels::MemUi,
+    pub bg_tx: std::sync::mpsc::Sender<Bg>,
+    bg_rx: std::sync::mpsc::Receiver<Bg>,
     /// Text the app wrote into the composer this frame (recall/slash), so
     /// the TextEdit's `changed` can tell keystrokes from programmatic sets.
     pub last_programmatic: Option<String>,
@@ -83,6 +106,9 @@ impl App {
         let cfg = config::load().unwrap_or_default();
         let ctx = cc.egui_ctx.clone();
         let engine = Engine::new(Arc::new(move || ctx.request_repaint()));
+        let (bg_tx, bg_rx) = std::sync::mpsc::channel();
+        // #15: record runs missed while the app was closed, then tick.
+        oc_core::schedule::ensure_scheduler();
         App {
             engine,
             cfg,
@@ -114,6 +140,12 @@ impl App {
             md_caches: HashMap::new(),
             last_programmatic: None,
             turn_seq: 0,
+            view: View::Chat,
+            st: Default::default(),
+            sched: Default::default(),
+            mem: Default::default(),
+            bg_tx,
+            bg_rx,
         }
     }
 
@@ -168,6 +200,35 @@ impl App {
                     self.refresh_chats();
                 }
                 Ev::Models(groups) => self.models = Some(groups),
+                Ev::McpStatus(status) => self.st.mcp_status = Some(status),
+            }
+        }
+    }
+
+    /// Background-thread results: plugin loads/installs and memory searches.
+    pub fn poll_bg(&mut self) {
+        for msg in self.bg_rx.try_iter() {
+            match msg {
+                Bg::Plugins(r) => {
+                    self.st.plugin_busy = None;
+                    match r {
+                        Ok(data) => {
+                            self.st.plugins = Some(data);
+                            self.st.plugin_err = None;
+                        }
+                        Err(e) => self.st.plugin_err = Some(e),
+                    }
+                }
+                Bg::Memory(r) => {
+                    self.mem.busy = false;
+                    match r {
+                        Ok(rows) => self.mem.results = Some(rows),
+                        Err(e) => {
+                            self.mem.err = Some(e);
+                            self.mem.results = Some(Vec::new());
+                        }
+                    }
+                }
             }
         }
     }
@@ -512,10 +573,13 @@ impl App {
                 }
             },
             "memory" => self.memory_cmd(arg),
-            // Settings-shaped commands land with P4b's forms.
-            "mcp" | "plugin" | "tasks" | "schedule" | "permissions" | "trust" => {
-                self.note = Some(format!("/{name} arrives with the settings screens in P4b."));
-            }
+            // P4b panels.
+            "mcp" => self.open_settings(crate::settings::SetTab::Mcp),
+            "plugin" => self.open_settings(crate::settings::SetTab::Plugins),
+            "permissions" => self.open_settings(crate::settings::SetTab::Permissions),
+            "schedule" => self.open_schedules(),
+            "trust" => self.trust_workspace(),
+            "tasks" => self.note = Some("Background jobs arrive with a later phase.".into()),
             _ => self.note = Some(format!("Unknown command /{name}")),
         }
     }
@@ -595,6 +659,7 @@ impl App {
         self.error = None;
         self.note = None;
         self.pop = Pop::None;
+        self.view = View::Chat;
         self.renaming = None;
         self.confirm_del = None;
         self.md_caches.clear();
@@ -611,6 +676,7 @@ impl App {
         self.stop();
         self.queue = Queue::default();
         self.chat_id = c.id.clone();
+        self.view = View::Chat;
         self.title = c.title.clone().unwrap_or_default();
         self.msgs = c
             .messages
@@ -661,6 +727,34 @@ impl App {
     pub fn save_cfg(&mut self) {
         if let Err(e) = config::save(&self.cfg) {
             self.note = Some(format!("Settings not saved: {e}"));
+        }
+    }
+
+    /// `/trust`: allow this folder's `.claude/settings.json` hooks to run.
+    /// PROTECTED, so the native confirm guards it like any other patch.
+    pub fn trust_workspace(&mut self) {
+        let ws = self.cfg.workspace.clone();
+        if ws.is_empty() {
+            self.note = Some("Open a project folder first.".into());
+            return;
+        }
+        if self.cfg.trusted_workspaces.contains(&ws) {
+            self.note = Some("This folder is already trusted.".into());
+            return;
+        }
+        let mut list = self.cfg.trusted_workspaces.clone();
+        list.push(ws);
+        let mut patch = serde_json::Map::new();
+        patch.insert(
+            "trustedWorkspaces".into(),
+            serde_json::to_value(&list).unwrap_or_default(),
+        );
+        self.save_patch(patch);
+        // Chat-initiated saves surface in the composer banner.
+        if let Some(e) = self.st.err.take() {
+            self.note = Some(e);
+        } else {
+            self.note = Some("Workspace trusted: its .claude hooks can run.".into());
         }
     }
 
@@ -729,6 +823,12 @@ impl App {
             self.models_requested = true;
             self.engine.send(Cmd::FetchModels);
         }
+    }
+
+    /// Keys changed: the model catalog has to be fetched again.
+    pub fn reset_models(&mut self) {
+        self.models = None;
+        self.models_requested = false;
     }
 
     pub fn workspace_label(&self) -> String {

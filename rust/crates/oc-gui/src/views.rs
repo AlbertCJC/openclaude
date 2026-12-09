@@ -14,6 +14,7 @@ const ERR: Color32 = Color32::from_rgb(196, 70, 70);
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_engine();
+        self.poll_bg();
         self.drain_queue();
         self.handle_dropped(ui.ctx());
         self.render(ui);
@@ -27,14 +28,21 @@ impl eframe::App for App {
 
 impl App {
     pub fn render(&mut self, ui: &mut egui::Ui) {
-        if self.needs_workspace() {
+        if self.needs_workspace() && self.view != crate::app::View::Settings {
             self.workspace_gate(ui);
             return;
         }
         self.sidebar(ui);
         self.topbar(ui);
-        self.composer_panel(ui);
-        self.chat_panel(ui);
+        match self.view {
+            crate::app::View::Chat => {
+                self.composer_panel(ui);
+                self.chat_panel(ui);
+            }
+            crate::app::View::Settings => self.settings_panel(ui),
+            crate::app::View::Schedules => self.schedules_panel(ui),
+            crate::app::View::Memory => self.memory_panel(ui),
+        }
     }
 
     // ------------------------------------------------------------ startup
@@ -97,7 +105,6 @@ impl App {
                     }
                 });
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    ui.separator();
                     let label = self.workspace_label();
                     if ui
                         .button(&label)
@@ -106,6 +113,23 @@ impl App {
                     {
                         self.pick_workspace();
                     }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(self.view == crate::app::View::Schedules, "Schedules")
+                            .on_hover_text("Scheduled prompts (#15)")
+                            .clicked()
+                        {
+                            self.open_schedules();
+                        }
+                        if ui
+                            .selectable_label(self.view == crate::app::View::Memory, "Memory")
+                            .on_hover_text("Search and forget memories")
+                            .clicked()
+                        {
+                            self.open_memory();
+                        }
+                    });
                 });
             });
     }
@@ -203,6 +227,18 @@ impl App {
                 self.effort_combo(ui);
                 self.context_chip(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .selectable_label(self.view == crate::app::View::Settings, "Settings")
+                        .on_hover_text("Providers, model, permissions, MCP, plugins")
+                        .clicked()
+                    {
+                        if self.view == crate::app::View::Settings {
+                            self.view = crate::app::View::Chat;
+                        } else {
+                            let tab = self.st.tab;
+                            self.open_settings(tab);
+                        }
+                    }
                     if self.busy {
                         ui.add(egui::Spinner::new());
                         ui.label("Working…");
@@ -698,6 +734,7 @@ impl App {
 
     fn key_banner(&mut self, ui: &mut egui::Ui, provider: &str, key_name: &str) {
         let mut save = false;
+        let mut open = false;
         egui::Frame::NONE
             .fill(WARN.gamma_multiply(0.15))
             .inner_margin(8.0)
@@ -716,14 +753,24 @@ impl App {
                     if ui.button("Save key").clicked() {
                         save = true;
                     }
+                    if ui
+                        .button("Open settings")
+                        .on_hover_text("Providers & keys, model, permissions, MCP, plugins")
+                        .clicked()
+                    {
+                        open = true;
+                    }
                 });
                 ui.small(
-                    "This saves the key for the current model's provider; full provider \
-                     settings arrive in P4b.",
+                    "This saves the key for the current model's provider; every provider, key \
+                     and permission lives in Settings.",
                 );
             });
         if save {
             self.add_key();
+        }
+        if open {
+            self.open_settings(crate::settings::SetTab::Providers);
         }
     }
 

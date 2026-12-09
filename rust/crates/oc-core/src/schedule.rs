@@ -327,6 +327,17 @@ pub fn delete_schedule(id: &str) -> Result<(), String> {
     write(&list)
 }
 
+/// The settings panel's enable/disable switch: one flag, everything else kept.
+pub fn set_schedule_enabled(id: &str, enabled: bool) -> Result<(), String> {
+    let mut list = list_schedules();
+    let hit = list
+        .iter_mut()
+        .find(|s| s.id == id)
+        .ok_or_else(|| format!("No schedule {id}"))?;
+    hit.enabled = enabled;
+    write(&list)
+}
+
 /// Record runs missed while the app was closed — once per launch; the next
 /// successful run moves lastRun and drops them off.
 pub fn record_missed() -> Result<(), String> {
@@ -638,5 +649,20 @@ mod tests {
         );
         delete_schedule(&s.id).unwrap();
         assert!(list_schedules().is_empty());
+    }
+
+    /// The panel's toggle keeps every other field.
+    #[test]
+    fn toggle_keeps_the_rest() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        let s = add_schedule("* * * * *", "say hi").expect("add");
+        set_schedule_enabled(&s.id, false).expect("disable");
+        let list = list_schedules();
+        assert!(!list[0].enabled);
+        assert_eq!(list[0].cron, "* * * * *");
+        assert_eq!(list[0].prompt, "say hi");
+        set_schedule_enabled("nope", true).expect_err("unknown id");
     }
 }
