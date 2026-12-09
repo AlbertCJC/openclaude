@@ -14,9 +14,13 @@
 //! Headless runs (schedules) turn every `Ask` into a denial — "Scheduled run:
 //! no one to approve" — exactly like lib/schedule.ts's toolApproval wrapper.
 
+use crate::agents::{self, AgentDef};
 use crate::config::{Config, Effort};
 use crate::hooks::{self, HookEvent, HookResult};
 use crate::jail::{set_workspace, unsafe_workspace};
+use crate::mcp::{self, McpServer, McpStatus};
+use crate::memory::{self, Embed};
+use crate::plugins;
 use crate::policy::{approval_policy, Decision, PolicyCtx};
 use crate::prompt::build_system;
 use crate::provider::{ChatClient, Completion, Msg, ProviderError, ToolCall, ToolDef};
@@ -24,16 +28,17 @@ use crate::schedule;
 use crate::skills::{self, By};
 use crate::tools::{self, WRITE_TOOLS};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// The approval callback: answers whether one specific tool call may run.
 pub type ApprovalCb = Arc<dyn Fn(ToolCall) -> BoxFuture<Decision> + Send + Sync>;
-/// A tool that lives outside the static registry (`skill`, `schedule_*`).
+/// A tool that lives outside the static registry (`skill`, `schedule_*`,
+/// `task`, `memory_*`, `mcp__*`).
 pub type DynTool = Arc<dyn Fn(Value) -> BoxFuture<Result<String, String>> + Send + Sync>;
 
 /// Everything a turn needs: the system prompt, the policy context, hooks and
@@ -45,7 +50,8 @@ pub struct Prepared {
     /// Turn-scoped grants from skills' `allowed-tools`: the user-invoked skill
     /// pre-granted, model-loaded ones as they load.
     pub grants: Arc<Mutex<Vec<String>>>,
-    /// The `skill` + `schedule_*` layer over `tools::execute`.
+    /// The `skill` / `schedule_*` / `task` / `memory_*` / `mcp__*` layer over
+    /// `tools::execute`.
     pub dynamic: Vec<(ToolDef, DynTool)>,
     /// UserPromptSubmit block, if any (the route answers 400 with it).
     pub blocked: Option<String>,
@@ -53,6 +59,14 @@ pub struct Prepared {
     pub chat_id: Option<String>,
     /// Workspace for every hook this turn spawns.
     pub workspace: String,
+    /// Prefixed `mcp__*` names that skip approval (#70): `isWrite` treats any
+    /// other `mcp__*` tool as a write.
+    pub mcp_read_only: BTreeSet<String>,
+    /// Per-server connection state for the settings UI (getMcp's `status`).
+    pub mcp_status: BTreeMap<String, McpStatus>,
+    /// Filled by `run_turn` with the turn's model, so the `task` subagent
+    /// loop reuses it (lib/agent.ts shares `model` the same way).
+    pub client: Arc<OnceLock<Arc<ChatClient>>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -152,11 +166,93 @@ pub async fn prepare(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<Prep
         system.push_str(&format!("\n\n# Hook context\n{hook_ctx}"));
     }
 
+    // Long-term memory: one embedder shared by `recall` and the `memory_*`
+    // tools (the TS cached `embed()`), off when `memory: false` and absent
+    // without an `embeddingModel` (keyword-only search).
+    let embed: Option<Arc<Embed>> = memory::embedder(c).map(Arc::from);
+    let memories = if c.memory == Some(false) {
+        String::new()
+    } else {
+        memory::recall(
+            prompt,
+            &c.workspace,
+            embed.as_ref().map(|a| a.as_ref()),
+            None,
+        )
+        .unwrap_or_default()
+    };
+    if !memories.is_empty() {
+        system.push_str(&format!(
+            "\n\n# Relevant memories (from earlier chats; may be outdated)\n{memories}"
+        ));
+    }
+
+    // MCP: plugin-layer servers merged with the config's (config wins on a
+    // key clash, the TS spread order). A connection failure lands in the
+    // status, never in the turn (getMcp behavior); an unparseable config
+    // entry becomes an error status entry too.
+    let layers = plugins::plugin_layers(c);
+    let mut servers: BTreeMap<String, McpServer> = BTreeMap::new();
+    let mut bad: Vec<(String, String)> = Vec::new();
+    let mut layer_servers = layers.mcp_servers;
+    layer_servers.extend(c.mcp_servers.clone());
+    for (name, raw) in layer_servers {
+        match serde_json::from_value(raw) {
+            Ok(s) => {
+                servers.insert(name, s);
+            }
+            Err(e) => bad.push((name, format!("invalid server config: {e}"))),
+        }
+    }
+    let mcp = mcp::get_mcp(&servers).await;
+    let mut mcp_status = mcp.status.clone();
+    for (name, error) in bad {
+        mcp_status.insert(
+            name,
+            McpStatus {
+                state: mcp::McpState::Error,
+                error: Some(error),
+                tools: Vec::new(),
+            },
+        );
+    }
+
+    // #78: loaded agent definitions, offered on the task tool so the model
+    // can pick one.
+    let agent_defs = agents::list_agents(c);
+    let agent_list = agent_defs
+        .iter()
+        .map(|a| {
+            format!(
+                "- {}: {}",
+                a.name,
+                a.description.clone().unwrap_or_else(|| "subagent".into())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
     // Dynamic tools: `skill` always; schedule tools only where someone can
     // approve them (headless runs filter them out, like lib/schedule.ts).
+    let client_slot: Arc<OnceLock<Arc<ChatClient>>> = Arc::new(OnceLock::new());
     let mut dynamic = vec![skill_tool(c, Arc::clone(&grants))];
     if !opts.headless {
         dynamic.extend(schedule_tools());
+    }
+    dynamic.push(task_tool(
+        c,
+        prompt,
+        opts.headless,
+        agent_defs,
+        &agent_list,
+        Arc::clone(&client_slot),
+    ));
+    dynamic.push(memory_save_tool(c, embed.clone()));
+    dynamic.push(memory_search_tool(c, embed.clone()));
+    for (full, def) in &mcp.tools {
+        if let Some((server, raw)) = split_mcp_name(&servers, full) {
+            dynamic.push(mcp_tool(full, def, &server, &raw));
+        }
     }
 
     Ok(Prepared {
@@ -177,6 +273,9 @@ pub async fn prepare(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<Prep
         blocked: prompt_hook.blocked,
         chat_id: opts.chat_id,
         workspace: c.workspace.clone(),
+        mcp_read_only: mcp.read_only,
+        mcp_status,
+        client: client_slot,
     })
 }
 
@@ -195,8 +294,8 @@ fn skill_tool(c: &Config, grants: Arc<Mutex<Vec<String>>>) -> (ToolDef, DynTool)
     let c = c.clone();
     (
         ToolDef {
-            name: "skill",
-            description: "Load a skill (packaged instructions) by name and follow it. Available skills are listed in the system prompt.",
+            name: "skill".into(),
+            description: "Load a skill (packaged instructions) by name and follow it. Available skills are listed in the system prompt.".into(),
             parameters: obj(
                 json!({
                     "name": { "type": "string" },
@@ -236,8 +335,8 @@ fn schedule_tools() -> Vec<(ToolDef, DynTool)> {
     vec![
         (
             ToolDef {
-                name: "schedule_create",
-                description: "Schedule a prompt to run automatically on a 5-field cron (local time). Runs only while OpenClaude is open; each run saves a new chat.",
+                name: "schedule_create".into(),
+                description: "Schedule a prompt to run automatically on a 5-field cron (local time). Runs only while OpenClaude is open; each run saves a new chat.".into(),
                 parameters: obj(
                     json!({
                         "cron": { "type": "string" },
@@ -265,8 +364,8 @@ fn schedule_tools() -> Vec<(ToolDef, DynTool)> {
         ),
         (
             ToolDef {
-                name: "schedule_list",
-                description: "List scheduled prompts.",
+                name: "schedule_list".into(),
+                description: "List scheduled prompts.".into(),
                 parameters: obj(json!({}), &[]),
             },
             Arc::new(|_input: Value| {
@@ -280,8 +379,8 @@ fn schedule_tools() -> Vec<(ToolDef, DynTool)> {
         ),
         (
             ToolDef {
-                name: "schedule_delete",
-                description: "Delete a scheduled prompt by id.",
+                name: "schedule_delete".into(),
+                description: "Delete a scheduled prompt by id.".into(),
                 parameters: obj(json!({ "id": { "type": "string" } }), &["id"]),
             },
             Arc::new(|input: Value| {
@@ -297,6 +396,266 @@ fn schedule_tools() -> Vec<(ToolDef, DynTool)> {
             }),
         ),
     ]
+}
+
+/// `taskSystem` (#78): a chosen agent definition's body becomes the
+/// subagent's system prompt, else the default read-only prompt; an unknown
+/// agent name is an error the model sees as the tool result.
+pub fn task_system(
+    agents: &[AgentDef],
+    agent: Option<&str>,
+    fallback: &str,
+) -> Result<String, String> {
+    let Some(agent) = agent else {
+        return Ok(fallback.to_string());
+    };
+    agents
+        .iter()
+        .find(|a| a.name == agent)
+        .map(|d| d.prompt.clone())
+        .ok_or_else(|| format!("Unknown agent: {agent}"))
+}
+
+/// The subagent's step cap (`stopWhen: isStepCount(15)` in lib/agent.ts).
+const SUBAGENT_STEPS: usize = 15;
+
+/// The `task` tool (#78): a nested loop over a read-only tool subset
+/// (list/read/grep/web; `web_fetch` only when interactive, and only for hosts
+/// the user named — a subagent can't ask for permission).
+fn task_tool(
+    c: &Config,
+    user_prompt: &str,
+    headless: bool,
+    agents: Vec<AgentDef>,
+    agent_list: &str,
+    client_slot: Arc<OnceLock<Arc<ChatClient>>>,
+) -> (ToolDef, DynTool) {
+    let base = "Delegate a broad read-only research task to a subagent (list/read/grep/web). Returns only its final answer.";
+    let description = if agent_list.is_empty() {
+        base.to_string()
+    } else {
+        format!(
+            "{base}\nAgents (the optional \"agent\" input makes its definition the subagent's system prompt):\n{agent_list}"
+        )
+    };
+    let workspace = c.workspace.clone();
+    let effort = c.effort;
+    let user_prompt = user_prompt.to_string();
+    let mut sub_defs: Vec<ToolDef> = tools::tool_defs()
+        .into_iter()
+        .filter(|d| {
+            matches!(
+                d.name.as_ref(),
+                "list_files" | "read_file" | "grep" | "web_search" | "web_fetch"
+            )
+        })
+        .collect();
+    if headless {
+        sub_defs.retain(|d| d.name.as_ref() != "web_fetch");
+    }
+    (
+        ToolDef {
+            name: "task".into(),
+            description: description.into(),
+            parameters: obj(
+                json!({
+                    "description": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "agent": {
+                        "type": "string",
+                        "description": "Name of a loaded agent definition whose body becomes the subagent system prompt"
+                    }
+                }),
+                &["description", "prompt"],
+            ),
+        },
+        Arc::new(move |input: Value| {
+            let prompt = input
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let agent = input
+                .get("agent")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let agents = agents.clone();
+            let sub_defs = sub_defs.clone();
+            let slot = Arc::clone(&client_slot);
+            let user_prompt = user_prompt.clone();
+            let fallback = format!(
+                "You are a read-only research subagent in workspace {workspace}. Investigate, then reply with a concise conclusion citing path:line."
+            );
+            Box::pin(async move {
+                let system = task_system(&agents, agent.as_deref(), &fallback)?;
+                let client = slot
+                    .get()
+                    .cloned()
+                    .ok_or_else(|| "Subagent model is not ready.".to_string())?;
+                let mut messages = vec![Msg::User { content: prompt }];
+                let mut text = String::new();
+                for _ in 0..SUBAGENT_STEPS {
+                    let completion = client
+                        .chat(&system, &messages, &sub_defs, effort, &mut |_| {})
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    text = completion.content.clone();
+                    if completion.tool_calls.is_empty() {
+                        return Ok(text);
+                    }
+                    messages.push(assistant_msg(&completion));
+                    for call in &completion.tool_calls {
+                        let sub_input: Value = serde_json::from_str(&call.arguments)
+                            .unwrap_or_else(|_| Value::Object(Default::default()));
+                        let out = sub_exec(&call.name, &sub_input, &user_prompt)
+                            .await
+                            .unwrap_or_else(|e| e);
+                        messages.push(Msg::Tool {
+                            tool_call_id: call.id.clone(),
+                            content: out,
+                        });
+                    }
+                }
+                Ok(text)
+            })
+        }),
+    )
+}
+
+/// One subagent tool call: the read-only registry, with the #29 host check in
+/// front of `web_fetch` (the TS `subagentFetch` wrapper).
+async fn sub_exec(name: &str, input: &Value, user_prompt: &str) -> Result<String, String> {
+    if name == "web_fetch" {
+        let url = input.get("url").and_then(Value::as_str).unwrap_or("");
+        if !crate::policy::host_in_prompt(url, user_prompt) {
+            return Err(
+                "Subagent may only fetch hosts named in the user prompt; fetch it from the main agent instead."
+                    .to_string(),
+            );
+        }
+    }
+    tools::execute(name, input).await
+}
+
+/// The `memory_save` tool: one self-contained sentence into long-term memory.
+fn memory_save_tool(c: &Config, embed: Option<Arc<Embed>>) -> (ToolDef, DynTool) {
+    let workspace = c.workspace.clone();
+    let embed_model = c.embedding_model.clone();
+    (
+        ToolDef {
+            name: "memory_save".into(),
+            description: "Save a durable fact, decision, preference or todo to long-term memory so future chats can recall it. Keep it one self-contained sentence.".into(),
+            parameters: obj(
+                json!({
+                    "text": { "type": "string" },
+                    "kind": { "type": "string", "enum": memory::KINDS, "default": "fact" }
+                }),
+                &["text"],
+            ),
+        },
+        Arc::new(move |input: Value| {
+            let text = input
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let kind = input
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("fact")
+                .to_string();
+            let workspace = workspace.clone();
+            let embed = embed.clone();
+            let embed_model = embed_model.clone();
+            Box::pin(async move {
+                let id = memory::add_memory(
+                    &text,
+                    &kind,
+                    &workspace,
+                    None,
+                    embed.as_deref(),
+                    embed_model.as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(format!("Saved memory #{id}"))
+            })
+        }),
+    )
+}
+
+/// The `memory_search` tool: top 10 hybrid results, TS line format.
+fn memory_search_tool(c: &Config, embed: Option<Arc<Embed>>) -> (ToolDef, DynTool) {
+    let workspace = c.workspace.clone();
+    (
+        ToolDef {
+            name: "memory_search".into(),
+            description: "Search long-term memory (facts from earlier chats in this workspace)."
+                .into(),
+            parameters: obj(json!({ "query": { "type": "string" } }), &["query"]),
+        },
+        Arc::new(move |input: Value| {
+            let query = input
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let workspace = workspace.clone();
+            let embed = embed.clone();
+            Box::pin(async move {
+                let rows = memory::search_memory(&query, &workspace, embed.as_deref(), Some(10))
+                    .map_err(|e| e.to_string())?;
+                let out = rows
+                    .iter()
+                    .map(|m| format!("#{} [{}] {}", m.id, m.kind, m.text))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok(if out.is_empty() {
+                    "No matching memories.".to_string()
+                } else {
+                    out
+                })
+            })
+        }),
+    )
+}
+
+/// `mcp__<server>__<tool>` -> (config key, raw tool name). The config key is
+/// the cache identity; the longest matching server name wins, so a server
+/// named `fx` never steals `fx__srv`'s tools.
+fn split_mcp_name(servers: &BTreeMap<String, McpServer>, full: &str) -> Option<(String, String)> {
+    servers
+        .keys()
+        .filter(|name| full.starts_with(&format!("mcp__{name}__")))
+        .max_by_key(|name| name.len())
+        .map(|name| {
+            let rest = full
+                .strip_prefix(&format!("mcp__{name}__"))
+                .expect("prefix checked above");
+            (name.clone(), rest.to_string())
+        })
+}
+
+/// One MCP tool as a dynamic tool: definition from the server's `tools/list`,
+/// execution through the shared client cache (`mcp::call_tool`).
+fn mcp_tool(full: &str, def: &mcp::McpToolDef, server: &str, raw: &str) -> (ToolDef, DynTool) {
+    let server = server.to_string();
+    let raw = raw.to_string();
+    (
+        ToolDef {
+            name: full.to_string().into(),
+            description: def.description.clone().into(),
+            parameters: def.input_schema.clone(),
+        },
+        Arc::new(move |input: Value| {
+            let server = server.clone();
+            let raw = raw.clone();
+            Box::pin(async move {
+                mcp::call_tool(&server, &raw, input)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        }),
+    )
 }
 
 #[derive(Debug)]
@@ -318,6 +677,9 @@ pub async fn run_turn(
     approval: &ApprovalCb,
     on_text: &mut (dyn FnMut(&str) + Send),
 ) -> Result<TurnResult, AgentError> {
+    // The `task` subagent reuses this turn's model (lib/agent.ts shares the
+    // `model` object the same way).
+    let _ = prepared.client.get_or_init(|| Arc::new(client.clone()));
     let mut tool_defs = tools::tool_defs();
     tool_defs.extend(prepared.dynamic.iter().map(|(d, _)| d.clone()));
     let mut messages = vec![Msg::User {
@@ -393,7 +755,10 @@ async fn run_call(
     }
 
     let mut ctx = prepared.policy.clone();
-    ctx.is_write = WRITE_TOOLS.contains(&call.name.as_str());
+    // #70: an MCP tool is a write unless its (trusted) server declared it
+    // read-only — `isWrite` in lib/agent.ts prepareAgent.
+    ctx.is_write = WRITE_TOOLS.contains(&call.name.as_str())
+        || (call.name.starts_with("mcp__") && !prepared.mcp_read_only.contains(&call.name));
     ctx.allowed_tools.extend(
         prepared
             .grants
@@ -458,7 +823,7 @@ async fn exec(call: &ToolCall, prepared: &Prepared, input: &Value) -> Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{spawn_mock, text_turn, tool_turn};
+    use crate::test_support::{env_lock, spawn_mock, text_turn, tool_turn};
     use serde_json::json;
     use std::sync::Mutex;
     use tempfile::TempDir;
@@ -1136,7 +1501,10 @@ mod tests {
         .await
         .expect("prepare");
         assert!(
-            headless.dynamic.iter().all(|(d, _)| d.name == "skill"),
+            headless
+                .dynamic
+                .iter()
+                .all(|(d, _)| !d.name.starts_with("schedule_")),
             "headless drops schedule_* tools"
         );
 
@@ -1154,5 +1522,380 @@ mod tests {
             !bash_result.contains("User denied") && !bash_result.contains("Denied"),
             "grant-fed bash ran instead of being denied: {bash_result}"
         );
+    }
+
+    /// The repo root (bundled `skills/`), like skills.rs's `repo_app`.
+    fn repo_app() -> String {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// A local fixture plugin (agents + one skill) installed in `dir`.
+    fn fixture_plugin(dir: &Path) {
+        std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            dir.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"fx","agents":"./agents"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("agents")).unwrap();
+        std::fs::write(
+            dir.join("agents").join("helper.md"),
+            "---\nname: helper\ndescription: helps\ntools: Read, Grep\nmodel: sonnet\n---\nYou are the helper.",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("agents").join("plain.md"),
+            "---\ndescription: no name\n---\nPlain body.",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("skills").join("hello")).unwrap();
+        std::fs::write(
+            dir.join("skills").join("hello").join("SKILL.md"),
+            "---\ndescription: hi\n---\nhello",
+        )
+        .unwrap();
+    }
+
+    fn plugin_config(ws: &TempDir, fx: &TempDir) -> Config {
+        let mut cfg = config(ws);
+        cfg.plugins.insert(
+            "fx@local".into(),
+            json!({
+                "enabled": true,
+                "path": fx.path().to_string_lossy(),
+                "marketplace": "local"
+            }),
+        );
+        cfg
+    }
+
+    /// #78 check-plugins asserts: the task tool lists loaded agent
+    /// definitions (plugin prefixed, project gated on trust), accepts an
+    /// optional `agent` input, `task_system` picks the body or errors on an
+    /// unknown name — and the system prompt lists the plugin's skill like any
+    /// other.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn task_tool_lists_agents_and_task_system() {
+        let _g = env_lock();
+        std::env::set_var("OPENCLAUDE_APP", repo_app());
+        let ws = workspace();
+        let proj = ws.path().join(".claude").join("agents");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("probe.md"),
+            "---\ndescription: project probe\n---\nProject body.",
+        )
+        .unwrap();
+        let fx = TempDir::new().expect("fx");
+        fixture_plugin(fx.path());
+
+        let cfg = plugin_config(&ws, &fx);
+        let prepared = prepare(&cfg, "hi", PrepareOpts::default())
+            .await
+            .expect("prepare");
+        let (task_def, _) = prepared
+            .dynamic
+            .iter()
+            .find(|(d, _)| d.name == "task")
+            .expect("task tool registered");
+        let desc = task_def.description.to_string();
+        assert!(desc.contains("- fx:helper: helps"), "{desc}");
+        assert!(desc.contains("- fx:plain: no name"), "{desc}");
+        assert!(
+            !desc.contains("probe"),
+            "untrusted project agents stay hidden from the task tool (#78)"
+        );
+        let props = &task_def.parameters["properties"];
+        assert!(
+            props.get("agent").is_some() && props.get("prompt").is_some(),
+            "task accepts an optional agent name: {props}"
+        );
+
+        // System prompt: bundled always-on skill inlined, plugin skill listed,
+        // user-only bundled skills never offered to the model.
+        assert!(
+            prepared.system.contains("# Default skill: using-skills"),
+            "default skill inlined"
+        );
+        assert!(
+            prepared.system.contains("- fx:hello:"),
+            "plugin skill listed"
+        );
+        assert!(
+            !prepared.system.contains("- init:"),
+            "user-only skill hidden"
+        );
+
+        let defs = crate::agents::list_agents(&cfg);
+        assert_eq!(
+            task_system(&defs, Some("fx:helper"), "default").unwrap(),
+            "You are the helper.",
+            "an agent's body becomes the subagent system prompt"
+        );
+        assert_eq!(
+            task_system(&defs, None, "default").unwrap(),
+            "default",
+            "no agent keeps the default subagent prompt"
+        );
+        let err = task_system(&defs, Some("nope"), "default").unwrap_err();
+        assert!(err.contains("Unknown agent: nope"), "{err}");
+
+        let mut trusted = cfg.clone();
+        trusted.trusted_workspaces = vec![ws.path().to_string_lossy().into_owned()];
+        assert!(
+            crate::agents::list_agents(&trusted)
+                .iter()
+                .any(|a| a.name == "probe"),
+            "trusted workspace loads its project agents (#78)"
+        );
+    }
+
+    /// #78 end to end: `task` runs a nested loop on the turn's model with the
+    /// chosen agent's body as its system prompt, over exactly the read-only
+    /// tool subset (list/read/grep/web_fetch/web_search).
+    #[tokio::test]
+    async fn task_subagent_runs_with_the_agent_prompt() {
+        let ws = workspace();
+        let fx = TempDir::new().expect("fx");
+        fixture_plugin(fx.path());
+        let cfg = plugin_config(&ws, &fx);
+
+        let sub_tools: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&sub_tools);
+        let mock = spawn_mock(Arc::new(move |r: &crate::test_support::Record| {
+            let body: Value = serde_json::from_str(&r.body).expect("json");
+            let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+            let system = msgs
+                .first()
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("");
+            let answered = msgs.iter().any(|m| m["role"] == "tool");
+            if system.contains("You are the helper.") {
+                *seen.lock().unwrap() = Some(body["tools"].clone());
+                (200, "text/event-stream".into(), text_turn("subagent done"))
+            } else if answered {
+                (200, "text/event-stream".into(), text_turn("main done"))
+            } else {
+                (
+                    200,
+                    "text/event-stream".into(),
+                    tool_turn(&[(
+                        "call_t",
+                        "task",
+                        json!({"description": "d", "prompt": "p", "agent": "fx:helper"}),
+                    )]),
+                )
+            }
+        }));
+
+        let prepared = prepare(&cfg, "delegate", PrepareOpts::default())
+            .await
+            .expect("prepare");
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        let script = Script::new(vec![]);
+        let result = run_turn(
+            &client,
+            &prepared,
+            "delegate",
+            Effort::Medium,
+            &script.cb(),
+            &mut |_| {},
+        )
+        .await
+        .expect("turn");
+
+        assert_eq!(result.text, "main done");
+        assert!(
+            script.asked.lock().unwrap().is_empty(),
+            "task is read-only: never asks"
+        );
+        let tools = sub_tools
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the subagent request went out");
+        let names: Vec<&str> = tools
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap_or_default())
+            .collect();
+        for want in ["list_files", "read_file", "grep", "web_search", "web_fetch"] {
+            assert!(names.contains(&want), "subagent has {want}: {names:?}");
+        }
+        assert_eq!(names.len(), 5, "read-only subset only: {names:?}");
+    }
+
+    /// Headless subagents get no `web_fetch` at all (they can't ask for an
+    /// approval, so they can't fetch either).
+    #[tokio::test]
+    async fn task_subagent_headless_has_no_web_fetch() {
+        let ws = workspace();
+        let fx = TempDir::new().expect("fx");
+        fixture_plugin(fx.path());
+        let cfg = plugin_config(&ws, &fx);
+
+        let sub_tools: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&sub_tools);
+        let mock = spawn_mock(Arc::new(move |r: &crate::test_support::Record| {
+            let body: Value = serde_json::from_str(&r.body).expect("json");
+            let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+            let system = msgs
+                .first()
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("");
+            let answered = msgs.iter().any(|m| m["role"] == "tool");
+            if system.contains("You are the helper.") {
+                *seen.lock().unwrap() = Some(body["tools"].clone());
+                (200, "text/event-stream".into(), text_turn("subagent done"))
+            } else if answered {
+                (200, "text/event-stream".into(), text_turn("main done"))
+            } else {
+                (
+                    200,
+                    "text/event-stream".into(),
+                    tool_turn(&[(
+                        "call_t",
+                        "task",
+                        json!({"description": "d", "prompt": "p", "agent": "fx:helper"}),
+                    )]),
+                )
+            }
+        }));
+
+        let prepared = prepare(
+            &cfg,
+            "delegate",
+            PrepareOpts {
+                headless: true,
+                ..PrepareOpts::default()
+            },
+        )
+        .await
+        .expect("prepare");
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        let script = Script::new(vec![]);
+        run_turn(
+            &client,
+            &prepared,
+            "delegate",
+            Effort::Medium,
+            &script.cb(),
+            &mut |_| {},
+        )
+        .await
+        .expect("turn");
+
+        let tools = sub_tools
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the subagent request went out");
+        let names: Vec<&str> = tools
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap_or_default())
+            .collect();
+        assert!(
+            !names.contains(&"web_fetch"),
+            "headless subagent drops web_fetch: {names:?}"
+        );
+        assert!(names.contains(&"web_search"), "{names:?}");
+    }
+
+    /// `memory_save` / `memory_search` roundtrip through the tools with the
+    /// config's embedder stubbed by a local `/embeddings` endpoint, and the
+    /// saved fact lands in the next turn's system prompt via `recall`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn memory_tools_roundtrip_and_recall() {
+        let _g = env_lock();
+        let data = TempDir::new().expect("data");
+        std::env::set_var("OPENCLAUDE_DATA", data.path());
+        crate::memory::close();
+        let ws = workspace();
+
+        // Stub embedder: an embeddings endpoint whose vector depends on the
+        // text, so vector search doesn't match everything.
+        let emb = spawn_mock(Arc::new(|r: &crate::test_support::Record| {
+            let body: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+            let text = body["input"].as_str().unwrap_or("").to_lowercase();
+            let v = vec![
+                if text.contains("port") { 1.0 } else { 0.0 },
+                if text.contains("server") { 1.0 } else { 0.0 },
+                0.01,
+            ];
+            (
+                200,
+                "application/json".into(),
+                json!({ "data": [{ "embedding": v }] }).to_string(),
+            )
+        }));
+
+        let mut cfg = config(&ws);
+        cfg.custom.push(crate::config::Provider {
+            id: "mock".into(),
+            name: "Mock".into(),
+            base_url: emb.base_url.clone(),
+            key_name: "MOCK_KEY".into(),
+            keys_url: None,
+            example: "mock/x".into(),
+            local: None,
+        });
+        cfg.embedding_model = Some("mock/x".into());
+        cfg.keys.insert("mock".into(), vec!["k".into()]);
+
+        let prepared = prepare(&cfg, "port", PrepareOpts::default())
+            .await
+            .expect("prepare");
+        let tool = |p: &Prepared, n: &str| {
+            p.dynamic
+                .iter()
+                .find(|(d, _)| d.name == n)
+                .unwrap_or_else(|| panic!("{n} registered"))
+                .1
+                .clone()
+        };
+
+        // Nothing saved yet: keyword search has nothing to return.
+        let none = tool(&prepared, "memory_search")(json!({ "query": "zzz nomatch zzz" }))
+            .await
+            .expect("search");
+        assert_eq!(none, "No matching memories.");
+
+        let out =
+            tool(&prepared, "memory_save")(json!({ "text": "The dev server runs on port 3000" }))
+                .await
+                .expect("save");
+        assert!(out.starts_with("Saved memory #"), "{out}");
+
+        let found = tool(&prepared, "memory_search")(json!({ "query": "which port does it use" }))
+            .await
+            .expect("search");
+        assert!(found.contains("port 3000"), "{found}");
+        assert!(
+            emb.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.body.contains("\"model\":\"x\"") && r.body.contains("\"input\"")),
+            "the stubbed embedder was called"
+        );
+
+        let again = prepare(&cfg, "port", PrepareOpts::default())
+            .await
+            .expect("prepare");
+        assert!(
+            again.system.contains("# Relevant memories"),
+            "recall section: {}",
+            again.system
+        );
+        assert!(again.system.contains("port 3000"), "{}", again.system);
+        crate::memory::close();
     }
 }

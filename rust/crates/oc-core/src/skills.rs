@@ -1,9 +1,9 @@
 //! `lib/skills.ts` port — enough YAML for skill frontmatter (no YAML dep),
-//! scanning bundled / project / user roots, `$ARGUMENTS` substitution, and
-//! `!`backtick`` shell injection with the untrusted-workspace placeholder.
+//! scanning bundled / plugin / project / user roots, `$ARGUMENTS` substitution,
+//! and `!`backtick`` shell injection with the untrusted-workspace placeholder.
 //!
-//! Plugin skill roots and `${CLAUDE_PLUGIN_ROOT}` vars are P3b: `skill_roots`
-//! leaves the seam where TS appends `pluginLayers(c).skillRoots`.
+//! Plugin skill roots come from `plugins::plugin_layers` (P3b): namespaced with
+//! the `<plugin>:` prefix and carrying `${CLAUDE_PLUGIN_ROOT}` vars.
 
 use crate::config::Config;
 use crate::hooks::{shell, trusted_workspace};
@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Bundled,
+    Plugin,
     User,
     Project,
 }
@@ -26,6 +27,8 @@ pub enum RootKind {
     Skills,
     /// `<dir>/**.md`, subdirs become `a:b`
     Commands,
+    /// `<dir>/SKILL.md` itself (a plugin root that is one skill)
+    Single,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +56,22 @@ pub struct Root {
     pub dir: PathBuf,
     pub source: Source,
     pub kind: RootKind,
+    /// Plugin roots namespace every name as `<prefix>:<base>` (TS `Root.prefix`).
+    pub prefix: Option<String>,
+    /// `${CLAUDE_PLUGIN_ROOT}` etc. for this root (TS `Root.vars`).
+    pub vars: IndexMap<String, String>,
+}
+
+impl Root {
+    pub fn new(dir: PathBuf, source: Source, kind: RootKind) -> Self {
+        Root {
+            dir,
+            source,
+            kind,
+            prefix: None,
+            vars: IndexMap::new(),
+        }
+    }
 }
 
 /// A frontmatter value: scalar or list (`str`/`list` in lib/skills.ts).
@@ -250,6 +269,14 @@ fn valid_name(name: &str) -> bool {
 fn scan(root: &Root) -> Vec<Skill> {
     let mut found: Vec<(PathBuf, String)> = Vec::new();
     match root.kind {
+        RootKind::Single => {
+            let dir_name = root
+                .dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            found.push((root.dir.join("SKILL.md"), dir_name));
+        }
         RootKind::Skills => {
             let Ok(rd) = std::fs::read_dir(&root.dir) else {
                 return Vec::new();
@@ -295,7 +322,11 @@ fn scan(root: &Root) -> Vec<Skill> {
         } else {
             dir_name.clone()
         };
-        let name = base;
+        let name = root
+            .prefix
+            .as_ref()
+            .map(|p| format!("{p}:{base}"))
+            .unwrap_or(base);
         if !valid_name(&name) {
             continue;
         }
@@ -324,44 +355,44 @@ fn scan(root: &Root) -> Vec<Skill> {
             arg_hint: fm_str(fm.get("argument-hint")),
             args: fm_list(fm.get("arguments")),
             allowed_tools: fm_list(fm.get("allowed-tools")),
-            vars: IndexMap::new(),
+            vars: root.vars.clone(),
         });
     }
     out
 }
 
-/// Bundled + project + user roots, in precedence order (later wins on name
-/// clashes: user > project > bundled). Plugin roots are P3b.
+/// Bundled + plugin + project + user roots, in precedence order (later wins on
+/// name clashes: user > project > plugin > bundled). Plugin roots come from
+/// enabled plugins only (`pluginLayers` gates on `enabled`).
 pub fn skill_roots(c: &Config) -> Vec<Root> {
     let ws = Path::new(&c.workspace);
-    vec![
-        Root {
-            dir: app_dir().join("skills"),
-            source: Source::Bundled,
-            kind: RootKind::Skills,
-        },
-        // P3b seam: plugin skill roots (namespaced, never clash) go here.
-        Root {
-            dir: ws.join(".claude").join("commands"),
-            source: Source::Project,
-            kind: RootKind::Commands,
-        },
-        Root {
-            dir: ws.join(".claude").join("skills"),
-            source: Source::Project,
-            kind: RootKind::Skills,
-        },
-        Root {
-            dir: home_dir().join(".claude").join("commands"),
-            source: Source::User,
-            kind: RootKind::Commands,
-        },
-        Root {
-            dir: home_dir().join(".claude").join("skills"),
-            source: Source::User,
-            kind: RootKind::Skills,
-        },
-    ]
+    let mut roots = vec![Root::new(
+        app_dir().join("skills"),
+        Source::Bundled,
+        RootKind::Skills,
+    )];
+    roots.extend(crate::plugins::plugin_layers(c).skill_roots);
+    roots.push(Root::new(
+        ws.join(".claude").join("commands"),
+        Source::Project,
+        RootKind::Commands,
+    ));
+    roots.push(Root::new(
+        ws.join(".claude").join("skills"),
+        Source::Project,
+        RootKind::Skills,
+    ));
+    roots.push(Root::new(
+        home_dir().join(".claude").join("commands"),
+        Source::User,
+        RootKind::Commands,
+    ));
+    roots.push(Root::new(
+        home_dir().join(".claude").join("skills"),
+        Source::User,
+        RootKind::Skills,
+    ));
+    roots
 }
 
 /// Later roots win on name clashes (JS `Map.set` keeps the first slot).

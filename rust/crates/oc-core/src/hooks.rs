@@ -4,8 +4,8 @@
 //! async fire-and-forget, exit-2 blocking, and the trust gate for a project's
 //! `.claude/settings.json` (#12).
 //!
-//! Plugin layers (`pluginLayers(c).hooks`) are P3b: `load_hooks` leaves a seam
-//! for them where TS calls `add(normalize(pluginHooks))`.
+//! Plugin layers (`plugins::plugin_layers(c).hooks`) load between the config
+//! hooks and the project hooks, exactly like `loadHooks` in lib/hooks.ts.
 
 use crate::config::Config;
 use crate::policy::cc_names;
@@ -195,10 +195,24 @@ pub fn trusted_workspace(trusted: &[String], workspace: &str) -> bool {
     trusted.iter().any(|t| resolve_path(&cwd, t) == ws)
 }
 
-/// Config hooks plus the project's `.claude/settings.json` when this exact
-/// workspace is trusted. Plugin layers are P3b — the seam is here.
+/// Config hooks, then enabled plugins' hook layers, then the project's
+/// `.claude/settings.json` when this exact workspace is trusted — the
+/// `loadHooks` order in lib/hooks.ts.
 pub fn load_hooks(c: &Config) -> Hooks {
     let mut out = normalize(&serde_json::to_value(&c.hooks).unwrap_or(Value::Null));
+    let layers = crate::plugins::plugin_layers(c);
+    if !layers.hooks.is_empty() {
+        let raw = Value::Object(
+            layers
+                .hooks
+                .iter()
+                .map(|(ev, list)| (ev.clone(), Value::Array(list.clone())))
+                .collect(),
+        );
+        for (ev, list) in normalize(&raw).events {
+            out.events.entry(ev).or_default().extend(list);
+        }
+    }
     if trusted_workspace(&c.trusted_workspaces, &c.workspace) {
         let proj = std::fs::read_to_string(
             Path::new(&c.workspace)

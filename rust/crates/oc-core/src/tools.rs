@@ -3,11 +3,11 @@
 //! map (brave/tavily fetch + DuckDuckGo HTML parse).
 //!
 //! Known gaps vs lib/tools.ts (see docs/rust-desktop-plan.md):
-//! `notebook_edit`, `diagnostics`, `create_artifact`, `todo_write`, `ask_user`,
-//! `exit_plan_mode`, `task`, `memory_*` and MCP are not ported yet;
-//! `WRITE_TOOLS` still names them so the policy table stays exact. P2's
-//! `skill` and `schedule_*` live in agent.rs as a dynamic layer over this
-//! registry, not here.
+//! `notebook_edit`, `diagnostics`, `create_artifact`, `todo_write`, `ask_user`
+//! and `exit_plan_mode` are not ported yet; `WRITE_TOOLS` still names them so
+//! the policy table stays exact. `skill`, `schedule_*` (P2), `task`,
+//! `memory_*` and `mcp__*` (P3b) live in agent.rs as a dynamic layer over
+//! this registry, not here.
 //! Divergence: walk() sorts each directory's entries (readdir order is
 //! OS-dependent), so list_files output is deterministic.
 
@@ -660,8 +660,8 @@ pub fn tool_defs() -> Vec<crate::provider::ToolDef> {
     };
     vec![
         crate::provider::ToolDef {
-            name: "list_files",
-            description: "List files in the workspace (recursive). Optional filter: a glob like \"src/**/*.ts\" or a plain substring.",
+            name: "list_files".into(),
+            description: "List files in the workspace (recursive). Optional filter: a glob like \"src/**/*.ts\" or a plain substring.".into(),
             parameters: obj(
                 json!({
                     "dir": { "type": "string", "description": "Directory to list, relative to the workspace root (default \".\")" },
@@ -671,13 +671,13 @@ pub fn tool_defs() -> Vec<crate::provider::ToolDef> {
             ),
         },
         crate::provider::ToolDef {
-            name: "read_file",
-            description: "Read a text file from the workspace.",
+            name: "read_file".into(),
+            description: "Read a text file from the workspace.".into(),
             parameters: obj(json!({ "path": { "type": "string" } }), &["path"]),
         },
         crate::provider::ToolDef {
-            name: "grep",
-            description: "Search file contents in the workspace with a regex. Returns path:line: text.",
+            name: "grep".into(),
+            description: "Search file contents in the workspace with a regex. Returns path:line: text.".into(),
             parameters: obj(
                 json!({
                     "pattern": { "type": "string" },
@@ -687,16 +687,16 @@ pub fn tool_defs() -> Vec<crate::provider::ToolDef> {
             ),
         },
         crate::provider::ToolDef {
-            name: "write_file",
-            description: "Create or overwrite a file in the workspace.",
+            name: "write_file".into(),
+            description: "Create or overwrite a file in the workspace.".into(),
             parameters: obj(
                 json!({ "path": { "type": "string" }, "content": { "type": "string" } }),
                 &["path", "content"],
             ),
         },
         crate::provider::ToolDef {
-            name: "edit_file",
-            description: "Replace an exact, unique string in a file.",
+            name: "edit_file".into(),
+            description: "Replace an exact, unique string in a file.".into(),
             parameters: obj(
                 json!({
                     "path": { "type": "string" },
@@ -707,8 +707,8 @@ pub fn tool_defs() -> Vec<crate::provider::ToolDef> {
             ),
         },
         crate::provider::ToolDef {
-            name: "bash",
-            description: "Run a shell command in the workspace (120s timeout). Set run_in_background for servers/watchers/long builds; then read output with bash_output.",
+            name: "bash".into(),
+            description: "Run a shell command in the workspace (120s timeout). Set run_in_background for servers/watchers/long builds; then read output with bash_output.".into(),
             parameters: obj(
                 json!({
                     "command": { "type": "string" },
@@ -718,8 +718,8 @@ pub fn tool_defs() -> Vec<crate::provider::ToolDef> {
             ),
         },
         crate::provider::ToolDef {
-            name: "bash_output",
-            description: "Read new output from a background job since the last read, plus its status. Optional regex filter on lines.",
+            name: "bash_output".into(),
+            description: "Read new output from a background job since the last read, plus its status. Optional regex filter on lines.".into(),
             parameters: obj(
                 json!({
                     "id": { "type": "string" },
@@ -729,18 +729,18 @@ pub fn tool_defs() -> Vec<crate::provider::ToolDef> {
             ),
         },
         crate::provider::ToolDef {
-            name: "kill_job",
-            description: "Stop a background job.",
+            name: "kill_job".into(),
+            description: "Stop a background job.".into(),
             parameters: obj(json!({ "id": { "type": "string" } }), &["id"]),
         },
         crate::provider::ToolDef {
-            name: "web_fetch",
-            description: "Fetch a URL and return its text content (HTML stripped).",
+            name: "web_fetch".into(),
+            description: "Fetch a URL and return its text content (HTML stripped).".into(),
             parameters: obj(json!({ "url": { "type": "string", "format": "uri" } }), &["url"]),
         },
         crate::provider::ToolDef {
-            name: "web_search",
-            description: "Search the web. Returns titles and URLs.",
+            name: "web_search".into(),
+            description: "Search the web. Returns titles and URLs.".into(),
             parameters: obj(json!({ "query": { "type": "string" } }), &["query"]),
         },
     ]
