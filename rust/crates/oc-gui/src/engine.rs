@@ -40,6 +40,9 @@ pub enum Cmd {
     Compact { turn: u64, chat_id: String },
     /// Refresh the model catalog (providers with a key, plus local servers).
     FetchModels,
+    /// MCP status for the settings tab: connect every configured server
+    /// (`get_mcp`), optionally reconnecting one first. Turn `0` = global.
+    Mcp { reconnect: Option<String> },
 }
 
 /// engine → UI.
@@ -77,6 +80,8 @@ pub enum Ev {
         stats: CtxStats,
     },
     Models(Vec<ModelGroup>),
+    /// MCP server states + tools for the settings tab (turn `0`).
+    McpStatus(BTreeMap<String, oc_core::mcp::McpStatus>),
 }
 
 /// One engine event tagged with the turn that produced it (`0` = global,
@@ -174,6 +179,16 @@ async fn supervisor(cmd_rx: Receiver<Cmd>, ev_tx: Sender<Marked>, repaint: Repai
                     let groups = fetch_models().await;
                     emit(&tagged, &rp, Ev::Models(groups));
                 }));
+            }
+            Cmd::Mcp { reconnect } => {
+                // Deliberately not stored in `current`: a status refresh must
+                // never steal the running turn's Cancel handle.
+                let tagged = Tagged::new(ev_tx.clone(), 0); // global data
+                let rp = Arc::clone(&repaint);
+                tokio::spawn(async move {
+                    let status = mcp_refresh(reconnect).await;
+                    emit(&tagged, &rp, Ev::McpStatus(status));
+                });
             }
             Cmd::Send {
                 turn,
@@ -587,6 +602,27 @@ async fn run_compact(chat_id: String, ev: &Tagged, repaint: &Repaint) {
         );
     }
     emit(ev, repaint, Ev::Compacted { stats: fit.stats });
+}
+
+/// The MCP tab's status poll (TS `GET /api/status?what=mcp`): connect every
+/// configured server through the shared cache, reconnecting one first when
+/// asked. Servers whose config JSON no longer parses are simply not listed.
+async fn mcp_refresh(reconnect: Option<String>) -> BTreeMap<String, oc_core::mcp::McpStatus> {
+    let Ok(cfg) = config::load() else {
+        return oc_core::mcp::status().await;
+    };
+    let mut servers = BTreeMap::new();
+    for (name, v) in &cfg.mcp_servers {
+        if let Ok(s) = serde_json::from_value::<oc_core::mcp::McpServer>(v.clone()) {
+            servers.insert(name.clone(), s);
+        }
+    }
+    if let Some(name) = reconnect {
+        if let Some(s) = servers.get(&name) {
+            oc_core::mcp::reconnect(&name, s).await;
+        }
+    }
+    oc_core::mcp::get_mcp(&servers).await.status
 }
 
 /// Port of `app/api/models/route.ts`: the catalog for every provider with
