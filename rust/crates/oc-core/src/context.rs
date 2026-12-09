@@ -37,7 +37,9 @@ pub struct Fact {
 }
 
 /// Compaction's output hook for long-term memory. Default: no-op.
-pub trait MemorySink {
+/// A sink for durable facts found during compaction. `Send` so the GUI can
+/// drive `fit_context` on a spawned task.
+pub trait MemorySink: Send {
     fn reconcile(&mut self, facts: &[Fact], workspace: &str, chat_id: Option<&str>);
 }
 
@@ -268,7 +270,10 @@ pub fn parse_facts(t: &str) -> Vec<Fact> {
 
 /// The summarizer: (system, prompt) → text. The agent plugs a `ChatClient`
 /// in; tests plug a fake.
-pub type Summarizer = Arc<dyn Fn(String, String) -> BoxFuture<Result<String, String>>>;
+/// `+ Send + Sync` so a GUI turn task (tokio::spawn) can hold it across
+/// the compaction await.
+pub type Summarizer =
+    Arc<dyn Fn(String, String) -> BoxFuture<Result<String, String>> + Send + Sync>;
 
 fn split_facts(text: &str) -> (&str, &str) {
     static RE: OnceLock<Regex> = OnceLock::new();

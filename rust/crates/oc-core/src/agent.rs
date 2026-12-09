@@ -37,6 +37,30 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// The approval callback: answers whether one specific tool call may run.
 pub type ApprovalCb = Arc<dyn Fn(ToolCall) -> BoxFuture<Decision> + Send + Sync>;
+
+/// Turn lifecycle events for a UI (P4a egui chat): tool cards and the
+/// context meter. Text deltas keep flowing through `run_turn`'s `on_text`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    ToolStart {
+        id: String,
+        name: String,
+        /// The call's raw argument JSON, as offered to the model.
+        input: String,
+    },
+    ToolEnd {
+        id: String,
+        name: String,
+        /// The tool result the model receives (deny reasons included).
+        output: String,
+        /// Executed successfully (false = denied, blocked or failed).
+        ok: bool,
+    },
+    /// One streaming step's provider usage, as reported by the stream.
+    Usage { input: u64, output: u64 },
+}
+/// The event sink: `None` in headless runs, a channel sender in the GUI.
+pub type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
 /// A tool that lives outside the static registry (`skill`, `schedule_*`,
 /// `task`, `memory_*`, `mcp__*`).
 pub type DynTool = Arc<dyn Fn(Value) -> BoxFuture<Result<String, String>> + Send + Sync>;
@@ -67,6 +91,11 @@ pub struct Prepared {
     /// Filled by `run_turn` with the turn's model, so the `task` subagent
     /// loop reuses it (lib/agent.ts shares `model` the same way).
     pub client: Arc<OnceLock<Arc<ChatClient>>>,
+    /// The model-visible transcript before this turn's user prompt (the
+    /// GUI feeds `context::fit_context`'s output here; empty = one-shot).
+    pub prior: Vec<Msg>,
+    /// UI notifications for this turn (see [`Event`]); `None` headless.
+    pub events: Option<EventSink>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -276,6 +305,8 @@ pub async fn prepare(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<Prep
         mcp_read_only: mcp.read_only,
         mcp_status,
         client: client_slot,
+        prior: Vec::new(),
+        events: None,
     })
 }
 
@@ -682,9 +713,10 @@ pub async fn run_turn(
     let _ = prepared.client.get_or_init(|| Arc::new(client.clone()));
     let mut tool_defs = tools::tool_defs();
     tool_defs.extend(prepared.dynamic.iter().map(|(d, _)| d.clone()));
-    let mut messages = vec![Msg::User {
+    let mut messages = prepared.prior.clone();
+    messages.push(Msg::User {
         content: prompt.to_string(),
-    }];
+    });
     let mut used: HashSet<String> = HashSet::new();
     let mut text = String::new();
     let mut steps = 0;
@@ -694,6 +726,15 @@ pub async fn run_turn(
         let completion = client
             .chat(&prepared.system, &messages, &tool_defs, effort, on_text)
             .await?;
+        if let Some(u) = &completion.usage {
+            emit(
+                prepared,
+                Event::Usage {
+                    input: u.prompt_tokens,
+                    output: u.completion_tokens,
+                },
+            );
+        }
         text = completion.content.clone();
         if completion.tool_calls.is_empty() {
             fire_stop(prepared);
@@ -737,9 +778,42 @@ async fn run_call(
     approval: &ApprovalCb,
     used: &mut HashSet<String>,
 ) -> String {
+    emit(
+        prepared,
+        Event::ToolStart {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            input: call.arguments.clone(),
+        },
+    );
+    let (output, ok) = run_call_inner(call, prepared, approval, used).await;
+    emit(
+        prepared,
+        Event::ToolEnd {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            output: output.clone(),
+            ok,
+        },
+    );
+    output
+}
+
+fn emit(prepared: &Prepared, event: Event) {
+    if let Some(sink) = &prepared.events {
+        sink(event);
+    }
+}
+
+async fn run_call_inner(
+    call: &ToolCall,
+    prepared: &Prepared,
+    approval: &ApprovalCb,
+    used: &mut HashSet<String>,
+) -> (String, bool) {
     let input: Value = match serde_json::from_str(&call.arguments) {
         Ok(v) => v,
-        Err(e) => return format!("Invalid tool arguments: {e}"),
+        Err(e) => return (format!("Invalid tool arguments: {e}"), false),
     };
     let ws = Path::new(&prepared.workspace);
 
@@ -751,7 +825,7 @@ async fn run_call(
         ws,
     );
     if let Some(reason) = pre.blocked {
-        return reason;
+        return (reason, false);
     }
 
     let mut ctx = prepared.policy.clone();
@@ -774,20 +848,20 @@ async fn run_call(
     let result = match decision {
         // Denied calls never execute — and never reach PostToolUse, like the
         // AI SDK's rejected toolApproval.
-        Decision::Denied(reason) => return reason,
+        Decision::Denied(reason) => return (reason, false),
         Decision::Run => exec(call, prepared, &input).await,
         Decision::Ask => {
             if used.contains(&call.id) {
-                return "This tool approval was already used.".to_string();
+                return ("This tool approval was already used.".to_string(), false);
             }
             match approval(call.clone()).await {
                 Decision::Run => {
                     used.insert(call.id.clone());
                     exec(call, prepared, &input).await
                 }
-                Decision::Denied(reason) => return reason,
+                Decision::Denied(reason) => return (reason, false),
                 // A callback answers yes or no; anything else is not an approval.
-                Decision::Ask => return "Approval was not answered.".to_string(),
+                Decision::Ask => return ("Approval was not answered.".to_string(), false),
             }
         }
     };
@@ -795,7 +869,7 @@ async fn run_call(
     // runs after a successful execute).
     let out = match result {
         Ok(o) => o,
-        Err(e) => return e,
+        Err(e) => return (e, false),
     };
 
     // PostToolUse: hook stdout is appended to the tool result.
@@ -806,9 +880,9 @@ async fn run_call(
         ws,
     );
     if post.context.is_empty() {
-        out
+        (out, true)
     } else {
-        format!("{out}\n[hook] {}", post.context)
+        (format!("{out}\n[hook] {}", post.context), true)
     }
 }
 
@@ -966,6 +1040,95 @@ mod tests {
                 .starts_with("Wrote 5 chars"),
             "{}",
             tool_msgs[0]["content"]
+        );
+    }
+
+    /// P4a GUI seam: `prepared.prior` seeds the transcript ahead of this
+    /// turn's prompt, and the event sink sees tool lifecycle + usage events.
+    #[tokio::test]
+    async fn prior_messages_and_event_sink() {
+        let ws = workspace();
+        let script = Script::new(vec![Decision::Run]);
+        let log: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let mock = spawn_mock(Arc::new(move |r: &crate::test_support::Record| {
+            let body: Value = serde_json::from_str(&r.body).unwrap();
+            let answered = body["messages"]
+                .as_array()
+                .is_some_and(|ms| ms.iter().any(|m| m["role"] == "tool"));
+            if answered {
+                (
+                    200,
+                    "text/event-stream".into(),
+                    crate::test_support::sse(&[
+                        serde_json::json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"done"},"finish_reason":null}]}),
+                        serde_json::json!({"usage":{"prompt_tokens":9000,"completion_tokens":5,"total_tokens":9005}}),
+                        serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                    ]),
+                )
+            } else {
+                (
+                    200,
+                    "text/event-stream".into(),
+                    tool_turn(&[(
+                        "call_p",
+                        "write_file",
+                        json!({ "path": "p.txt", "content": "x" }),
+                    )]),
+                )
+            }
+        }));
+
+        let cfg = config(&ws);
+        let mut prepared = prepare(&cfg, "again", PrepareOpts::default())
+            .await
+            .expect("prepare");
+        prepared.prior = vec![Msg::User {
+            content: "earlier turn".into(),
+        }];
+        prepared.events = Some(Arc::new({
+            let log = Arc::clone(&log);
+            move |e| log.lock().unwrap_or_else(|x| x.into_inner()).push(e)
+        }));
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        let result = run_turn(
+            &client,
+            &prepared,
+            "again",
+            Effort::Medium,
+            &script.cb(),
+            &mut |_| {},
+        )
+        .await
+        .expect("turn");
+        assert_eq!(result.text, "done");
+
+        // The model saw the prior transcript before this turn's prompt.
+        let reqs = mock.requests.lock().unwrap();
+        let first: Value = serde_json::from_str(&reqs[0].body).unwrap();
+        let msgs = first["messages"].as_array().unwrap();
+        assert_eq!(msgs[1]["content"], "earlier turn");
+        assert_eq!(msgs[2]["content"], "again");
+
+        let log = log.lock().unwrap_or_else(|e| e.into_inner());
+        let names: Vec<(&str, bool)> = log
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolStart { name, .. } => Some((name.as_str(), false)),
+                Event::ToolEnd { name, ok, .. } => Some((name.as_str(), *ok)),
+                Event::Usage { .. } => None,
+            })
+            .collect();
+        assert_eq!(names, vec![("write_file", false), ("write_file", true)]);
+        assert!(
+            log.iter().any(|e| matches!(
+                e,
+                Event::Usage {
+                    input: 9000,
+                    output: 5
+                }
+            )),
+            "usage event emitted: {log:?}"
         );
     }
 

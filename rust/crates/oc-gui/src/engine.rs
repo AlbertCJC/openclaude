@@ -1,0 +1,685 @@
+//! The engine bridge: owns a `tokio Runtime`, runs turns (prepare →
+//! `context::fit_context` → `agent::run_turn`) on it, and talks to the
+//! eframe thread over two channels. The UI polls [`Engine::poll`]
+//! non-blockingly once per frame; every send pokes egui to repaint.
+
+use oc_core::agent::{self, ApprovalCb, Event, PrepareOpts, Prepared};
+use oc_core::config::{self, Config};
+use oc_core::context::{self, CtxStats, Entry, FitOpts};
+use oc_core::history::{self, Chat};
+use oc_core::memory;
+use oc_core::policy::Decision;
+use oc_core::provider::{ChatClient, Msg};
+use oc_core::tools;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
+
+use crate::logic::{
+    self, assistant_value, entries_from_history, new_id, pretty_input, title_from, tool_part,
+    user_value, with_refs, OverflowAction,
+};
+
+/// UI → engine.
+pub enum Cmd {
+    /// Run one user turn (skill = name + pre-expanded body). `turn` is the
+    /// UI's sequence number: events come back tagged so a cancelled turn's
+    /// late emissions can't land in a newer chat.
+    Send {
+        turn: u64,
+        chat_id: String,
+        prompt: String,
+        skill: Option<(String, String)>,
+        files: Vec<String>,
+    },
+    /// Abort the running turn (pending approvals deny themselves).
+    Cancel,
+    /// Manual `/compact`: force-summarize this chat's history.
+    Compact { turn: u64, chat_id: String },
+    /// Refresh the model catalog (providers with a key, plus local servers).
+    FetchModels,
+}
+
+/// engine → UI.
+pub enum Ev {
+    TextDelta(String),
+    ToolStart {
+        id: String,
+        name: String,
+        input: String,
+    },
+    ToolEnd {
+        id: String,
+        name: String,
+        output: String,
+        ok: bool,
+    },
+    /// The turn is waiting on the user; `reply` resolves the approval.
+    Approval {
+        id: String,
+        tool: String,
+        pretty_input: String,
+        reply: oneshot::Sender<Decision>,
+    },
+    Usage {
+        input: u64,
+        output: u64,
+    },
+    /// The turn is over: final context stats (None on failure).
+    TurnDone {
+        stats: Option<CtxStats>,
+    },
+    Error(String),
+    Note(String),
+    Compacted {
+        stats: CtxStats,
+    },
+    Models(Vec<ModelGroup>),
+}
+
+/// One engine event tagged with the turn that produced it (`0` = global,
+/// e.g. the model catalog).
+pub struct Marked {
+    pub turn: u64,
+    pub ev: Ev,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelInfo {
+    pub id: String,
+    pub context_window: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelGroup {
+    pub name: String,
+    pub models: Vec<ModelInfo>,
+    pub error: Option<String>,
+}
+
+type Repaint = Arc<dyn Fn() + Send + Sync>;
+
+/// A channel sender bound to one turn's sequence number; every event it
+/// emits carries the tag so the UI can drop stale ones.
+#[derive(Clone)]
+pub struct Tagged {
+    tx: Sender<Marked>,
+    turn: u64,
+}
+
+impl Tagged {
+    fn new(tx: Sender<Marked>, turn: u64) -> Self {
+        Tagged { tx, turn }
+    }
+}
+
+pub struct Engine {
+    rt: tokio::runtime::Runtime,
+    cmd_tx: Sender<Cmd>,
+    ev_rx: Receiver<Marked>,
+    /// The supervisor task: owns the current turn handle for Cancel.
+    supervisor: tokio::task::JoinHandle<()>,
+}
+
+impl Engine {
+    pub fn new(repaint: Repaint) -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
+        let (ev_tx, ev_rx) = mpsc::channel::<Marked>();
+        let supervisor = rt.spawn(supervisor(cmd_rx, ev_tx, repaint));
+        Engine {
+            rt,
+            cmd_tx,
+            ev_rx,
+            supervisor,
+        }
+    }
+
+    pub fn send(&self, cmd: Cmd) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// Everything the engine posted since the last frame.
+    pub fn poll(&self) -> Vec<Marked> {
+        self.ev_rx.try_iter().collect()
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.supervisor.abort();
+        let _ = &self.rt; // dropping the runtime aborts running turns
+    }
+}
+
+async fn supervisor(cmd_rx: Receiver<Cmd>, ev_tx: Sender<Marked>, repaint: Repaint) {
+    let mut current: Option<tokio::task::JoinHandle<()>> = None;
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            Cmd::Cancel => {
+                if let Some(h) = current.take() {
+                    h.abort();
+                }
+            }
+            Cmd::FetchModels => {
+                let tagged = Tagged::new(ev_tx.clone(), 0); // global data
+                let rp = Arc::clone(&repaint);
+                current = Some(tokio::spawn(async move {
+                    let groups = fetch_models().await;
+                    emit(&tagged, &rp, Ev::Models(groups));
+                }));
+            }
+            Cmd::Send {
+                turn,
+                chat_id,
+                prompt,
+                skill,
+                files,
+            } => {
+                if let Some(h) = current.take() {
+                    h.abort(); // one turn at a time; the queue drains after
+                }
+                let tagged = Tagged::new(ev_tx.clone(), turn);
+                let rp = Arc::clone(&repaint);
+                current = Some(tokio::spawn(async move {
+                    run_send(chat_id, prompt, skill, files, &tagged, &rp).await;
+                }));
+            }
+            Cmd::Compact { turn, chat_id } => {
+                if let Some(h) = current.take() {
+                    h.abort();
+                }
+                let tagged = Tagged::new(ev_tx.clone(), turn);
+                let rp = Arc::clone(&repaint);
+                current = Some(tokio::spawn(async move {
+                    run_compact(chat_id, &tagged, &rp).await;
+                }));
+            }
+        }
+    }
+}
+
+fn emit(ev: &Tagged, repaint: &Repaint, e: Ev) {
+    let _ = ev.tx.send(Marked {
+        turn: ev.turn,
+        ev: e,
+    });
+    repaint();
+}
+
+/// The model/key gate every task shares: resolve the config's model or say
+/// what's missing (P4a shows the inline key form for the key case).
+pub fn gate(cfg: &Config) -> Result<(Config, ChatClient), String> {
+    let (provider, model_id, keys) = config::resolve_model(cfg, &cfg.model)?;
+    if keys.is_empty() && provider.local != Some(true) {
+        return Err(format!(
+            "Add a key for {} ({}) in Settings \u{2192} Providers.",
+            provider.name, provider.key_name
+        ));
+    }
+    let client = ChatClient::new(
+        provider.base_url.clone(),
+        keys,
+        provider.local.unwrap_or(false),
+        model_id,
+    );
+    Ok((cfg.clone(), client))
+}
+
+/// Per-turn accumulators: token usage for the meter/history and each tool
+/// call's input (needed to persist the transcript's tool parts).
+#[derive(Default)]
+struct TurnAcc {
+    usage: (u64, u64),
+    first_input: Option<u64>,
+    last: Option<(u64, u64)>,
+    inputs: BTreeMap<String, String>,
+    parts: Vec<Value>,
+}
+
+async fn run_send(
+    chat_id: String,
+    prompt: String,
+    skill: Option<(String, String)>,
+    files: Vec<String>,
+    ev: &Tagged,
+    repaint: &Repaint,
+) {
+    let cfg0 = match config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            emit(ev, repaint, Ev::Error(format!("config: {e}")));
+            emit(ev, repaint, Ev::TurnDone { stats: None });
+            return;
+        }
+    };
+    let prompt = with_refs(&prompt, &files);
+
+    // The transcript: everything on disk plus this turn's user message.
+    let chat = history::load_chat(&chat_id).unwrap_or_default();
+    let mut entries = entries_from_history(chat.messages.as_deref().unwrap_or(&[]));
+    let user_id = new_id();
+    entries.push(Entry::user(user_id.clone(), prompt.clone()));
+    let user_json = user_value(&user_id, &prompt);
+
+    // Persist the user message on failure paths too, like the TS client's
+    // "persist after every finished turn" effect.
+    let persist_user = |cfg: &Config, msgs: Vec<Value>| {
+        let _ = history::save_chat(&Chat {
+            id: chat_id.clone(),
+            title: chat.title.clone().or_else(|| Some(title_from(&prompt))),
+            updated: Some(now_ms()),
+            messages: Some(msgs),
+            workspace: Some(cfg.workspace.clone()),
+            ..Chat::default()
+        });
+    };
+    let fail = |ev: &Tagged, repaint: &Repaint, msg: String| {
+        emit(ev, repaint, Ev::Error(msg));
+        emit(ev, repaint, Ev::TurnDone { stats: None });
+    };
+
+    let (mut cfg, client) = match gate(&cfg0) {
+        Ok(x) => x,
+        Err(e) => {
+            persist_user(&cfg0, vec![user_json]);
+            fail(ev, repaint, e);
+            return;
+        }
+    };
+
+    let mut prepared: Prepared = match agent::prepare(
+        &cfg,
+        &prompt,
+        PrepareOpts {
+            headless: false,
+            chat_id: Some(chat_id.clone()),
+            skill: skill.as_ref().map(|(n, _)| n.clone()),
+        },
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            persist_user(&cfg, vec![user_json]);
+            fail(ev, repaint, e);
+            return;
+        }
+    };
+    if let Some(reason) = &prepared.blocked {
+        persist_user(&cfg, vec![user_json]);
+        fail(
+            ev,
+            repaint,
+            format!("Blocked by UserPromptSubmit hook: {reason}"),
+        );
+        return;
+    }
+    if let Some((name, body)) = &skill {
+        prepared
+            .system
+            .push_str(&format!("\n\n# Skill: {name}\n{body}"));
+    }
+    let base_system = prepared.system.clone();
+
+    // Events: forward to the UI, remember tool parts for the transcript.
+    let acc: Arc<Mutex<TurnAcc>> = Arc::new(Mutex::new(TurnAcc::default()));
+    let sink_acc = Arc::clone(&acc);
+    let ev2 = ev.clone();
+    let rp2 = Arc::clone(repaint);
+    prepared.events = Some(Arc::new(move |e: Event| match e {
+        Event::ToolStart { id, name, input } => {
+            sink_acc
+                .lock()
+                .unwrap_or_else(|x| x.into_inner())
+                .inputs
+                .insert(id.clone(), input.clone());
+            emit(&ev2, &rp2, Ev::ToolStart { id, name, input });
+        }
+        Event::ToolEnd {
+            id,
+            name,
+            output,
+            ok,
+        } => {
+            let input = {
+                let mut a = sink_acc.lock().unwrap_or_else(|x| x.into_inner());
+                a.inputs.remove(&id).unwrap_or_default()
+            };
+            sink_acc
+                .lock()
+                .unwrap_or_else(|x| x.into_inner())
+                .parts
+                .push(tool_part(&id, &name, &input, &output, ok));
+            emit(
+                &ev2,
+                &rp2,
+                Ev::ToolEnd {
+                    id,
+                    name,
+                    output,
+                    ok,
+                },
+            );
+        }
+        Event::Usage { input, output } => {
+            let mut a = sink_acc.lock().unwrap_or_else(|x| x.into_inner());
+            a.usage = (a.usage.0 + input, a.usage.1 + output);
+            a.first_input.get_or_insert(input);
+            a.last = Some((input, output));
+            emit(&ev2, &rp2, Ev::Usage { input, output });
+        }
+    }));
+
+    // Approval: one oneshot per ask; the UI answers or drops it (deny).
+    let approval: ApprovalCb = {
+        let ev = ev.clone();
+        let rp = Arc::clone(repaint);
+        Arc::new(move |call| {
+            let ev = ev.clone();
+            let rp = Arc::clone(&rp);
+            Box::pin(async move {
+                let (tx, rx) = oneshot::channel();
+                emit(
+                    &ev,
+                    &rp,
+                    Ev::Approval {
+                        id: call.id.clone(),
+                        tool: call.name.clone(),
+                        pretty_input: pretty_input(&call.name, &call.arguments),
+                        reply: tx,
+                    },
+                );
+                match rx.await {
+                    Ok(Decision::Run) => Decision::Run,
+                    Ok(d) => d,
+                    // Dropped (turn cancelled / card gone) = deny.
+                    Err(_) => Decision::Denied("Approval dismissed".to_string()),
+                }
+            })
+        })
+    };
+
+    let tool_count = tools::tool_defs().len() + prepared.dynamic.len();
+
+    // Overflow retry (route.ts): shrink the learned window, re-fit, once.
+    let mut attempt = 0u8;
+    loop {
+        let mut sink = memory::StoreSink::new(&cfg);
+        let fit = context::fit_context(
+            FitOpts {
+                chat_id: Some(&chat_id),
+                messages: entries.clone(),
+                cfg: &cfg,
+                system: &prepared.system,
+                memories: "",
+                tool_count,
+                force: false,
+            },
+            &context::summarizer_for(client.clone()),
+            &mut sink,
+        )
+        .await;
+        let context::Fit {
+            messages: prior,
+            summary,
+            stats,
+            estimate_no_overhead,
+        } = fit;
+        prepared.system = match &summary {
+            Some(s) => format!(
+                "{base_system}\n\n# Earlier conversation (summary; older messages were compacted)\n{s}"
+            ),
+            None => base_system.clone(),
+        };
+        prepared.prior = prior;
+        // The turn's own user prompt travels through `run_turn`, not prior.
+        if let Some(Msg::User { content }) = prepared.prior.last() {
+            if *content == prompt {
+                prepared.prior.pop();
+            }
+        }
+
+        let result = {
+            let ev = ev.clone();
+            let rp = Arc::clone(repaint);
+            agent::run_turn(
+                &client,
+                &prepared,
+                &prompt,
+                cfg.effort,
+                &approval,
+                &mut |t: &str| emit(&ev, &rp, Ev::TextDelta(t.to_string())),
+            )
+            .await
+        };
+
+        match result {
+            Ok(turn) => {
+                let (usage, first_input, last, parts) = {
+                    let a = acc.lock().unwrap_or_else(|x| x.into_inner());
+                    (a.usage, a.first_input, a.last, a.parts.clone())
+                };
+                let mut msgs = chat.messages.clone().unwrap_or_default();
+                msgs.push(user_json.clone());
+                if !turn.text.is_empty() || !parts.is_empty() {
+                    msgs.push(assistant_value(&new_id(), &turn.text, &parts));
+                }
+                let _ = history::save_chat(&Chat {
+                    id: chat_id.clone(),
+                    title: chat.title.clone().or_else(|| Some(title_from(&prompt))),
+                    updated: Some(now_ms()),
+                    messages: Some(msgs),
+                    workspace: Some(cfg.workspace.clone()),
+                    ..Chat::default()
+                });
+                let _ = history::add_usage(&chat_id, usage.0, usage.1);
+                context::learn_overhead(Some(&chat_id), first_input, estimate_no_overhead);
+
+                // The meter: the provider's real step-1 input + this turn's
+                // output (route.ts messageMetadata finish).
+                let mut stats = stats;
+                if let Some((input, _)) = last {
+                    stats.parts.messages += usage.1;
+                    stats.used = input + usage.1;
+                    stats.real = Some(true);
+                }
+                emit(ev, repaint, Ev::TurnDone { stats: Some(stats) });
+                return;
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                match logic::overflow_action(&msg, attempt) {
+                    OverflowAction::Retry => {
+                        attempt += 1;
+                        emit(
+                            ev,
+                            repaint,
+                            Ev::Note("Context overflow: shrinking the window and compacting, then retrying once…".into()),
+                        );
+                        let _ = context::shrink_window(&cfg);
+                        match config::load() {
+                            Ok(fresh) => cfg = fresh,
+                            Err(_) => break,
+                        }
+                        continue;
+                    }
+                    OverflowAction::Fail(user_msg) => {
+                        persist_user(&cfg, vec![user_json]);
+                        emit(ev, repaint, Ev::Error(user_msg));
+                        emit(ev, repaint, Ev::TurnDone { stats: None });
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    persist_user(&cfg, vec![user_json]);
+    fail(ev, repaint, "Config could not be reloaded.".into());
+}
+
+async fn run_compact(chat_id: String, ev: &Tagged, repaint: &Repaint) {
+    let cfg0 = match config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            emit(ev, repaint, Ev::Error(format!("config: {e}")));
+            return;
+        }
+    };
+    let (cfg, client) = match gate(&cfg0) {
+        Ok(x) => x,
+        Err(e) => {
+            emit(ev, repaint, Ev::Error(e));
+            return;
+        }
+    };
+    let chat = history::load_chat(&chat_id).unwrap_or_default();
+    let entries = entries_from_history(chat.messages.as_deref().unwrap_or(&[]));
+    let prepared = match agent::prepare(
+        &cfg,
+        "",
+        PrepareOpts {
+            headless: false,
+            chat_id: Some(chat_id.clone()),
+            skill: None,
+        },
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            emit(ev, repaint, Ev::Error(e));
+            return;
+        }
+    };
+    let tool_count = tools::tool_defs().len() + prepared.dynamic.len();
+    let mut sink = memory::StoreSink::new(&cfg);
+    let fit = context::fit_context(
+        FitOpts {
+            chat_id: Some(&chat_id),
+            messages: entries,
+            cfg: &cfg,
+            system: &prepared.system,
+            memories: "",
+            tool_count,
+            force: true,
+        },
+        &context::summarizer_for(client),
+        &mut sink,
+    )
+    .await;
+    if fit.stats.compacted_now == 0 {
+        emit(ev, repaint, Ev::Note("Nothing to compact yet.".into()));
+    } else {
+        emit(
+            ev,
+            repaint,
+            Ev::Note(format!(
+                "Context compacted: {} older messages summarized. The full transcript is still here.",
+                fit.stats.compacted_now
+            )),
+        );
+    }
+    emit(ev, repaint, Ev::Compacted { stats: fit.stats });
+}
+
+/// Port of `app/api/models/route.ts`: the catalog for every provider with
+/// a key (or a local server that answers), window per model resolved.
+async fn fetch_models() -> Vec<ModelGroup> {
+    let cfg = match config::load() {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let http = reqwest::Client::new();
+    let mut out = Vec::new();
+    for p in config::all_providers(&cfg) {
+        let keys: Vec<String> = cfg
+            .keys
+            .get(&p.id)
+            .map(|ks| ks.iter().filter(|k| !k.is_empty()).cloned().collect())
+            .unwrap_or_default();
+        if keys.is_empty() && p.local != Some(true) {
+            continue;
+        }
+        let url = format!("{}/models", p.base_url.trim_end_matches('/'));
+        let mut req = http.get(&url).timeout(std::time::Duration::from_secs(8));
+        if !keys.is_empty() && p.local != Some(true) {
+            req = req.header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", keys[0]),
+            );
+        }
+        let group = match req.send().await {
+            Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+                Ok(data) => {
+                    let mut models: Vec<ModelInfo> = data
+                        .get("data")
+                        .and_then(Value::as_array)
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(|m| {
+                                    let raw = m.get("id").and_then(Value::as_str)?;
+                                    let id =
+                                        format!("{}/{}", p.id, raw.trim_start_matches("models/"));
+                                    let reported = m
+                                        .get("context_length")
+                                        .or_else(|| m.get("context_window"))
+                                        .or_else(|| m.get("max_input_tokens"))
+                                        .or_else(|| {
+                                            m.get("top_provider")
+                                                .and_then(|t| t.get("context_length"))
+                                        })
+                                        .and_then(Value::as_u64);
+                                    Some(ModelInfo {
+                                        context_window: config::resolve_window(reported, &id),
+                                        id,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    models.sort_by(|a, b| a.id.cmp(&b.id));
+                    ModelGroup {
+                        name: p.name.clone(),
+                        models,
+                        error: None,
+                    }
+                }
+                Err(e) => ModelGroup {
+                    name: p.name.clone(),
+                    models: vec![],
+                    error: Some(e.to_string()),
+                },
+            },
+            Ok(r) => ModelGroup {
+                name: p.name.clone(),
+                models: vec![],
+                error: Some(format!("HTTP {}", r.status())),
+            },
+            Err(e) => ModelGroup {
+                name: p.name.clone(),
+                models: vec![],
+                error: Some(e.to_string()),
+            },
+        };
+        // A local server that isn't running is simply not offered.
+        if group.error.is_some() && keys.is_empty() {
+            continue;
+        }
+        out.push(group);
+    }
+    out
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
