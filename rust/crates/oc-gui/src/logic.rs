@@ -1,0 +1,775 @@
+//! Pure GUI logic — no egui, no engine: queueing (#68), history recall
+//! (#50), the slash menu, the overflow-retry decision (route.ts), and the
+//! `chats/*.json` UIMessage transcript ⇄ model-message conversion. Every
+//! rule here is unit-tested headlessly.
+
+use oc_core::commands::Command;
+use oc_core::context::{self, Entry};
+use oc_core::provider::{Msg, ToolCall};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+
+/// #68: queued messages kept while a turn is busy; the oldest drops first.
+pub const QUEUE_CAP: usize = 5;
+/// Sent-message recall source, capped like the TS localStorage history.
+pub const HISTORY_CAP: usize = 50;
+/// route.ts `OVERFLOW_MSG`: what the user sees after a failed overflow retry.
+pub const OVERFLOW_MSG: &str = "This request exceeded the model's context window. Run /compact to summarize older messages, then resend.";
+
+// ---------------------------------------------------------------- queue (#68)
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueueItem {
+    pub text: String,
+    pub files: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct Queue {
+    items: VecDeque<QueueItem>,
+}
+
+impl Queue {
+    /// Returns true when the queue was full and the oldest item was dropped.
+    pub fn push(&mut self, item: QueueItem) -> bool {
+        let dropped = self.items.len() >= QUEUE_CAP;
+        if dropped {
+            self.items.pop_front();
+        }
+        self.items.push_back(item);
+        dropped
+    }
+
+    pub fn pop(&mut self) -> Option<QueueItem> {
+        self.items.pop_front()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/// #68 drain rule (port of the TS effect): on each busy→idle transition send
+/// exactly one queued message; keep draining while the last deliver was a
+/// local slash command (it never flipped `busy`).
+pub fn should_drain(busy: bool, became_idle: bool, queued: usize, last_local: bool) -> bool {
+    !busy && queued > 0 && (became_idle || last_local)
+}
+
+// ------------------------------------------------------- history recall (#50)
+
+/// Where the ↑/↓ recall cursor points: `None` = not walking history yet.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Recall {
+    pub index: Option<usize>,
+    pub draft: String,
+}
+
+/// Shell-style recall: ↑ walks sent messages back, ↓ forward, and past the
+/// newest restores the draft. `at_edge` gates on the caret being on the
+/// first/last line (the caller only offers single-line text for now).
+/// Returns the new state plus the text to put in the composer, or None to
+/// leave the input alone.
+pub fn recall(
+    history: &[String],
+    state: Recall,
+    up: bool,
+    value: &str,
+    at_edge: bool,
+) -> Option<(Recall, String)> {
+    if !at_edge || history.is_empty() {
+        return None;
+    }
+    let cur = state.index.map(|i| i as i64).unwrap_or(-1);
+    let next = if up {
+        if cur < 0 {
+            history.len() as i64 - 1
+        } else {
+            cur - 1
+        }
+    } else {
+        if cur < 0 {
+            return None; // ↓ with no recall active does nothing
+        }
+        cur + 1
+    };
+    if next < 0 {
+        return None;
+    }
+    if next as usize >= history.len() {
+        // Past the newest: back to a fresh cursor with the saved draft.
+        return Some((Recall::default(), state.draft));
+    }
+    let draft = if state.index.is_none() {
+        value.to_string()
+    } else {
+        state.draft
+    };
+    Some((
+        Recall {
+            index: Some(next as usize),
+            draft,
+        },
+        history[next as usize].clone(),
+    ))
+}
+
+// ------------------------------------------------------------- slash menu
+
+/// The menu while the composer holds `/word` with no space yet (TS
+/// `slashQuery`): prefix matches on the name, or on the part after `:`.
+pub fn slash_matches(input: &str, cmds: &[Command]) -> Vec<usize> {
+    if !input.starts_with('/') || input.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let q = &input[1..];
+    cmds.iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.name.starts_with(q) || c.name.split(':').nth(1).is_some_and(|s| s.starts_with(q))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// What Enter/Tab on the highlighted row does: replace the composer with the
+/// command name (plus its arg hint), or None when the input already is just
+/// `/name` — then Enter submits instead (TS behavior).
+pub fn slash_insert(input: &str, cmd: &Command) -> Option<String> {
+    let insert = format!(
+        "/{}{}",
+        cmd.name,
+        cmd.args
+            .as_ref()
+            .map(|a| format!(" {a}"))
+            .unwrap_or_default()
+    );
+    (input.trim_end() != format!("/{}", cmd.name)).then_some(insert)
+}
+
+// ------------------------------------------------------- overflow (#48/#13)
+
+#[derive(Debug, PartialEq)]
+pub enum OverflowAction {
+    /// Shrink the learned window, force-compact, run the turn once more.
+    Retry,
+    /// Show this message in the error banner.
+    Fail(String),
+}
+
+/// route.ts's retry loop as a pure function: an overflow on the first
+/// attempt retries (the caller shrinks + compacts first); anything else —
+/// or a second overflow — fails, with the user-facing copy rewritten.
+pub fn overflow_action(err: &str, attempt: u8) -> OverflowAction {
+    if context::is_overflow(err) {
+        if attempt == 0 {
+            OverflowAction::Retry
+        } else {
+            OverflowAction::Fail(OVERFLOW_MSG.to_string())
+        }
+    } else {
+        OverflowAction::Fail(err.to_string())
+    }
+}
+
+// ----------------------------------------------------------- transcript
+
+/// A new chat/conversation id, `history::file`-safe (`[A-Za-z0-9_-]+`).
+pub fn new_id() -> String {
+    use rand::Rng;
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let r: u64 = rand::thread_rng().gen();
+    format!("{ms:x}-{r:016x}")
+}
+
+pub fn title_from(text: &str) -> String {
+    let t = text.trim();
+    if t.chars().count() <= 60 {
+        t.to_string()
+    } else {
+        t.chars().take(60).collect()
+    }
+}
+
+/// TS `deliver`: non-data attachments ride along as `@path` references the
+/// model resolves with read_file.
+pub fn with_refs(text: &str, files: &[String]) -> String {
+    if files.is_empty() {
+        return text.to_string();
+    }
+    let refs = files
+        .iter()
+        .map(|f| format!("@{f}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        refs
+    } else if text.ends_with(' ') {
+        format!("{text}{refs}")
+    } else {
+        format!("{text} {refs}")
+    }
+}
+
+pub fn user_value(id: &str, text: &str) -> Value {
+    json!({ "id": id, "role": "user", "parts": [{ "type": "text", "text": text }] })
+}
+
+/// One assistant UIMessage: text part first, then the tool parts collected
+/// from the turn's `Event::ToolEnd`s (AI SDK shape, state included).
+pub fn assistant_value(id: &str, text: &str, tools: &[Value]) -> Value {
+    let mut parts = Vec::new();
+    if !text.is_empty() {
+        parts.push(json!({ "type": "text", "text": text }));
+    }
+    parts.extend(tools.iter().cloned());
+    json!({ "id": id, "role": "assistant", "parts": parts })
+}
+
+/// A `tool-<name>` part in the state the TS transcript uses, so both
+/// engines can read the same chat file.
+pub fn tool_part(call_id: &str, name: &str, input: &str, output: &str, ok: bool) -> Value {
+    let parsed = serde_json::from_str::<Value>(input).unwrap_or(Value::Null);
+    json!({
+        "type": format!("tool-{name}"),
+        "toolCallId": call_id,
+        "state": if ok { "output-available" } else { "output-denied" },
+        "input": parsed,
+        "output": output,
+    })
+}
+
+/// `convertToModelMessages` port: UIMessage values → the OpenAI wire
+/// messages a turn sends. An assistant message becomes one `Assistant`
+/// (text + tool_calls) followed by its `Tool` results; unknown part types
+/// are skipped (reasoning, files — attachments already ride in the text).
+pub fn to_model_msgs(values: &[Value]) -> Vec<Msg> {
+    let mut out = Vec::new();
+    for m in values {
+        let Some(parts) = m.get("parts").and_then(Value::as_array) else {
+            continue;
+        };
+        match m.get("role").and_then(Value::as_str) {
+            Some("user") => {
+                let text = text_of(parts);
+                if !text.is_empty() {
+                    out.push(Msg::User { content: text });
+                }
+            }
+            Some("assistant") => {
+                let text = text_of(parts);
+                let mut calls: Vec<ToolCall> = Vec::new();
+                let mut results: Vec<Msg> = Vec::new();
+                for p in parts {
+                    let Some(ty) = p.get("type").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(name) = ty.strip_prefix("tool-") else {
+                        continue;
+                    };
+                    let (Some(call_id), Some(input)) =
+                        (p.get("toolCallId").and_then(Value::as_str), p.get("input"))
+                    else {
+                        continue;
+                    };
+                    let output = match p.get("output") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(v) if !v.is_null() => v.to_string(),
+                        _ => "Denied".to_string(),
+                    };
+                    calls.push(ToolCall {
+                        id: call_id.to_string(),
+                        name: name.to_string(),
+                        arguments: serde_json::to_string(input).unwrap_or_else(|_| "{}".into()),
+                    });
+                    results.push(Msg::Tool {
+                        tool_call_id: call_id.to_string(),
+                        content: output,
+                    });
+                }
+                if !text.is_empty() || !calls.is_empty() {
+                    out.push(Msg::Assistant {
+                        content: (!text.is_empty()).then_some(text),
+                        tool_calls: calls,
+                    });
+                }
+                out.extend(results);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn text_of(parts: &[Value]) -> String {
+    parts
+        .iter()
+        .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+/// History → `fit_context` entries. One UIMessage may expand to several
+/// wire messages; sub-messages get `id#k` so `summary_up_to` still points
+/// at a stable entry after a reload.
+pub fn entries_from_history(values: &[Value]) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for v in values {
+        let base = v
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(new_id);
+        for (i, m) in to_model_msgs(std::slice::from_ref(v))
+            .into_iter()
+            .enumerate()
+        {
+            let id = if i == 0 {
+                base.clone()
+            } else {
+                format!("{base}#{i}")
+            };
+            out.push(Entry::new(id, m));
+        }
+    }
+    out
+}
+
+/// The approval card's pretty input (route/TS: bash shows its command).
+pub fn pretty_input(name: &str, args: &str) -> String {
+    let parsed = serde_json::from_str::<Value>(args).ok();
+    if name == "bash" {
+        if let Some(cmd) = parsed
+            .as_ref()
+            .and_then(|v| v.get("command"))
+            .and_then(Value::as_str)
+        {
+            return cmd.to_string();
+        }
+    }
+    match parsed {
+        Some(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| args.to_string()),
+        None => args.to_string(),
+    }
+}
+
+// ----------------------------------------------------------- display model
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToolUi {
+    Running,
+    Done,
+    Denied,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Block {
+    Text(String),
+    Tool {
+        call_id: String,
+        name: String,
+        /// Raw argument JSON (pretty-printed on expand).
+        input: String,
+        state: ToolUi,
+        output: String,
+    },
+}
+
+/// One rendered chat message: role plus ordered blocks (text/tool cards),
+/// in arrival order — what the message list paints.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiMsg {
+    pub id: String,
+    pub role: Role,
+    pub blocks: Vec<Block>,
+}
+
+/// A stored UIMessage → the display model (chat files written by either
+/// engine). Unknown part types (reasoning, files) are skipped.
+pub fn ui_from_value(v: &Value) -> Option<UiMsg> {
+    let id = v.get("id")?.as_str()?.to_string();
+    let role = match v.get("role").and_then(Value::as_str)? {
+        "user" => Role::User,
+        "assistant" => Role::Assistant,
+        _ => return None,
+    };
+    let parts = v.get("parts").and_then(Value::as_array)?;
+    let mut blocks = Vec::new();
+    for p in parts {
+        let Some(ty) = p.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        if ty == "text" {
+            blocks.push(Block::Text(
+                p.get("text").and_then(Value::as_str).unwrap_or("").into(),
+            ));
+        } else if let Some(name) = ty.strip_prefix("tool-") {
+            let state = match p.get("state").and_then(Value::as_str) {
+                Some("output-available") => ToolUi::Done,
+                Some("output-denied") => ToolUi::Denied,
+                _ => ToolUi::Running,
+            };
+            let input = match p.get("input") {
+                Some(v) if !v.is_null() => serde_json::to_string(v).unwrap_or_default(),
+                _ => "{}".to_string(),
+            };
+            let output = match p.get("output") {
+                Some(Value::String(s)) => s.clone(),
+                Some(v) if !v.is_null() => v.to_string(),
+                _ => String::new(),
+            };
+            blocks.push(Block::Tool {
+                call_id: p
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .into(),
+                name: name.into(),
+                input,
+                state,
+                output,
+            });
+        }
+    }
+    Some(UiMsg { id, role, blocks })
+}
+
+/// `shortModel`: the id after the provider prefix.
+pub fn short_model(m: &str) -> &str {
+    match m.split_once('/') {
+        Some((_, rest)) => rest,
+        None => m,
+    }
+}
+
+/// `tok()` for context windows: 1.2M / 128k / 8k.
+pub fn tok(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{}k", (n + 500) / 1_000)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Last path segment of the workspace (the sidebar's folder name).
+pub fn folder_name(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+}
+
+/// Sidebar timestamp: relative for recent chats, date otherwise.
+pub fn rel_time(updated: Option<i64>) -> String {
+    let Some(ms) = updated else {
+        return String::new();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let mins = (now - ms).max(0) / 60_000;
+    match mins {
+        0 => "just now".to_string(),
+        1..=59 => format!("{mins}m ago"),
+        60..=1439 => format!("{}h ago", mins / 60),
+        _ => format!("{}d ago", mins / 1440),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oc_core::commands::builtin_commands;
+
+    // ---- queue (#68) ----
+    #[test]
+    fn queue_caps_at_five_dropping_oldest() {
+        let mut q = Queue::default();
+        let mut dropped = Vec::new();
+        for i in 0..7 {
+            let d = q.push(QueueItem {
+                text: format!("m{i}"),
+                files: vec![],
+            });
+            if d {
+                dropped.push(i);
+            }
+        }
+        assert_eq!(q.len(), QUEUE_CAP);
+        assert_eq!(dropped, vec![5, 6], "full at the 6th and 7th push");
+        assert_eq!(q.pop().map(|i| i.text), Some("m2".into()));
+        assert_eq!(q.len(), 4);
+    }
+
+    #[test]
+    fn drain_sends_one_on_idle_and_keeps_draining_local_commands() {
+        // busy → idle with a queued message: drain exactly once.
+        assert!(should_drain(false, true, 2, false));
+        // still idle, last deliver was a turn: stop (the turn owns the loop).
+        assert!(!should_drain(false, false, 2, false));
+        // last deliver was a local slash command: keep draining.
+        assert!(should_drain(false, false, 1, true));
+        // busy or empty: never.
+        assert!(!should_drain(true, true, 3, true));
+        assert!(!should_drain(false, true, 0, true));
+    }
+
+    // ---- recall (#50) ----
+    fn h(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn recall_walks_back_then_forward_and_restores_draft() {
+        let history = h(&["one", "two", "three"]);
+        // ↑ from fresh: newest first, draft captured.
+        let (s, text) = recall(&history, Recall::default(), true, "draft", true).unwrap();
+        assert_eq!((s.index, text.as_str()), (Some(2), "three"));
+        // ↑ ↑ older.
+        let (s, text) = recall(&history, s, true, "ignored", true).unwrap();
+        assert_eq!((s.index, text.as_str()), (Some(1), "two"));
+        // ↓ forward.
+        let (s, text) = recall(&history, s, false, "ignored", true).unwrap();
+        assert_eq!((s.index, text.as_str()), (Some(2), "three"));
+        // ↓ past the newest: draft comes back, cursor resets.
+        let (s, text) = recall(&history, s, false, "ignored", true).unwrap();
+        assert_eq!((s.index, text.as_str()), (None, "draft"));
+        // ↑ works again after the reset.
+        let (_, text) = recall(&history, s, true, "x", true).unwrap();
+        assert_eq!(text, "three");
+    }
+
+    #[test]
+    fn recall_guards() {
+        let history = h(&["only"]);
+        // ↑ past the oldest: no change.
+        assert!(recall(
+            &history,
+            Recall {
+                index: Some(0),
+                draft: String::new()
+            },
+            true,
+            "v",
+            true
+        )
+        .is_none());
+        // ↓ with no active cursor: no change.
+        assert!(recall(&history, Recall::default(), false, "v", true).is_none());
+        // Caret not at the edge: no change.
+        assert!(recall(&history, Recall::default(), true, "v", false).is_none());
+        // Empty history: no change.
+        assert!(recall(&[], Recall::default(), true, "v", true).is_none());
+    }
+
+    // ---- slash menu ----
+    #[test]
+    fn slash_menu_filters_by_prefix_and_colon_suffix() {
+        let cmds = builtin_commands();
+        // Typing "/" offers everything (TS: slashQuery = "").
+        assert_eq!(slash_matches("/", &cmds).len(), cmds.len());
+        // Prefix narrows; a word after a space ends the menu.
+        let co = slash_matches("/co", &cmds);
+        let names: Vec<&str> = co.iter().map(|&i| cmds[i].name.as_str()).collect();
+        assert_eq!(names, vec!["compact", "context", "cost"]);
+        assert!(slash_matches("/compact now", &cmds).is_empty());
+        assert!(slash_matches("hello", &cmds).is_empty());
+        assert!(slash_matches("/nope", &cmds).is_empty());
+        // Colon names match after the colon (agent:review style).
+        let mut with_colon = builtin_commands();
+        with_colon.push(Command {
+            name: "agent:review".into(),
+            args: None,
+            desc: "d".into(),
+            skill: false,
+            source: None,
+        });
+        let hit = slash_matches("/rev", &with_colon);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(with_colon[hit[0]].name, "agent:review");
+    }
+
+    #[test]
+    fn slash_insert_replaces_partial_input_but_not_bare_name() {
+        let cmds = builtin_commands();
+        let rename = cmds.iter().find(|c| c.name == "rename").unwrap();
+        assert_eq!(
+            slash_insert("/ren", rename).as_deref(),
+            Some("/rename <title>")
+        );
+        // Enter on the exact name submits instead of re-inserting.
+        assert_eq!(slash_insert("/rename", rename), None);
+        let compact = cmds.iter().find(|c| c.name == "compact").unwrap();
+        assert_eq!(slash_insert("/compact", compact), None);
+    }
+
+    // ---- overflow retry ----
+    #[test]
+    fn overflow_retries_once_then_fails_with_user_copy() {
+        let overflow = "This model's maximum context length is 8192 tokens";
+        assert_eq!(overflow_action(overflow, 0), OverflowAction::Retry);
+        assert_eq!(
+            overflow_action(overflow, 1),
+            OverflowAction::Fail(OVERFLOW_MSG.into())
+        );
+        assert_eq!(
+            overflow_action("rate limit exceeded", 0),
+            OverflowAction::Fail("rate limit exceeded".into())
+        );
+    }
+
+    // ---- transcript ----
+    #[test]
+    fn model_msgs_roundtrip_user_assistant_tools() {
+        let user = user_value("u1", "hi");
+        let tools = vec![tool_part(
+            "c1",
+            "bash",
+            r#"{"command":"ls"}"#,
+            "file.txt",
+            true,
+        )];
+        let asst = assistant_value("a1", "done", &tools);
+        let msgs = to_model_msgs(&[user, asst]);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(
+            msgs[0],
+            Msg::User {
+                content: "hi".into()
+            }
+        );
+        match &msgs[1] {
+            Msg::Assistant {
+                content,
+                tool_calls,
+            } => {
+                assert_eq!(content.as_deref(), Some("done"));
+                assert_eq!(tool_calls.len(), 1);
+                assert_eq!(tool_calls[0].name, "bash");
+                let args: Value = serde_json::from_str(&tool_calls[0].arguments).unwrap();
+                assert_eq!(args["command"], "ls");
+            }
+            other => panic!("expected assistant, got {other:?}"),
+        }
+        assert_eq!(
+            msgs[2],
+            Msg::Tool {
+                tool_call_id: "c1".into(),
+                content: "file.txt".into()
+            }
+        );
+    }
+
+    #[test]
+    fn entries_keep_stable_ids_for_summary_up_to() {
+        let asst = assistant_value(
+            "a1",
+            "",
+            &[
+                tool_part("c1", "bash", "{}", "x", true),
+                tool_part("c2", "bash", "{}", "y", true),
+            ],
+        );
+        let entries = entries_from_history(&[user_value("u1", "go"), asst.clone()]);
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["u1", "a1", "a1#1", "a1#2"]);
+        // The sub-id scheme is deterministic across reloads.
+        assert_eq!(entries_from_history(&[asst])[1].id, "a1#1");
+    }
+
+    #[test]
+    fn display_model_reads_stored_messages() {
+        let user = user_value("u1", "hi");
+        let asst = assistant_value(
+            "a1",
+            "done",
+            &[
+                tool_part("c1", "bash", r#"{"command":"ls"}"#, "file.txt", true),
+                tool_part("c2", "write_file", "{}", "User denied the tool call", false),
+            ],
+        );
+        let u = ui_from_value(&user).unwrap();
+        assert_eq!(u.role, Role::User);
+        assert_eq!(u.blocks, vec![Block::Text("hi".into())]);
+        let a = ui_from_value(&asst).unwrap();
+        assert_eq!(a.blocks.len(), 3);
+        assert_eq!(a.blocks[0], Block::Text("done".into()));
+        match &a.blocks[1] {
+            Block::Tool {
+                name,
+                state,
+                output,
+                ..
+            } => {
+                assert_eq!(name, "bash");
+                assert_eq!(*state, ToolUi::Done);
+                assert_eq!(output, "file.txt");
+            }
+            other => panic!("expected tool block, got {other:?}"),
+        }
+        assert!(matches!(
+            &a.blocks[2],
+            Block::Tool {
+                state: ToolUi::Denied,
+                ..
+            }
+        ));
+        // Reasoning/file parts and unknown roles are skipped, not fatal.
+        let weird = json!({"id":"x","role":"assistant","parts":[{"type":"reasoning","text":"hmm"},{"type":"file","url":"u"}]});
+        let w = ui_from_value(&weird).unwrap();
+        assert!(w.blocks.is_empty());
+        assert!(ui_from_value(&json!({"id":"x","role":"tool","parts":[]})).is_none());
+    }
+
+    #[test]
+    fn with_refs_appends_at_paths() {
+        assert_eq!(with_refs("look", &[]), "look");
+        assert_eq!(with_refs("look", &["a.txt".into()]), "look @a.txt");
+        assert_eq!(with_refs("look ", &["a.txt".into()]), "look @a.txt");
+        assert_eq!(
+            with_refs("", &["a.txt".into(), "b.txt".into()]),
+            "@a.txt @b.txt"
+        );
+    }
+
+    #[test]
+    fn pretty_input_shows_bash_command() {
+        assert_eq!(
+            pretty_input("bash", r#"{"command":"npm test","timeout":1}"#),
+            "npm test"
+        );
+        let p = pretty_input("write_file", r#"{"path":"a.txt"}"#);
+        assert!(p.contains("\"path\": \"a.txt\""), "{p}");
+        assert_eq!(pretty_input("bash", "not json"), "not json");
+    }
+
+    #[test]
+    fn display_helpers() {
+        assert_eq!(short_model("open_router/x/y"), "x/y");
+        assert_eq!(short_model("local"), "local");
+        assert_eq!(tok(1_048_576), "1.0M");
+        assert_eq!(tok(128_000), "128k");
+        assert_eq!(tok(8000), "8k");
+        assert_eq!(folder_name("C:\\Users\\me\\proj\\"), "proj");
+        assert_eq!(folder_name("/a/b"), "b");
+        assert_eq!(title_from("  hello world  "), "hello world");
+        let long: String = "x".repeat(80);
+        assert_eq!(title_from(&long).chars().count(), 60);
+    }
+}

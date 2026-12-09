@@ -5,3 +5,12 @@ edition.workspace = true
 
 [dependencies]
 eframe.workspace = true
+# Markdown rendering + native dialogs: egui_commonmark tracks egui (0.38 here).
+egui_commonmark = "0.27"
+rfd = "0.18"
+oc-core = { path = "../oc-core" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+rand.workspace = true
