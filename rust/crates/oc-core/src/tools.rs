@@ -132,7 +132,17 @@ fn list_files(dir: &str, filter: Option<&str>) -> Result<String, String> {
     }
 }
 
-fn read_file(path: &str) -> Result<String, String> {
+/// A whole number argument; some models send it as text.
+fn int(input: &Value, key: &str) -> Option<usize> {
+    let v = input.get(key)?;
+    v.as_u64()
+        .map(|n| n as usize)
+        .or_else(|| v.as_str()?.trim().parse().ok())
+}
+
+/// A whole file when it fits, else as many whole lines as do, ending with how
+/// to read on. `offset` is the 1-based first line.
+fn read_file(path: &str, offset: Option<usize>, limit: Option<usize>) -> Result<String, String> {
     let f = jail::jail(path).map_err(|e| e.to_string())?;
     let bytes = std::fs::read(&f).map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&bytes);
@@ -141,7 +151,55 @@ fn read_file(path: &str) -> Result<String, String> {
     } else {
         text.into_owned()
     };
-    Ok(clip(&out, CLIP))
+    Ok(section(&out, offset.unwrap_or(1).max(1), limit))
+}
+
+fn section(text: &str, first: usize, limit: Option<usize>) -> String {
+    if first == 1 && limit.is_none() && text.chars().count() <= CLIP {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text
+        .strip_suffix('\n')
+        .unwrap_or(text)
+        .split('\n')
+        .collect();
+    let total = lines.len();
+    if first > total {
+        return format!("File has {total} lines.");
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    let mut last = first - 1; // the last line included, 1-based
+    for line in lines[first - 1..]
+        .iter()
+        .take(limit.unwrap_or(total).max(1))
+    {
+        let n = line.chars().count();
+        if used + n > CLIP && last >= first {
+            break;
+        }
+        if last >= first {
+            out.push('\n');
+        }
+        last += 1;
+        if n > CLIP {
+            // Only possible for the first line taken: it can't be split further.
+            out.extend(line.chars().take(CLIP));
+            out.push_str(&format!(
+                "\n…[line {last} is {n} chars; only the first {CLIP} are shown]"
+            ));
+            break;
+        }
+        out.push_str(line);
+        used += n + 1;
+    }
+    if last < total {
+        out.push_str(&format!(
+            "\n…[lines {first}-{last} of {total}; call read_file with offset={} to continue]",
+            last + 1
+        ));
+    }
+    out
 }
 
 fn grep(pattern: &str, dir: &str) -> Result<String, String> {
@@ -694,8 +752,15 @@ pub fn tool_defs() -> Vec<crate::provider::ToolDef> {
         },
         crate::provider::ToolDef {
             name: "read_file".into(),
-            description: "Read a text file from the workspace.".into(),
-            parameters: obj(json!({ "path": { "type": "string" } }), &["path"]),
+            description: "Read a text file from the workspace. Large files are returned in sections; use offset and limit to read more.".into(),
+            parameters: obj(
+                json!({
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer", "description": "First line to read, starting at 1" },
+                    "limit": { "type": "integer", "description": "Number of lines to read" }
+                }),
+                &["path"],
+            ),
         },
         crate::provider::ToolDef {
             name: "grep".into(),
@@ -781,7 +846,7 @@ pub async fn execute(name: &str, input: &Value) -> Result<String, String> {
             };
             list_files(dir, input.get("filter").and_then(Value::as_str))
         }
-        "read_file" => read_file(s("path")),
+        "read_file" => read_file(s("path"), int(input, "offset"), int(input, "limit")),
         "grep" => {
             let dir = if input.get("dir").and_then(Value::as_str).is_some() {
                 s("dir")
@@ -878,11 +943,11 @@ mod tests {
             write_file("sub/deep/x.txt", hello).unwrap(),
             format!("Wrote {} chars to sub/deep/x.txt", hello.chars().count())
         );
-        assert_eq!(read_file("sub/deep/x.txt").unwrap(), hello);
+        assert_eq!(read_file("sub/deep/x.txt", None, None).unwrap(), hello);
 
         // Overwrite + create parents.
         write_file("sub/deep/x.txt", "new").unwrap();
-        assert_eq!(read_file("sub/deep/x.txt").unwrap(), "new");
+        assert_eq!(read_file("sub/deep/x.txt", None, None).unwrap(), "new");
 
         // clip: 20000 chars, then the TS truncation note.
         let big = "a".repeat(CLIP + 50);
@@ -892,8 +957,8 @@ mod tests {
             format!("{}\n…[truncated 50 chars]", "a".repeat(CLIP))
         );
         assert_eq!(clip("short", CLIP), "short");
-        assert!(read_file("missing.txt").is_err());
-        assert!(read_file("../escape.txt")
+        assert!(read_file("missing.txt", None, None).is_err());
+        assert!(read_file("../escape.txt", None, None)
             .unwrap_err()
             .contains("outside workspace"));
     }
@@ -1263,5 +1328,61 @@ mod tests {
             .is_err());
         tokio::time::sleep(Duration::from_secs(4)).await;
         assert!(!dir.path().join("marker.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn read_file_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        jail::set_workspace(&dir.path().to_string_lossy());
+        let read = |input: Value| async move { execute("read_file", &input).await.unwrap() };
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+
+        write("small.txt", "a\nb\nc\nd\ne\n");
+        assert_eq!(
+            read(serde_json::json!({"path": "small.txt"})).await,
+            "a\nb\nc\nd\ne\n"
+        );
+        assert_eq!(
+            read(serde_json::json!({"path": "small.txt", "offset": 3, "limit": 2})).await,
+            "c\nd\n…[lines 3-4 of 5; call read_file with offset=5 to continue]"
+        );
+        assert_eq!(
+            read(serde_json::json!({"path": "small.txt", "offset": "5"})).await,
+            "e"
+        );
+        assert_eq!(
+            read(serde_json::json!({"path": "small.txt", "offset": 9})).await,
+            "File has 5 lines."
+        );
+
+        // Following the offsets reaches every line once.
+        let lines: Vec<String> = (1..=3000).map(|n| format!("line {n} é")).collect();
+        write("big.txt", &lines.join("\n"));
+        let (mut got, mut offset, mut calls) = (Vec::new(), 1, 0);
+        loop {
+            calls += 1;
+            assert!(calls < 20, "never ends");
+            let out = read(serde_json::json!({"path": "big.txt", "offset": offset})).await;
+            assert!(out.chars().count() < 20_200);
+            let (body, next) = match out.split_once("\n…[lines ") {
+                Some((b, note)) => {
+                    let n = note.split("offset=").nth(1).unwrap();
+                    (b.to_string(), n.split(' ').next().unwrap().parse().unwrap())
+                }
+                None => (out, 0),
+            };
+            got.extend(body.split('\n').map(String::from));
+            if next == 0 {
+                break;
+            }
+            offset = next;
+        }
+        assert_eq!(got, lines);
+
+        // One huge line is cut and said so, and the rest stays reachable.
+        write("min.js", &format!("{}\nend", "x".repeat(50_000)));
+        let out = read(serde_json::json!({"path": "min.js"})).await;
+        assert!(out.contains("[line 1 is 50000 chars; only the first 20000 are shown]"));
+        assert!(out.ends_with("offset=2 to continue]"));
     }
 }

@@ -4,6 +4,7 @@
 //! (e.g. a pin toggle) never wipes fields it omits.
 
 use crate::config::data_dir;
+use indexmap::IndexMap;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,6 +36,9 @@ pub struct Chat {
     pub summary_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overhead: Option<i64>,
+    /// Smaller windows learned from overflows in this chat, by model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_caps: Option<IndexMap<String, u64>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -136,6 +140,7 @@ pub fn save_chat(patch: &Chat) -> Result<(), String> {
         summary_up_to,
         summary_at,
         overhead,
+        window_caps,
     );
     let text = serde_json::to_string(&c).map_err(|e| e.to_string())?;
     crate::config::write_atomic(&f, text.as_bytes()).map_err(|e| e.to_string())
@@ -191,6 +196,7 @@ mod tests {
             summary_up_to: Some("a26".into()),
             summary_at: Some(999),
             overhead: Some(42),
+            window_caps: Some(IndexMap::from([("p/m".to_string(), 4000)])),
         };
         save_chat(&chat).expect("save");
         let f = dir.path().join("chats").join("persist1.json");

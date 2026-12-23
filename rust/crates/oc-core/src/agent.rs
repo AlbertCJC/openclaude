@@ -15,7 +15,7 @@
 //! no one to approve" — exactly like lib/schedule.ts's toolApproval wrapper.
 
 use crate::agents::{self, AgentDef};
-use crate::config::{window_for, Config, Effort};
+use crate::config::{effective_window, Config, Effort};
 use crate::context::{is_overflow, message_tokens, tokens, trim_all_tools, trim_step};
 use crate::hooks::{self, HookEvent, HookResult};
 use crate::jail::{unsafe_workspace, with_workspace};
@@ -299,7 +299,7 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
 
     let tool_count = tools::tool_defs().len() + dynamic.len();
     Ok(Prepared {
-        window: window_for(c, &c.model, None),
+        window: effective_window(c, &c.model),
         overhead: tokens(system.len()) + tool_count as u64 * 120,
         system,
         policy: PolicyCtx {

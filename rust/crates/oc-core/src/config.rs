@@ -15,6 +15,7 @@ use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -288,7 +289,7 @@ pub fn resolve_window(reported: Option<u64>, model: &str) -> u64 {
 }
 
 /// Tokens a model accepts (#48): per-model override, then the global default,
-/// then what the provider reported, then the built-in table, then 8k
+/// then what the provider reported, then the built-in table, then 32k
 /// (`windowFor` in lib/config.ts).
 pub fn window_for(c: &Config, model: &str, reported: Option<u64>) -> u64 {
     c.context_windows
@@ -297,6 +298,54 @@ pub fn window_for(c: &Config, model: &str, reported: Option<u64>) -> u64 {
         .copied()
         .or(c.context_window)
         .unwrap_or_else(|| resolve_window(reported, model))
+}
+
+/// `window_for` with what the provider reported for this model when its list
+/// was last fetched: what chats are sized by.
+pub fn effective_window(c: &Config, model: &str) -> u64 {
+    window_for(c, model, reported_window(model))
+}
+
+/// `model-windows.json`: `{"<provider>/<model>": tokens}`, shared with the
+/// web version. Cached, because the window is shown on every frame.
+type Reported = BTreeMap<String, u64>;
+static REPORTED: Mutex<Option<(PathBuf, Reported)>> = Mutex::new(None);
+
+fn with_reported<T>(f: impl FnOnce(&Path, &mut Reported) -> T) -> T {
+    let file = data_dir().join("model-windows.json");
+    let mut cache = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.as_ref().is_none_or(|(p, _)| *p != file) {
+        let found = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        *cache = Some((file.clone(), found));
+    }
+    let (_, map) = cache.as_mut().expect("filled above");
+    f(&file, map)
+}
+
+pub fn reported_window(model: &str) -> Option<u64> {
+    with_reported(|_, map| map.get(model).copied())
+}
+
+/// Remember the sizes a model list reported, next to those already known.
+/// Implausibly small ones are placeholders, not sizes.
+pub fn save_reported_windows(found: &Reported) -> std::io::Result<()> {
+    with_reported(|file, map| {
+        let before = map.clone();
+        map.extend(
+            found
+                .iter()
+                .filter(|(_, n)| **n >= 1000)
+                .map(|(k, n)| (k.clone(), *n)),
+        );
+        if *map == before {
+            return Ok(());
+        }
+        std::fs::create_dir_all(data_dir())?;
+        write_atomic(file, &serde_json::to_vec_pretty(map)?)
+    })
 }
 
 /// Mirror of the TS `Config` type, field for field. Unknown top-level fields
@@ -1445,5 +1494,46 @@ mod tests {
         let err = load().unwrap_err().to_string();
         assert!(err.contains("denyRules"), "{err}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
+    fn reported(pairs: &[(&str, u64)]) -> BTreeMap<String, u64> {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    /// A chat is sized by what the provider said about its model, below the
+    /// user's own settings and above the built-in table.
+    #[test]
+    fn effective_window_uses_saved_report() {
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        let c = Config::default();
+        assert_eq!(effective_window(&c, "p/new"), FALLBACK_WINDOW);
+        save_reported_windows(&reported(&[("p/new", 200_000), ("p/gpt-4o", 64_000)])).unwrap();
+        assert_eq!(effective_window(&c, "p/new"), 200_000);
+        assert_eq!(effective_window(&c, "p/gpt-4o"), 64_000);
+        // Another provider's list is merged in; nonsense sizes are not.
+        save_reported_windows(&reported(&[("q/m", 9_000), ("p/new", 0)])).unwrap();
+        assert_eq!(effective_window(&c, "q/m"), 9_000);
+        assert_eq!(effective_window(&c, "p/new"), 200_000);
+        let own = Config {
+            context_windows: Some([("p/new".to_string(), 50_000u64)].into_iter().collect()),
+            ..Config::default()
+        };
+        assert_eq!(effective_window(&own, "p/new"), 50_000);
+    }
+
+    #[test]
+    fn bad_window_file_is_ignored() {
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        std::fs::write(dir.path().join("model-windows.json"), "{nope").unwrap();
+        assert_eq!(
+            effective_window(&Config::default(), "p/new"),
+            FALLBACK_WINDOW
+        );
+        save_reported_windows(&reported(&[("p/new", 10_000)])).unwrap();
+        assert_eq!(effective_window(&Config::default(), "p/new"), 10_000);
     }
 }
