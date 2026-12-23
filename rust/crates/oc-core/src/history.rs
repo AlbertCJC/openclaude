@@ -87,6 +87,37 @@ pub fn list_chats() -> Vec<Chat> {
     out
 }
 
+/// What a list of chats shows. Reading one skips over the messages instead of
+/// loading them.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct ChatSummary {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub updated: Option<i64>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default, deserialize_with = "null_is_false")]
+    pub pinned: bool,
+}
+
+fn null_is_false<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
+}
+
+pub fn list_summaries() -> Vec<ChatSummary> {
+    let mut out: Vec<ChatSummary> = std::fs::read_dir(chats_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+        .collect();
+    out.sort_by_key(|c| std::cmp::Reverse(c.updated.unwrap_or(0)));
+    out
+}
+
 /// Whether the chat has a file, readable or not.
 pub fn chat_exists(id: &str) -> bool {
     file(id).is_ok_and(|f| f.exists())
@@ -347,5 +378,36 @@ mod tests {
             assert_eq!(c.title.as_deref(), Some("new"));
             assert_eq!(c.messages.map(|m| m.len()), Some(1));
         }
+    }
+
+    /// The sidebar's list: same chats and order, without their messages.
+    #[test]
+    fn summaries_match_list_chats() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        for (id, updated) in [("a", 1), ("b", 3), ("c", 2)] {
+            save_chat(&Chat {
+                id: id.into(),
+                title: Some(id.to_uppercase()),
+                updated: Some(updated),
+                workspace: Some("/w".into()),
+                pinned: Some(id == "a"),
+                messages: Some(vec![serde_json::json!({"id": "m", "parts": []})]),
+                ..Chat::default()
+            })
+            .unwrap();
+        }
+        std::fs::write(chats_dir().join("bad.json"), "{nope").unwrap();
+        let full: Vec<String> = list_chats().into_iter().map(|c| c.id).collect();
+        let light = list_summaries();
+        assert_eq!(
+            light.iter().map(|c| &c.id).collect::<Vec<_>>(),
+            ["b", "c", "a"]
+        );
+        assert_eq!(full, ["b", "c", "a"]);
+        assert_eq!(light[2].title.as_deref(), Some("A"));
+        assert_eq!(light[2].workspace.as_deref(), Some("/w"));
+        assert!(light[2].pinned && !light[0].pinned);
     }
 }

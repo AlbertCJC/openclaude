@@ -10,7 +10,7 @@
 
 **Spec:** The Decisions section below. This plan supersedes `docs/desktop-ui-improvement-plan.md`.
 
-**Status:** Phase 1 (Tasks 1-8) is implemented on `fix/desktop-safety`, 2026-12-23; its bugs were reproduced by failing tests first. Phases 2 and 3 (Tasks 9-15) are implemented together on `release/0.5.0`, 2026-12-24. Later phases are not started.
+**Status:** Phase 1 (Tasks 1-8) is implemented on `fix/desktop-safety`, 2026-12-23; its bugs were reproduced by failing tests first. Phases 2 and 3 (Tasks 9-15) and most of Phase 4 are implemented together on `release/0.5.0`, 2026-12-24. From Phase 4 the look, sidebar, message box, context ring, settings layout and shortcuts are done. Chats are grouped by date rather than by folder. Still open: skipping off-screen messages and listing chats in the background (Task 17), step-by-step first-run setup (Task 20), and the Ctrl+/ list with the menu shortcuts (Task 21). Phases 5 and 6 are not started.
 
 ## Phases
 

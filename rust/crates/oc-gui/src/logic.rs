@@ -5,6 +5,7 @@
 
 use oc_core::commands::Command;
 use oc_core::context::{self, Entry};
+use oc_core::history::ChatSummary;
 use oc_core::provider::{Msg, ToolCall};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -45,6 +46,14 @@ impl Queue {
 
     pub fn pop(&mut self) -> Option<QueueItem> {
         self.items.pop_front()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &QueueItem> {
+        self.items.iter()
+    }
+
+    pub fn remove(&mut self, i: usize) {
+        self.items.remove(i);
     }
 
     pub fn len(&self) -> usize {
@@ -549,6 +558,100 @@ pub fn folder_name(path: &str) -> &str {
         .unwrap_or("")
 }
 
+// ---------------------------------------------------------------- sidebar
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatGroup {
+    pub label: &'static str,
+    /// Indexes into the list that was grouped.
+    pub rows: Vec<usize>,
+}
+
+/// Newest-first chats under Pinned and date headings, filtered by the words in
+/// `query`. `midnight` is the start of today in local time.
+pub fn group_chats(chats: &[ChatSummary], query: &str, midnight: i64) -> Vec<ChatGroup> {
+    const DAY: i64 = 86_400_000;
+    let query = query.to_lowercase();
+    let mut groups = [
+        "Pinned",
+        "Today",
+        "Yesterday",
+        "Previous 7 days",
+        "Previous 30 days",
+        "Older",
+    ]
+    .map(|label| ChatGroup {
+        label,
+        rows: Vec::new(),
+    });
+    for (i, c) in chats.iter().enumerate() {
+        let title = c.title.as_deref().unwrap_or("Untitled").to_lowercase();
+        if !query.split_whitespace().all(|w| title.contains(w)) {
+            continue;
+        }
+        let at = c.updated.unwrap_or(0);
+        let g = match () {
+            _ if c.pinned => 0,
+            _ if at >= midnight => 1,
+            _ if at >= midnight - DAY => 2,
+            _ if at >= midnight - 7 * DAY => 3,
+            _ if at >= midnight - 30 * DAY => 4,
+            _ => 5,
+        };
+        groups[g].rows.push(i);
+    }
+    groups.into_iter().filter(|g| !g.rows.is_empty()).collect()
+}
+
+// ------------------------------------------------------------- chat display
+
+/// What a tool call did, in a few words; `done` is false while it hasn't.
+pub fn tool_title(name: &str, input: &str, done: bool) -> String {
+    let v: Value = serde_json::from_str(input).unwrap_or_default();
+    let arg = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .and_then(|s| s.lines().next())
+            .filter(|s| !s.is_empty())
+    };
+    let (did, will, key) = match name {
+        "read_file" => ("Read", "Read", "path"),
+        "write_file" => ("Wrote", "Write", "path"),
+        "edit_file" => ("Edited", "Edit", "path"),
+        "bash" => ("Ran", "Run", "command"),
+        "grep" => ("Searched for", "Search for", "pattern"),
+        "web_search" => ("Searched the web for", "Search the web for", "query"),
+        "web_fetch" => ("Opened", "Open", "url"),
+        "skill" => ("Used the skill", "Use the skill", "name"),
+        "list_files" => return if done { "Listed files" } else { "List files" }.into(),
+        _ => ("", "", ""),
+    };
+    let said = arg(key).map(|a| format!("{} {a}", if done { did } else { will }));
+    said.unwrap_or_else(|| {
+        name.strip_prefix("mcp__")
+            .and_then(|m| m.split_once("__"))
+            .map(|(server, tool)| format!("{server}: {tool}"))
+            .unwrap_or_else(|| name.replace('_', " "))
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MeterLevel {
+    Normal,
+    High,
+    Full,
+}
+
+/// Older messages are summarized from 75%.
+pub fn meter_level(used: u64, window: u64) -> MeterLevel {
+    match used * 100 {
+        _ if window == 0 => MeterLevel::Normal,
+        n if n >= window * 90 => MeterLevel::Full,
+        n if n >= window * 75 => MeterLevel::High,
+        _ => MeterLevel::Normal,
+    }
+}
+
 /// Sidebar timestamp: relative for recent chats, date otherwise.
 pub fn rel_time(updated: Option<i64>) -> String {
     let Some(ms) = updated else {
@@ -926,5 +1029,108 @@ mod tests {
             overflow_action(msg, 0, true),
             OverflowAction::Fail(OVERFLOW_MID_TURN_MSG.to_string())
         );
+    }
+
+    // ---- sidebar
+
+    #[test]
+    fn group_chats_matrix() {
+        let day = 86_400_000;
+        let midnight = 100 * day;
+        let chat = |id: &str, updated: i64, pinned: bool| ChatSummary {
+            id: id.into(),
+            title: Some(format!("Title {id}")),
+            updated: Some(updated),
+            workspace: None,
+            pinned,
+        };
+        let chats = [
+            chat("now", midnight + 5, false),
+            chat("eve", midnight - 1, false),
+            chat("pin", midnight - 2, true),
+            chat("week", midnight - 5 * day, false),
+            chat("old", midnight - 40 * day, false),
+        ];
+        let shape = |q: &str| -> Vec<(&str, Vec<usize>)> {
+            group_chats(&chats, q, midnight)
+                .into_iter()
+                .map(|g| (g.label, g.rows))
+                .collect()
+        };
+        assert_eq!(
+            shape(""),
+            vec![
+                ("Pinned", vec![2]),
+                ("Today", vec![0]),
+                ("Yesterday", vec![1]),
+                ("Previous 7 days", vec![3]),
+                ("Older", vec![4]),
+            ]
+        );
+        assert_eq!(shape(" TITLE old "), vec![("Older", vec![4])]);
+        assert!(shape("nothing").is_empty());
+    }
+
+    #[test]
+    fn tool_titles_say_what_happened() {
+        for (name, input, want) in [
+            ("read_file", r#"{"path":"src/a.rs"}"#, "Read src/a.rs"),
+            (
+                "write_file",
+                r#"{"path":"b.txt","content":"x"}"#,
+                "Wrote b.txt",
+            ),
+            ("edit_file", r#"{"path":"b.txt"}"#, "Edited b.txt"),
+            ("bash", r#"{"command":"npm test\nls"}"#, "Ran npm test"),
+            ("grep", r#"{"pattern":"foo"}"#, "Searched for foo"),
+            (
+                "web_search",
+                r#"{"query":"egui"}"#,
+                "Searched the web for egui",
+            ),
+            ("web_fetch", r#"{"url":"https://x"}"#, "Opened https://x"),
+            ("list_files", r#"{}"#, "Listed files"),
+            ("mcp__git__log", r#"{"n":1}"#, "git: log"),
+            ("read_file", "not json", "read file"),
+        ] {
+            assert_eq!(tool_title(name, input, true), want);
+        }
+        // Not run yet, or refused: it must not read as done.
+        for (name, input, want) in [
+            ("bash", r#"{"command":"npm test"}"#, "Run npm test"),
+            ("write_file", r#"{"path":"b.txt"}"#, "Write b.txt"),
+            ("web_fetch", r#"{"url":"https://x"}"#, "Open https://x"),
+        ] {
+            assert_eq!(tool_title(name, input, false), want);
+        }
+    }
+
+    #[test]
+    fn meter_level_edges() {
+        for (used, level) in [
+            (74, MeterLevel::Normal),
+            (75, MeterLevel::High),
+            (89, MeterLevel::High),
+            (90, MeterLevel::Full),
+            (140, MeterLevel::Full),
+        ] {
+            assert_eq!(meter_level(used, 100), level, "{used}");
+        }
+        assert_eq!(meter_level(5, 0), MeterLevel::Normal);
+    }
+
+    #[test]
+    fn a_queued_message_can_be_removed() {
+        let mut q = Queue::default();
+        for t in ["a", "b", "c"] {
+            q.push(QueueItem {
+                text: t.into(),
+                files: vec![],
+            });
+        }
+        q.remove(1);
+        q.remove(9);
+        let left: Vec<&str> = q.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(left, ["a", "c"]);
     }
 }

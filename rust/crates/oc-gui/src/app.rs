@@ -5,7 +5,7 @@
 use oc_core::commands::{self, Command};
 use oc_core::config::{self, Config, Effort, Mode};
 use oc_core::context::CtxStats;
-use oc_core::history::{self, Chat};
+use oc_core::history::{self, Chat, ChatSummary};
 use oc_core::jail;
 use oc_core::memory;
 use oc_core::policy::Decision;
@@ -27,13 +27,6 @@ pub struct PendingApproval {
     pub tool: String,
     pub pretty: String,
     pub reply: oneshot::Sender<Decision>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Pop {
-    None,
-    Model,
-    Context,
 }
 
 /// What the main area shows: the chat, or one of the P4b panels.
@@ -67,7 +60,15 @@ pub struct App {
     /// Why this chat can't run: its folder is gone or too broad.
     pub folder_problem: Option<String>,
     pub msgs: Vec<UiMsg>,
-    pub chats: Vec<Chat>,
+    pub chats: Vec<ChatSummary>,
+    pub chat_q: String,
+    /// `chats` under their headings, and the midnight that was computed with.
+    pub groups: Vec<logic::ChatGroup>,
+    pub grouped_at: i64,
+    pub sidebar_open: bool,
+    pub model_q: String,
+    /// Put the cursor in the message box on the next frame.
+    pub focus_composer: bool,
 
     pub composer: String,
     pub composer_focused: bool,
@@ -93,7 +94,6 @@ pub struct App {
     /// Smaller windows this chat learned from overflows, by model.
     window_caps: indexmap::IndexMap<String, u64>,
 
-    pub pop: Pop,
     pub renaming: Option<(String, String)>,
     pub confirm_del: Option<String>,
     pub md_caches: HashMap<String, CommonMarkCache>,
@@ -117,6 +117,8 @@ impl App {
             Ok(c) => (c, None),
             Err(e) => (Config::default(), Some(e.to_string())),
         };
+        crate::theme::install(&cc.egui_ctx);
+        crate::theme::set_choice(&cc.egui_ctx, cfg.theme.as_deref());
         let ctx = cc.egui_ctx.clone();
         let engine = Engine::new(Arc::new(move || ctx.request_repaint()));
         let (bg_tx, bg_rx) = std::sync::mpsc::channel();
@@ -133,7 +135,13 @@ impl App {
             chat_workspace,
             folder_problem: None,
             msgs: Vec::new(),
-            chats: history::list_chats(),
+            chats: history::list_summaries(),
+            chat_q: String::new(),
+            groups: Vec::new(),
+            grouped_at: 0, // grouped on the first frame
+            sidebar_open: true,
+            model_q: String::new(),
+            focus_composer: true,
             composer: String::new(),
             composer_focused: false,
             recall: Recall::default(),
@@ -153,7 +161,6 @@ impl App {
             models_requested: false,
             update: None,
             window_caps: Default::default(),
-            pop: Pop::None,
             renaming: None,
             confirm_del: None,
             md_caches: HashMap::new(),
@@ -668,7 +675,6 @@ impl App {
             self.note = Some("Nothing to compact yet.".into());
             return;
         }
-        self.pop = Pop::None;
         self.turn_seq += 1;
         self.engine.send(Cmd::Compact {
             turn: self.turn_seq,
@@ -720,8 +726,8 @@ impl App {
         self.meter = None;
         self.error = None;
         self.note = None;
-        self.pop = Pop::None;
         self.view = View::Chat;
+        self.focus_composer = true;
         self.renaming = None;
         self.confirm_del = None;
         self.md_caches.clear();
@@ -754,13 +760,13 @@ impl App {
         self.chat_workspace = folder;
         self.folder_problem = problem;
         self.view = View::Chat;
+        self.focus_composer = true;
         self.title = c.title.clone().unwrap_or_default();
         self.msgs = ui_msgs(&c);
         self.window_caps = c.window_caps.unwrap_or_default();
         self.meter = None;
         self.error = None;
         self.note = None;
-        self.pop = Pop::None;
         self.renaming = None;
         self.confirm_del = None;
         self.recall = Recall::default(); // cursor pointed into the old chat
@@ -780,6 +786,7 @@ impl App {
             chat_id: id.to_string(),
         });
         self.chats.retain(|c| c.id != id);
+        self.regroup();
         self.confirm_del = None;
         if id == self.chat_id {
             self.new_chat();
@@ -790,7 +797,6 @@ impl App {
         let saved = history::save_chat(&Chat {
             id: id.to_string(),
             title: Some(title.to_string()),
-            updated: Some(now_ms()),
             ..Chat::default()
         });
         if let Err(e) = saved {
@@ -804,8 +810,26 @@ impl App {
         self.refresh_chats();
     }
 
+    pub fn pin_chat(&mut self, id: &str, on: bool) {
+        let saved = history::save_chat(&Chat {
+            id: id.to_string(),
+            pinned: Some(on),
+            ..Chat::default()
+        });
+        if let Err(e) = saved {
+            self.note = Some(format!("Not pinned: {e}"));
+        }
+        self.refresh_chats();
+    }
+
     pub fn refresh_chats(&mut self) {
-        self.chats = history::list_chats();
+        self.chats = history::list_summaries();
+        self.regroup();
+    }
+
+    pub fn regroup(&mut self) {
+        self.grouped_at = oc_core::schedule::local_midnight(now_ms());
+        self.groups = logic::group_chats(&self.chats, &self.chat_q, self.grouped_at);
     }
 
     // ------------------------------------------------------------ config
@@ -964,7 +988,6 @@ impl App {
 
     pub fn set_model(&mut self, id: String) {
         self.update_cfg(|c| c.model = id);
-        self.pop = Pop::None;
         self.meter = None; // window belongs to the old model
     }
 

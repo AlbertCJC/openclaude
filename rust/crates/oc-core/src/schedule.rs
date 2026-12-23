@@ -173,6 +173,12 @@ pub(crate) fn local_parts(at_ms: i64) -> LocalParts {
     }
 }
 
+/// The start of the local day `at_ms` falls in.
+pub fn local_midnight(at_ms: i64) -> i64 {
+    let p = local_parts(at_ms);
+    at_ms - at_ms.rem_euclid(60_000) - i64::from(p.hour * 60 + p.min) * 60_000
+}
+
 /// The epoch ms of a local wall clock (tests: JS `new Date(y, m, d, h, min)`).
 #[cfg(test)]
 pub(crate) fn local_to_epoch(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {

@@ -156,7 +156,7 @@ Next/npx path or is structurally impossible in-process), **cut** (not implemente
   OpenAI-compatible endpoint has not been run in CI.
 - **Installer:** CI installs, upgrades and uninstalls the Setup (`rust/installer/smoke.ps1`), but
   launching the installed app and looking at it is a manual step.
-- **Visual polish:** the egui screens are functional ports, not a pixel match of the web UI.
+- **Look:** shared colours with the web version (`oc-gui::theme`, checked against `app/globals.css` by `palette_matches_web`); the layout is the desktop app's own.
 - **macOS/Linux:** untested — CI and the jail checks are Windows-only.
 - **Model catalog:** no TTL cache in `oc-gui` (the web route caches 5 min); it refetches on demand.
 - **Cut tools** in the ledger above (`notebook_edit` and friends) if the desktop grows a surface

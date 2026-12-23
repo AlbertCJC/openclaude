@@ -2,11 +2,10 @@
 //! plain `oc-core` calls — no turn loop involved.
 
 use crate::app::{App, Bg, View};
+use crate::theme;
 use eframe::egui::{self, Align, Layout, RichText};
 use oc_core::memory::{self, Memory};
 use oc_core::schedule::{self, Schedule};
-
-const ERR: egui::Color32 = egui::Color32::from_rgb(196, 70, 70);
 
 #[derive(Default)]
 pub struct SchedUi {
@@ -48,12 +47,21 @@ impl App {
 
     pub fn schedules_panel(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("Back to chat").clicked() {
-                    self.view = View::Chat;
-                }
-                ui.heading("Schedules");
-            });
+            self.sidebar_button(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("schedules_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    theme::column(ui, theme::COLUMN, |ui| self.schedules_page(ui));
+                });
+        });
+    }
+
+    fn schedules_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(24.0);
+        {
+            ui.heading("Schedules");
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(
                     "Prompts that run on a 5-field cron in local time. Runs missed while the \
@@ -77,7 +85,7 @@ impl App {
                 ui.label("Prompt");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.sched.prompt)
-                        .desired_width(460.0)
+                        .desired_width(ui.available_width() - 70.0)
                         .hint_text("Summarise yesterday's CI failures"),
                 );
                 if ui.button("Add").clicked() {
@@ -95,7 +103,7 @@ impl App {
             for s in self.sched.list.clone() {
                 self.schedule_row(ui, &s);
             }
-        });
+        }
     }
 
     fn add_schedule(&mut self) {
@@ -129,7 +137,8 @@ impl App {
         let mut remove = false;
         egui::Frame::NONE
             .fill(ui.visuals().faint_bg_color)
-            .inner_margin(6.0)
+            .corner_radius(10)
+            .inner_margin(12.0)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let mut on = s.enabled;
@@ -176,12 +185,21 @@ impl App {
 
     pub fn memory_panel(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("Back to chat").clicked() {
-                    self.view = View::Chat;
-                }
-                ui.heading("Memory");
-            });
+            self.sidebar_button(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("memory_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    theme::column(ui, theme::COLUMN, |ui| self.memory_page(ui));
+                });
+        });
+    }
+
+    fn memory_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(24.0);
+        {
+            ui.heading("Memory");
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(
                     "Durable facts saved from compacted chats, or when you ask me to remember \
@@ -245,7 +263,7 @@ impl App {
             for m in rows {
                 self.memory_row(ui, &m);
             }
-        });
+        }
     }
 
     fn memory_search(&mut self) {
@@ -272,7 +290,8 @@ impl App {
         let mut forget = false;
         egui::Frame::NONE
             .fill(ui.visuals().faint_bg_color)
-            .inner_margin(6.0)
+            .corner_radius(10)
+            .inner_margin(12.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.monospace(format!("#{id} [{}]", m.kind));
@@ -294,20 +313,7 @@ impl App {
     }
 
     fn panel_banner(&mut self, ui: &mut egui::Ui, text: &str) {
-        let mut clear = false;
-        egui::Frame::NONE
-            .fill(ERR.gamma_multiply(0.15))
-            .inner_margin(6.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(text).wrap());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("\u{d7}").clicked() {
-                            clear = true;
-                        }
-                    });
-                });
-            });
+        let clear = theme::banner(ui, text, theme::pal(ui).err);
         if clear {
             if self.sched.err.as_deref() == Some(text) {
                 self.sched.err = None;

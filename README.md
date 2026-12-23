@@ -18,13 +18,13 @@ irm https://raw.githubusercontent.com/AlbertCJC/openclaude/main/install.ps1 | ie
 
 ## 2. Add an API key
 
-1. Click **Add API key** in the top bar, or **Settings** in the sidebar → **Providers & keys**.
+1. Open **Settings** in the sidebar → **Providers & keys**.
 2. Open a provider, click **Add key**, paste the key and save. Free keys: [OpenRouter](https://openrouter.ai/keys), [Groq](https://console.groq.com/keys), [Google AI Studio](https://aistudio.google.com/apikey), [NVIDIA NIM](https://build.nvidia.com/settings/api-keys).
-3. Pick a model at the bottom of the chat, for example `groq/llama-3.3-70b-versatile`.
+3. Pick a model in the message box, for example `groq/llama-3.3-70b-versatile`.
 
 ## 3. Pick a workspace
 
-Click the folder name under the message box and choose a folder. The assistant can only touch files inside it. In the desktop app each chat keeps the folder it was started in: reopening a chat returns to its folder, and choosing another folder starts a new chat there.
+Click the folder name in the message box and choose a folder. The assistant can only touch files inside it. In the desktop app each chat keeps the folder it was started in: reopening a chat returns to its folder, and choosing another folder starts a new chat there.
 Optional: type `/init` to have it write a `CLAUDE.md` describing the project.
 
 ## 4. Chat
@@ -52,7 +52,7 @@ It opens in your browser and keeps running in the background, so you can close t
 
 ## Desktop app (Rust)
 
-The Windows app installed above is written in Rust - a native UI (`rust/` workspace: `oc-core` engine, `oc-cli` headless runner, `oc-gui` egui app) with a tray icon, single-instance behaviour and native file/confirm dialogs. It needs no Node.js and no webview. Every GitHub release has one download, `OpenClaude-Setup.exe`, which CI installs, upgrades and uninstalls before publishing. It shares the same data folder as the web server and `npx` (`%USERPROFILE%\.openclaude`, or `OPENCLAUDE_DATA`) and performs the same one-time legacy Tauri migration when that folder is absent. Once a day it asks GitHub whether a newer version is out and shows a link in the sidebar; turn that off in Settings → General. To work on it from source: `npm run desktop` runs the app via cargo, `npm run dist` builds the release exe + installer.
+The Windows app installed above is written in Rust - a native UI (`rust/` workspace: `oc-core` engine, `oc-cli` headless runner, `oc-gui` egui app) with a tray icon, single-instance behaviour and native file/confirm dialogs. It needs no Node.js and no webview. Every GitHub release has one download, `OpenClaude-Setup.exe`, which CI installs, upgrades and uninstalls before publishing. It shares the same data folder as the web server and `npx` (`%USERPROFILE%\.openclaude`, or `OPENCLAUDE_DATA`) and performs the same one-time legacy Tauri migration when that folder is absent. It follows Windows' light or dark mode, or pick one in Settings → General. Shortcuts: `Ctrl+N` new chat, `Ctrl+K` search chats, `Ctrl+B` sidebar, `Ctrl+,` settings, `Esc` stop or go back. Once a day it asks GitHub whether a newer version is out and shows a link in the sidebar; turn that off in Settings → General. To work on it from source: `npm run desktop` runs the app via cargo, `npm run dist` builds the release exe + installer.
 
 ## Tools
 

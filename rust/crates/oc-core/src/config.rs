@@ -406,6 +406,9 @@ pub struct Config {
     /// Desktop only: look for a newer version once a day (on unless `false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_updates: Option<bool>,
+    /// Desktop only: `light` or `dark`; otherwise the system's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     /// Unknown fields from the TS side, preserved on save (the TS code spreads raw JSON).
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -458,6 +461,7 @@ impl Default for Config {
             embedding_model: None,
             memory: None,
             check_updates: None,
+            theme: None,
             extra: Map::new(),
         }
     }
