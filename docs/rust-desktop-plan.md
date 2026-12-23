@@ -134,6 +134,8 @@ Next/npx path or is structurally impossible in-process), **cut** (not implemente
 | check-models: window precedence chain #48 (override > global > reported > table > 8k) | ported-in-Rust-P6 (`config::window_for_precedence_chain_48`) |
 | check-models: HTTP catalog fetch, 5-min TTL cache / `?refresh` / `?provider` | web-only — `GET /api/models`; the Rust GUI fetches on demand (`Cmd::FetchModels`) with the same per-request window resolution |
 | selfcheck: cron matrix + `missedTimes` (#15) | ported-in-Rust-P2 (`oc-core::schedule`) |
+| check-schedule: runs in the schedule's own folder, skipped when it is gone | ported (`schedule::tests::scheduled_run_uses_its_folder`) |
+| check-config: damaged `config.json` restores the backup, errors without one | ported (`config::tests::damaged_*`) |
 | selfcheck: jobs (start → read-once → filter → kill) | ported-in-Rust-P2 (`oc-core::jobs`) |
 | selfcheck: hooks contract (#19: file_path bridge, default block message, exit-2 stop, stdout accumulate, timeout) | ported-in-Rust-P2 (`oc-core::hooks`) |
 | selfcheck: skills frontmatter + description folding | ported-in-Rust-P2 (`oc-core::skills`) |

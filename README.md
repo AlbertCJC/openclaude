@@ -33,7 +33,7 @@ Add `--no-open` to only print the link, or run `set PORT=4000` first to pick the
 
 ## 4. Pick a workspace
 
-Click the folder name under the message box and choose a folder. The assistant can only touch files inside it.
+Click the folder name under the message box and choose a folder. The assistant can only touch files inside it. In the desktop app each chat keeps the folder it was started in: reopening a chat returns to its folder, and choosing another folder starts a new chat there.
 Optional: type `/init` to have it write a `CLAUDE.md` describing the project.
 
 ## 5. Chat
@@ -46,6 +46,8 @@ Optional: type `/init` to have it write a `CLAUDE.md` describing the project.
 - HTML pages it builds open in the **Artifacts** panel with Preview, Code, Copy and Download.
 
 Your settings, keys and chats are stored in `%USERPROFILE%\.openclaude` (override with `OPENCLAUDE_DATA`). The web, `npx`, dev and native desktop apps all use this folder. If `%USERPROFILE%\.openclaude` does not exist yet, legacy Tauri 0.3.0 data in `%APPDATA%\OpenClaude` is copied there once (config/keys, chats, memory, schedules, plugins and skills); existing data is never overwritten.
+
+Every save keeps the previous settings as `config.json.bak`. If `config.json` is ever damaged, the backup is restored and the damaged file is kept as `config.damaged-<time>.json`; without a usable backup the app says so and changes nothing.
 
 ## Desktop app (Rust)
 
@@ -114,7 +116,7 @@ Hooks from a workspace's `.claude/settings.json` run only in **trusted workspace
 
 ## Schedules
 
-`schedule_create` registers a cron prompt — just ask in chat, e.g. "every weekday at 9, summarize the git log"; `/schedule` lists them, including runs missed while the app was closed. When a cron fires, OpenClaude runs it headless and saves the result as a chat titled ⏰; anything that would ask for approval is denied, since no one is there to approve. Missed fire times are recorded on the next launch (up to 30 days back) and cleared after the next successful run.
+`schedule_create` registers a cron prompt — just ask in chat, e.g. "every weekday at 9, summarize the git log"; `/schedule` lists them, including runs missed while the app was closed. When a cron fires, OpenClaude runs it headless in the folder it was created in (if that folder is gone, the run is skipped and says so) and saves the result as a chat titled ⏰; anything that would ask for approval is denied, since no one is there to approve. Missed fire times are recorded on the next launch (up to 30 days back) and cleared after the next successful run.
 
 ## Skills and plugins
 

@@ -155,7 +155,7 @@ export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?
     schedule_create: tool({
       description: 'Schedule a prompt to run automatically on a 5-field cron (local time). Runs only while OpenClaude is open; each run saves a new chat.',
       inputSchema: z.object({ cron: z.string(), prompt: z.string() }),
-      execute: async ({ cron, prompt }) => `Scheduled ${(await addSchedule(cron, prompt)).id}`,
+      execute: async ({ cron, prompt }) => `Scheduled ${(await addSchedule(cron, prompt, c.workspace)).id}`,
     }),
     schedule_list: tool({
       description: 'List scheduled prompts.',

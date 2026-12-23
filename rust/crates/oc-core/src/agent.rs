@@ -276,7 +276,7 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
     let client_slot: Arc<OnceLock<Arc<ChatClient>>> = Arc::new(OnceLock::new());
     let mut dynamic = vec![skill_tool(c, Arc::clone(&grants))];
     if !opts.headless {
-        dynamic.extend(schedule_tools());
+        dynamic.extend(schedule_tools(&c.workspace));
     }
     dynamic.push(task_tool(
         c,
@@ -375,7 +375,8 @@ fn skill_tool(c: &Config, grants: Arc<Mutex<Vec<String>>>) -> (ToolDef, DynTool)
 
 /// `schedule_create` / `schedule_list` / `schedule_delete` (#28 rows: create
 /// and delete always ask, list always runs).
-fn schedule_tools() -> Vec<(ToolDef, DynTool)> {
+fn schedule_tools(workspace: &str) -> Vec<(ToolDef, DynTool)> {
+    let workspace = workspace.to_string();
     vec![
         (
             ToolDef {
@@ -389,7 +390,8 @@ fn schedule_tools() -> Vec<(ToolDef, DynTool)> {
                     &["cron", "prompt"],
                 ),
             },
-            Arc::new(|input: Value| {
+            Arc::new(move |input: Value| {
+                let workspace = workspace.clone();
                 let cron = input
                     .get("cron")
                     .and_then(Value::as_str)
@@ -401,7 +403,7 @@ fn schedule_tools() -> Vec<(ToolDef, DynTool)> {
                     .unwrap_or_default()
                     .to_string();
                 Box::pin(async move {
-                    let s = schedule::add_schedule(&cron, &prompt)?;
+                    let s = schedule::add_schedule(&cron, &prompt, &workspace)?;
                     Ok(format!("Scheduled {}", s.id))
                 })
             }),
@@ -2396,10 +2398,10 @@ mod tests {
             .unwrap();
         let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
         let cb = Script::new(vec![]).cb();
-        let err = run_turn(&client, &prepared, "go", Effort::Medium, &cb, &mut |_| {})
-            .await
-            .err()
-            .expect("still too long");
+        let Err(err) = run_turn(&client, &prepared, "go", Effort::Medium, &cb, &mut |_| {}).await
+        else {
+            panic!("still too long");
+        };
         assert!(crate::context::is_overflow(&err.to_string()), "{err}");
         assert_eq!(mock.requests.lock().unwrap().len(), 2);
     }

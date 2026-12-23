@@ -111,7 +111,7 @@ impl App {
             self.sched.err = Some(e);
             return;
         }
-        match schedule::add_schedule(&cron, &prompt) {
+        match schedule::add_schedule(&cron, &prompt, &self.chat_workspace) {
             Ok(_) => {
                 schedule::ensure_scheduler();
                 self.sched.cron.clear();
@@ -155,6 +155,8 @@ impl App {
                     })
                     .weak(),
                 );
+                let folder = s.workspace.as_deref().unwrap_or("the current folder");
+                ui.label(RichText::new(format!("runs in {folder}")).weak());
             });
         if let Some(on) = toggle {
             match schedule::set_schedule_enabled(&id, on) {
