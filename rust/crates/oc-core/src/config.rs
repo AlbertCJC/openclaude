@@ -34,6 +34,9 @@ const ENC2: &str = "enc2:";
 pub struct Provider {
     pub id: String,
     pub name: String,
+    /// `baseURL` is the web version's name; `baseUrl` is what this app wrote
+    /// up to 0.4.2.
+    #[serde(rename = "baseURL", alias = "baseUrl")]
     pub base_url: String,
     pub key_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1539,5 +1542,38 @@ mod tests {
         );
         save_reported_windows(&reported(&[("p/new", 10_000)])).unwrap();
         assert_eq!(effective_window(&Config::default(), "p/new"), 10_000);
+    }
+
+    /// Settings the web version saved open here, and are saved back unchanged.
+    #[test]
+    fn web_settings_roundtrip() {
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        let web = serde_json::json!({
+            "keys": {},
+            "custom": [{ "id": "mine", "name": "mine", "baseURL": "http://x/v1",
+                "keyName": "MINE_API_KEY", "example": "mine/<model-id>" }],
+            "model": "mine/m", "workspace": "/w", "mode": "plan", "effort": "xhigh",
+            "mcpServers": { "a": { "url": "http://y", "trusted": true } },
+            "hooks": { "Stop": [{ "command": "x" }] },
+            "trustedWorkspaces": ["/w"], "allowBash": ["ls"],
+            "denyRules": ["Bash(rm *)"], "askRules": ["Edit"],
+            "search": "duckduckgo",
+            "plugins": { "p@m": { "enabled": true, "path": "/p", "marketplace": "m" } },
+            "marketplaces": { "m": { "source": "o/r" } },
+            "contextWindow": 9000, "contextWindows": { "mine/m": 5000 },
+            "embeddingModel": "mine/e", "memory": false
+        });
+        let file = dir.path().join("config.json");
+        std::fs::write(&file, web.to_string()).unwrap();
+        let c = load().unwrap();
+        assert_eq!(c.custom[0].base_url, "http://x/v1");
+        save(&c).unwrap();
+        let back: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(back, web);
+        // Versions up to 0.4.2 saved it under another name.
+        std::fs::write(&file, web.to_string().replace("baseURL", "baseUrl")).unwrap();
+        assert_eq!(load().unwrap().custom[0].base_url, "http://x/v1");
     }
 }

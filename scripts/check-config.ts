@@ -88,6 +88,11 @@ async function main() {
   }
   fs.writeFileSync(file, '\uFEFF' + fs.readFileSync(file, 'utf8')); // saved by Notepad
   assert.deepStrictEqual((await loadConfig()).keys.groq, ['gsk_test']);
+  // The desktop app up to 0.4.2 saved a custom provider's address as `baseUrl`.
+  const good = fs.readFileSync(file, 'utf8').replace('\uFEFF', '');
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(good), custom: [{ id: 'mine', name: 'mine', baseUrl: 'http://x/v1', keyName: 'K', example: 'mine/x' }] }));
+  assert.deepStrictEqual((await loadConfig()).custom, [{ id: 'mine', name: 'mine', baseURL: 'http://x/v1', keyName: 'K', example: 'mine/x' }]);
+  fs.writeFileSync(file, good);
   // No backup either: an error, and the file stays as it is.
   fs.rmSync(file + '.bak');
   fs.writeFileSync(file, '{"keys":');

@@ -169,6 +169,8 @@ function parseConfig(text: string): Partial<Config> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('not a JSON object');
   const keys = raw.keys ?? {};
   if (typeof keys !== 'object' || Array.isArray(keys) || !Object.values(keys).every(ks => Array.isArray(ks) && ks.every(k => typeof k === 'string'))) throw new Error('keys are not lists of text');
+  // The desktop app up to 0.4.2 wrote `baseUrl` here.
+  if (Array.isArray(raw.custom)) raw.custom = raw.custom.map(({ baseUrl, ...p }: Partial<Provider> & { baseUrl?: string }) => (baseUrl === undefined ? p : { ...p, baseURL: p.baseURL ?? baseUrl }));
   return raw;
 }
 /** Write so that a crash or a full disk leaves either the old content or the new, never half of it. */

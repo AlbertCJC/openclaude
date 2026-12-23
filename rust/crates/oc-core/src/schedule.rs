@@ -702,7 +702,7 @@ mod tests {
         let own_path = own.path().to_string_lossy().into_owned();
         crate::config::save(&crate::config::Config {
             custom: vec![serde_json::from_value(serde_json::json!({
-                "id": "mock", "name": "Mock", "baseURL": mock.base_url, "baseUrl": mock.base_url,
+                "id": "mock", "name": "Mock", "baseURL": mock.base_url,
                 "keyName": "Mock", "example": "mock/x", "local": true
             }))
             .unwrap()],
