@@ -15,7 +15,8 @@
 //! no one to approve" — exactly like lib/schedule.ts's toolApproval wrapper.
 
 use crate::agents::{self, AgentDef};
-use crate::config::{Config, Effort};
+use crate::config::{window_for, Config, Effort};
+use crate::context::{is_overflow, message_tokens, tokens, trim_all_tools, trim_step};
 use crate::hooks::{self, HookEvent, HookResult};
 use crate::jail::{unsafe_workspace, with_workspace};
 use crate::mcp::{self, McpServer, McpStatus};
@@ -98,6 +99,10 @@ pub struct Prepared {
     pub prior: Vec<Msg>,
     /// UI notifications for this turn (see [`Event`]); `None` headless.
     pub events: Option<EventSink>,
+    /// The model's window and the fixed part of every request (system prompt
+    /// and tool schemas), in tokens: what `trim_step` fits the turn into.
+    pub window: u64,
+    pub overhead: u64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -289,7 +294,10 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
         }
     }
 
+    let tool_count = tools::tool_defs().len() + dynamic.len();
     Ok(Prepared {
+        window: window_for(c, &c.model, None),
+        overhead: tokens(system.len()) + tool_count as u64 * 120,
         system,
         policy: PolicyCtx {
             mode: c.mode,
@@ -741,12 +749,31 @@ async fn run_steps(
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut text = String::new();
     let mut steps = 0;
+    let mut window = prepared.window;
 
     for _ in 0..MAX_STEPS {
         steps += 1;
-        let mut completion = client
-            .chat(&prepared.system, &messages, &tool_defs, effort, on_text)
-            .await?;
+        // Only what is sent gets trimmed; `messages` keeps the full results.
+        let trimmed = trim_step(window, prepared.overhead, &messages);
+        let request = trimmed.as_ref().unwrap_or(&messages);
+        let sent = client
+            .chat(&prepared.system, request, &tool_defs, effort, on_text)
+            .await;
+        let mut completion = match sent {
+            // Too long after tools have run: redo this step only, smaller. A
+            // first step has run nothing yet, so the caller can compact.
+            Err(e) if steps > 1 && is_overflow(&e.to_string()) => {
+                let Some(smaller) = trim_all_tools(request) else {
+                    return Err(e.into());
+                };
+                // The real window is below this request: trim sooner from here.
+                window = window.min(message_tokens(request) + prepared.overhead);
+                client
+                    .chat(&prepared.system, &smaller, &tool_defs, effort, on_text)
+                    .await?
+            }
+            other => other?,
+        };
         if let Some(u) = &completion.usage {
             emit(
                 prepared,
@@ -2263,5 +2290,117 @@ mod tests {
         assert_eq!(asked, 1, "protected write must ask in Auto");
         assert!(own.path().join(".git/config").exists());
         assert!(!other.path().join(".git").exists());
+    }
+
+    /// A provider that rejects any request longer than `cap` bytes the way
+    /// OpenAI does, and otherwise plays `script[n]` for the n-th accepted one.
+    fn capped_mock(cap: usize, script: Vec<String>) -> crate::test_support::MockServer {
+        let accepted = Mutex::new(0usize);
+        spawn_mock(Arc::new(move |r: &crate::test_support::Record| {
+            if r.body.len() > cap {
+                return (
+                    400,
+                    "application/json".into(),
+                    r#"{"error":{"message":"This model's maximum context length is 8192 tokens."}}"#
+                        .into(),
+                );
+            }
+            let mut n = accepted.lock().unwrap();
+            let body = script[(*n).min(script.len() - 1)].clone();
+            *n += 1;
+            (200, "text/event-stream".into(), body)
+        }))
+    }
+
+    /// One turn's own tool output must not grow past the window: older
+    /// results are clipped before the request is sent.
+    #[tokio::test]
+    async fn long_turn_trims_old_tool_output() {
+        let ws = workspace();
+        std::fs::write(ws.path().join("big.txt"), "z".repeat(18_000)).unwrap();
+        let read = |id: &str| tool_turn(&[(id, "read_file", json!({ "path": "big.txt" }))]);
+        let mock = capped_mock(usize::MAX, vec![read("r1"), read("r2"), text_turn("done")]);
+        let mut prepared = prepare(&config(&ws), "go", PrepareOpts::default())
+            .await
+            .unwrap();
+        prepared.window = 10_000;
+        prepared.overhead = 0;
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        let cb = Script::new(vec![]).cb();
+        run_turn(&client, &prepared, "go", Effort::Medium, &cb, &mut |_| {})
+            .await
+            .unwrap();
+        let reqs = mock.requests.lock().unwrap();
+        assert!(!reqs[1].body.contains("to fit the context window"));
+        assert!(
+            reqs[2].body.contains("to fit the context window"),
+            "the first read should have been clipped by request 3"
+        );
+    }
+
+    /// An overflow after a write resumes at the failed step: the write is
+    /// neither asked for nor run again.
+    #[tokio::test]
+    async fn overflow_mid_turn_resumes_the_step() {
+        let ws = workspace();
+        std::fs::write(ws.path().join("big.txt"), "z".repeat(18_000)).unwrap();
+        let mock = capped_mock(
+            22_000,
+            vec![
+                tool_turn(&[
+                    (
+                        "w",
+                        "write_file",
+                        json!({ "path": "a.txt", "content": "x" }),
+                    ),
+                    ("r", "read_file", json!({ "path": "big.txt" })),
+                ]),
+                text_turn("done"),
+            ],
+        );
+        let prepared = prepare(&config(&ws), "go", PrepareOpts::default())
+            .await
+            .unwrap();
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        let script = Script::new(vec![Decision::Run]);
+        let out = run_turn(
+            &client,
+            &prepared,
+            "go",
+            Effort::Medium,
+            &script.cb(),
+            &mut |_| {},
+        )
+        .await
+        .expect("the trimmed retry fits");
+        assert_eq!(out.text, "done");
+        assert_eq!(*script.asked.lock().unwrap(), vec!["w".to_string()]);
+        assert_eq!(mock.requests.lock().unwrap().len(), 3);
+    }
+
+    /// Nothing left to trim: the overflow is reported, not retried forever.
+    #[tokio::test]
+    async fn overflow_with_nothing_to_trim_fails_once() {
+        let ws = workspace();
+        let first = Mutex::new(true);
+        let mock = spawn_mock(Arc::new(move |_: &crate::test_support::Record| {
+            if std::mem::take(&mut *first.lock().unwrap()) {
+                let call = tool_turn(&[("l", "list_files", json!({}))]);
+                return (200, "text/event-stream".into(), call);
+            }
+            let err = r#"{"error":{"message":"maximum context length exceeded"}}"#;
+            (400, "application/json".into(), err.into())
+        }));
+        let prepared = prepare(&config(&ws), "go", PrepareOpts::default())
+            .await
+            .unwrap();
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        let cb = Script::new(vec![]).cb();
+        let err = run_turn(&client, &prepared, "go", Effort::Medium, &cb, &mut |_| {})
+            .await
+            .err()
+            .expect("still too long");
+        assert!(crate::context::is_overflow(&err.to_string()), "{err}");
+        assert_eq!(mock.requests.lock().unwrap().len(), 2);
     }
 }

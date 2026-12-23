@@ -553,11 +553,15 @@ pub fn learn_overhead(chat_id: Option<&str>, real_input: Option<u64>, estimate_n
     });
 }
 
+/// Estimated tokens of a request's messages.
+pub fn message_tokens(messages: &[Msg]) -> u64 {
+    tokens(serde_json::to_string(messages).unwrap_or_default().len())
+}
+
 /// `prepareStep`: if one turn's own tool calls push the payload past 90%,
 /// clip tool results older than the last two messages.
 pub fn trim_step(window: u64, overhead: u64, messages: &[Msg]) -> Option<Vec<Msg>> {
-    let json = serde_json::to_string(messages).unwrap_or_default();
-    if ((tokens(json.len()) + overhead) as f64) < 0.9 * (window as f64) {
+    if ((message_tokens(messages) + overhead) as f64) < 0.9 * (window as f64) {
         return None;
     }
     let n = messages.len();
@@ -577,6 +581,30 @@ pub fn trim_step(window: u64, overhead: u64, messages: &[Msg]) -> Option<Vec<Msg
             })
             .collect(),
     )
+}
+
+/// The last resort when a request in the middle of a turn is still rejected
+/// as too long: clip every long tool result, the newest included. `None` when
+/// there is nothing left to clip.
+pub fn trim_all_tools(messages: &[Msg]) -> Option<Vec<Msg>> {
+    let mut clipped = false;
+    let out = messages
+        .iter()
+        .map(|msg| match msg {
+            Msg::Tool {
+                tool_call_id,
+                content,
+            } if content.len() > OLD_TOOL_CHARS => {
+                clipped = true;
+                Msg::Tool {
+                    tool_call_id: tool_call_id.clone(),
+                    content: clip(content, OLD_TOOL_CHARS, " to fit the context window"),
+                }
+            }
+            other => other.clone(),
+        })
+        .collect();
+    clipped.then_some(out)
 }
 
 /// The provider's "too long" errors, whichever wording it uses (#48).

@@ -348,3 +348,17 @@ fn turn_runs_in_the_chats_folder() {
     let chat = history::load_chat("c1").unwrap();
     assert_eq!(chat.workspace, Some(own_path));
 }
+
+/// Overflowing after a command ran must not run the command again.
+#[test]
+fn overflow_after_a_tool_does_not_restart_the_turn() {
+    let server = serve(|n, _| match n {
+        1 => call("w1", "write_file", json!({"path":"a.txt","content":"hi"})),
+        _ => Reply::Status(400, r#"{"error":{"message":"maximum context length"}}"#),
+    });
+    let rig = Rig::new(&server);
+    rig.send("go");
+    rig.turn_done();
+    assert_eq!(server.seen.lock().unwrap().len(), 2, "turn was restarted");
+    assert_eq!(saved().len(), 2);
+}

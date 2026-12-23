@@ -555,7 +555,7 @@ async fn run_send(
                 system: &prepared.system,
                 memories: "",
                 tool_count,
-                force: false,
+                force: attempt > 0,
             },
             &context::summarizer_for(client.clone()),
             &mut sink,
@@ -573,6 +573,8 @@ async fn run_send(
             ),
             None => base_system.clone(),
         };
+        prepared.window = stats.window;
+        prepared.overhead = context::tokens(prepared.system.len()) + stats.parts.tool_defs;
         prepared.prior = prior;
         // The turn's own user prompt travels through `run_turn`, not prior.
         if let Some(Msg::User { content }) = prepared.prior.last() {
@@ -624,7 +626,10 @@ async fn run_send(
             }
             Err(e) => {
                 let msg = e.to_string();
-                match logic::overflow_action(&msg, attempt) {
+                let tools_ran = lock(&live)
+                    .as_ref()
+                    .is_some_and(|t| !t.rec.parts.is_empty());
+                match logic::overflow_action(&msg, attempt, tools_ran) {
                     OverflowAction::Retry => {
                         attempt += 1;
                         emit(

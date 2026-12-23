@@ -16,6 +16,9 @@ pub const HISTORY_CAP: usize = 50;
 /// route.ts `OVERFLOW_MSG`: what the user sees after a failed overflow retry.
 pub const OVERFLOW_MSG: &str = "This request exceeded the model's context window. Run /compact to summarize older messages, then resend.";
 
+/// The same, when the reply had already used tools.
+pub const OVERFLOW_MID_TURN_MSG: &str = "This reply outgrew the model's context window partway through. What it already did is saved. Run /compact, then ask it to continue.";
+
 // ---------------------------------------------------------------- queue (#68)
 
 #[derive(Clone, Debug, PartialEq)]
@@ -194,16 +197,17 @@ pub enum OverflowAction {
 
 /// route.ts's retry loop as a pure function: an overflow on the first
 /// attempt retries (the caller shrinks + compacts first); anything else —
-/// or a second overflow — fails, with the user-facing copy rewritten.
-pub fn overflow_action(err: &str, attempt: u8) -> OverflowAction {
-    if context::is_overflow(err) {
-        if attempt == 0 {
-            OverflowAction::Retry
-        } else {
-            OverflowAction::Fail(OVERFLOW_MSG.to_string())
-        }
-    } else {
+/// or a second overflow — fails, with the user-facing copy rewritten. A turn
+/// whose tools already ran is never restarted: they would run twice.
+pub fn overflow_action(err: &str, attempt: u8, tools_ran: bool) -> OverflowAction {
+    if !context::is_overflow(err) {
         OverflowAction::Fail(err.to_string())
+    } else if tools_ran {
+        OverflowAction::Fail(OVERFLOW_MID_TURN_MSG.to_string())
+    } else if attempt == 0 {
+        OverflowAction::Retry
+    } else {
+        OverflowAction::Fail(OVERFLOW_MSG.to_string())
     }
 }
 
@@ -686,13 +690,13 @@ mod tests {
     #[test]
     fn overflow_retries_once_then_fails_with_user_copy() {
         let overflow = "This model's maximum context length is 8192 tokens";
-        assert_eq!(overflow_action(overflow, 0), OverflowAction::Retry);
+        assert_eq!(overflow_action(overflow, 0, false), OverflowAction::Retry);
         assert_eq!(
-            overflow_action(overflow, 1),
+            overflow_action(overflow, 1, false),
             OverflowAction::Fail(OVERFLOW_MSG.into())
         );
         assert_eq!(
-            overflow_action("rate limit exceeded", 0),
+            overflow_action("rate limit exceeded", 0, false),
             OverflowAction::Fail("rate limit exceeded".into())
         );
         // #48: the user copy offers /compact and never leaks the provider's raw error.
@@ -902,6 +906,17 @@ mod tests {
         assert_eq!(
             chat_folder(Some(&home), &cur, there),
             ChatFolder::Unsafe(home.clone())
+        );
+    }
+
+    /// Restarting a turn whose tools already ran would run them twice.
+    #[test]
+    fn no_restart_after_tools() {
+        let msg = "maximum context length exceeded";
+        assert_eq!(overflow_action(msg, 0, false), OverflowAction::Retry);
+        assert_eq!(
+            overflow_action(msg, 0, true),
+            OverflowAction::Fail(OVERFLOW_MID_TURN_MSG.to_string())
         );
     }
 }
