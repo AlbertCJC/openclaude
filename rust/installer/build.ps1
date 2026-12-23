@@ -23,7 +23,7 @@ if (-not $NoBuild) {
 $meta = & cargo metadata --manifest-path $manifest --format-version 1 --no-deps | ConvertFrom-Json
 $exe = Join-Path $meta.target_directory 'release\oc-gui.exe'
 if (-not (Test-Path $exe)) { throw "missing $exe - build it first (same -Toolchain/CARGO_TARGET_DIR)" }
-$env:OC_GUI_EXE = (Resolve-Path $exe).Path
+$exePath = (Resolve-Path $exe).Path
 
 $makensis = Get-Command makensis -ErrorAction SilentlyContinue
 if (-not $makensis) {
@@ -36,7 +36,7 @@ if (-not $makensis) {
 $version = (Get-Content (Join-Path $root 'package.json') -Raw | ConvertFrom-Json).version
 Push-Location $PSScriptRoot                        # Icon/OutFile paths are script-relative
 try {
-    & $makensis "/DVERSION=$version" 'openclaude.nsi'
+    & $makensis "/DVERSION=$version" "/DOC_GUI_EXE=$exePath" 'openclaude.nsi'
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 finally { Pop-Location }

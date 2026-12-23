@@ -4,12 +4,15 @@
 ; .next, no node_modules — unlike the retired Tauri bundle, which shipped the
 ; whole Next.js server as sidecar resources.
 ;
-; Built by rust/installer/build.ps1, which sets OC_GUI_EXE to the release exe
-; and passes VERSION (from package.json) as /DVERSION=. NSIS locally:
-; `choco install nsis`.
+; Built by rust/installer/build.ps1, which passes OC_GUI_EXE (release exe path)
+; and VERSION (from package.json) as /D defines. NSIS locally: `choco install nsis`.
 
 !ifndef VERSION
   !define VERSION "0.0.0"
+!endif
+
+!ifndef OC_GUI_EXE
+  !error "OC_GUI_EXE not defined - run rust/installer/build.ps1"
 !endif
 
 Name "OpenClaude ${VERSION}"
@@ -29,7 +32,7 @@ Page instfiles
 
 Section "Install"
   SetOutPath $INSTDIR
-  File /oname=oc-gui.exe "$ENV{OC_GUI_EXE}"
+  File /oname=oc-gui.exe "${OC_GUI_EXE}"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
   CreateDirectory "$SMPROGRAMS\OpenClaude"
