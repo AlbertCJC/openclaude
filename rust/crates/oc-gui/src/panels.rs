@@ -35,7 +35,7 @@ impl App {
     pub fn open_memory(&mut self) {
         self.view = View::Memory;
         self.mem.err = None;
-        match memory::list_memories(&self.cfg.workspace, 50) {
+        match memory::list_memories(&self.chat_workspace, 50) {
             Ok(list) => self.mem.results = Some(list),
             Err(e) => {
                 self.mem.err = Some(format!("Memory error: {e}"));
@@ -111,7 +111,7 @@ impl App {
             self.sched.err = Some(e);
             return;
         }
-        match schedule::add_schedule(&cron, &prompt) {
+        match schedule::add_schedule(&cron, &prompt, &self.chat_workspace) {
             Ok(_) => {
                 schedule::ensure_scheduler();
                 self.sched.cron.clear();
@@ -155,6 +155,8 @@ impl App {
                     })
                     .weak(),
                 );
+                let folder = s.workspace.as_deref().unwrap_or("the current folder");
+                ui.label(RichText::new(format!("runs in {folder}")).weak());
             });
         if let Some(on) = toggle {
             match schedule::set_schedule_enabled(&id, on) {
@@ -254,10 +256,10 @@ impl App {
         }
         self.mem.busy = true;
         self.mem.err = None;
-        let ws = self.cfg.workspace.clone();
+        let ws = self.chat_workspace.clone();
+        let cfg = self.cfg.clone();
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
-            let cfg = oc_core::config::load().unwrap_or_default();
             let embed = memory::embedder(&cfg);
             let r = memory::search_memory(&q, &ws, embed.as_deref(), Some(20))
                 .map_err(|e| format!("Memory error: {e}"));

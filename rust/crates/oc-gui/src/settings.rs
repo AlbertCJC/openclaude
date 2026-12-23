@@ -1,7 +1,7 @@
 //! Settings overlay: tabbed forms (providers/model/permissions/MCP/plugins/
 //! general) opened from the top bar. Saves go through [`App::save_patch`] —
 //! `forms::apply_patch` validates like the TS `ConfigPatch`, and anything in
-//! `PROTECTED` waits for the native confirm (rfd) before `config::save`.
+//! `PROTECTED` waits for the native confirm (rfd) before `config::update`.
 
 use crate::app::{App, Bg, View};
 use crate::engine::Cmd;
@@ -142,6 +142,7 @@ impl App {
     /// slash-command targets and the tab bar's click handler).
     pub fn open_settings(&mut self, tab: SetTab) {
         self.view = View::Settings;
+        self.refresh_cfg();
         if self.st.tab != tab {
             self.st.tab = tab;
             self.st.err = None;
@@ -187,24 +188,39 @@ impl App {
     }
 
     /// One save: validate the patch, confirm PROTECTED fields natively, then
-    /// write `config.json` (keys land as `enc2:` through `config::save`).
+    /// write `config.json` (keys land as `enc2:` through `config::update`).
     pub fn save_patch(&mut self, patch: serde_json::Map<String, Value>) {
-        let old = self.cfg.clone();
-        let next = match forms::apply_patch(&old, &patch) {
+        // Against the file, not our copy: other writers' changes stay, and
+        // the confirm below shows what really changes.
+        let old = match config::load() {
             Ok(c) => c,
             Err(e) => {
-                self.st.err = Some(e);
+                self.st.err = Some(format!("Settings not saved: {e}"));
                 return;
             }
         };
+        if let Err(e) = forms::apply_patch(&old, &patch) {
+            self.st.err = Some(e);
+            return;
+        }
         let changed = forms::protected_changed(&old, &patch);
         if !changed.is_empty() && !self.confirm_protected(&changed, &old, &patch) {
             self.st.err = Some("Cancelled: nothing was saved.".into());
             return;
         }
-        match config::save(&next) {
-            Ok(()) => {
-                self.cfg = next;
+        // Applied once more to the file as it is now: the dialog may have
+        // been open for a while.
+        let saved = config::update(|c| {
+            if let Ok(next) = forms::apply_patch(c, &patch) {
+                *c = next;
+            }
+        });
+        match saved {
+            Ok(c) => {
+                self.cfg = c;
+                if self.msgs.is_empty() {
+                    self.chat_workspace = self.cfg.workspace.clone();
+                }
                 self.st.err = None;
                 if patch.contains_key("keys") {
                     // New keys change which models the catalog can list.
@@ -971,7 +987,7 @@ impl App {
             });
         }
         if import {
-            let found = forms::import_claude_mcp(&self.cfg.workspace);
+            let found = forms::import_claude_mcp(&self.chat_workspace);
             if found.is_empty() {
                 self.st.err = Some("Nothing to import.".into());
             } else {
@@ -1707,8 +1723,8 @@ impl App {
         });
         ui.label(
             RichText::new(
-                "Every file and command runs inside this folder. Your home folder or a drive root \
-                 is too broad to work in.",
+                "New chats start in this folder; existing chats keep their own. Your home folder \
+                 or a drive root is too broad to work in.",
             )
             .weak(),
         );

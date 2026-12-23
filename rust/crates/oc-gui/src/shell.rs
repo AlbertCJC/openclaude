@@ -5,6 +5,16 @@
 
 use eframe::egui;
 
+/// Show a folder in the system's file manager.
+pub fn open_folder(dir: &std::path::Path) {
+    let program = if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(program).arg(dir).spawn();
+}
+
 /// Brings the already-running window to the front (second launch).
 #[cfg(windows)]
 pub fn focus_existing() {

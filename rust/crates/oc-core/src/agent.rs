@@ -15,9 +15,10 @@
 //! no one to approve" — exactly like lib/schedule.ts's toolApproval wrapper.
 
 use crate::agents::{self, AgentDef};
-use crate::config::{Config, Effort};
+use crate::config::{window_for, Config, Effort};
+use crate::context::{is_overflow, message_tokens, tokens, trim_all_tools, trim_step};
 use crate::hooks::{self, HookEvent, HookResult};
-use crate::jail::{set_workspace, unsafe_workspace};
+use crate::jail::{unsafe_workspace, with_workspace};
 use crate::mcp::{self, McpServer, McpStatus};
 use crate::memory::{self, Embed};
 use crate::plugins;
@@ -98,6 +99,10 @@ pub struct Prepared {
     pub prior: Vec<Msg>,
     /// UI notifications for this turn (see [`Event`]); `None` headless.
     pub events: Option<EventSink>,
+    /// The model's window and the fixed part of every request (system prompt
+    /// and tool schemas), in tokens: what `trim_step` fits the turn into.
+    pub window: u64,
+    pub overhead: u64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -119,14 +124,20 @@ pub enum AgentError {
 /// build the system prompt with the skills sections, and assemble the policy
 /// context plus the dynamic tools.
 pub async fn prepare(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<Prepared, String> {
+    with_workspace(&c.workspace, prepare_scoped(c, prompt, opts)).await
+}
+
+async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<Prepared, String> {
     if c.workspace.is_empty() || unsafe_workspace(&c.workspace) {
         return Err(
             "Open a project folder first. Your home folder or a drive root is too broad to work in."
                 .to_string(),
         );
     }
-    set_workspace(&c.workspace);
     let ws_path = Path::new(&c.workspace);
+    if !ws_path.is_dir() {
+        return Err(format!("This folder no longer exists: {}", c.workspace));
+    }
     let hooks = hooks::load_hooks(c);
 
     // SessionStart (#76): once per chat. No chatId (scheduled prompt) = a
@@ -268,7 +279,7 @@ pub async fn prepare(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<Prep
     let client_slot: Arc<OnceLock<Arc<ChatClient>>> = Arc::new(OnceLock::new());
     let mut dynamic = vec![skill_tool(c, Arc::clone(&grants))];
     if !opts.headless {
-        dynamic.extend(schedule_tools());
+        dynamic.extend(schedule_tools(&c.workspace));
     }
     dynamic.push(task_tool(
         c,
@@ -286,7 +297,10 @@ pub async fn prepare(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<Prep
         }
     }
 
+    let tool_count = tools::tool_defs().len() + dynamic.len();
     Ok(Prepared {
+        window: window_for(c, &c.model, None),
+        overhead: tokens(system.len()) + tool_count as u64 * 120,
         system,
         policy: PolicyCtx {
             mode: c.mode,
@@ -364,7 +378,8 @@ fn skill_tool(c: &Config, grants: Arc<Mutex<Vec<String>>>) -> (ToolDef, DynTool)
 
 /// `schedule_create` / `schedule_list` / `schedule_delete` (#28 rows: create
 /// and delete always ask, list always runs).
-fn schedule_tools() -> Vec<(ToolDef, DynTool)> {
+fn schedule_tools(workspace: &str) -> Vec<(ToolDef, DynTool)> {
+    let workspace = workspace.to_string();
     vec![
         (
             ToolDef {
@@ -378,7 +393,8 @@ fn schedule_tools() -> Vec<(ToolDef, DynTool)> {
                     &["cron", "prompt"],
                 ),
             },
-            Arc::new(|input: Value| {
+            Arc::new(move |input: Value| {
+                let workspace = workspace.clone();
                 let cron = input
                     .get("cron")
                     .and_then(Value::as_str)
@@ -390,7 +406,7 @@ fn schedule_tools() -> Vec<(ToolDef, DynTool)> {
                     .unwrap_or_default()
                     .to_string();
                 Box::pin(async move {
-                    let s = schedule::add_schedule(&cron, &prompt)?;
+                    let s = schedule::add_schedule(&cron, &prompt, &workspace)?;
                     Ok(format!("Scheduled {}", s.id))
                 })
             }),
@@ -710,6 +726,18 @@ pub async fn run_turn(
     approval: &ApprovalCb,
     on_text: &mut (dyn FnMut(&str) + Send),
 ) -> Result<TurnResult, AgentError> {
+    let turn = run_steps(client, prepared, prompt, effort, approval, on_text);
+    with_workspace(&prepared.workspace, turn).await
+}
+
+async fn run_steps(
+    client: &ChatClient,
+    prepared: &Prepared,
+    prompt: &str,
+    effort: Effort,
+    approval: &ApprovalCb,
+    on_text: &mut (dyn FnMut(&str) + Send),
+) -> Result<TurnResult, AgentError> {
     // The `task` subagent reuses this turn's model (lib/agent.ts shares the
     // `model` object the same way).
     let _ = prepared.client.get_or_init(|| Arc::new(client.clone()));
@@ -726,12 +754,31 @@ pub async fn run_turn(
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut text = String::new();
     let mut steps = 0;
+    let mut window = prepared.window;
 
     for _ in 0..MAX_STEPS {
         steps += 1;
-        let mut completion = client
-            .chat(&prepared.system, &messages, &tool_defs, effort, on_text)
-            .await?;
+        // Only what is sent gets trimmed; `messages` keeps the full results.
+        let trimmed = trim_step(window, prepared.overhead, &messages);
+        let request = trimmed.as_ref().unwrap_or(&messages);
+        let sent = client
+            .chat(&prepared.system, request, &tool_defs, effort, on_text)
+            .await;
+        let mut completion = match sent {
+            // Too long after tools have run: redo this step only, smaller. A
+            // first step has run nothing yet, so the caller can compact.
+            Err(e) if steps > 1 && is_overflow(&e.to_string()) => {
+                let Some(smaller) = trim_all_tools(request) else {
+                    return Err(e.into());
+                };
+                // The real window is below this request: trim sooner from here.
+                window = window.min(message_tokens(request) + prepared.overhead);
+                client
+                    .chat(&prepared.system, &smaller, &tool_defs, effort, on_text)
+                    .await?
+            }
+            other => other?,
+        };
         if let Some(u) = &completion.usage {
             emit(
                 prepared,
@@ -829,15 +876,17 @@ async fn run_call_inner(
         Ok(v) => v,
         Err(e) => return (format!("Invalid tool arguments: {e}"), false),
     };
-    let ws = Path::new(&prepared.workspace);
+    // Stop takes effect where the turn yields: give it a chance before every
+    // call, so the rest of a batch doesn't run on after it.
+    tokio::task::yield_now().await;
 
     // PreToolUse runs before approval: a blocked call is denied, never asked.
-    let pre = hooks::run_hooks(
-        &prepared.hooks,
+    let pre = tool_hooks(
+        prepared,
         HookEvent::PreToolUse,
-        &json!({ "tool_name": call.name, "tool_input": input }),
-        ws,
-    );
+        json!({ "tool_name": call.name, "tool_input": input }),
+    )
+    .await;
     if let Some(reason) = pre.blocked {
         return (reason, false);
     }
@@ -887,17 +936,34 @@ async fn run_call_inner(
     };
 
     // PostToolUse: hook stdout is appended to the tool result.
-    let post = hooks::run_hooks(
-        &prepared.hooks,
+    let post = tool_hooks(
+        prepared,
         HookEvent::PostToolUse,
-        &json!({ "tool_name": call.name, "tool_input": input, "tool_response": out }),
-        ws,
-    );
+        json!({ "tool_name": call.name, "tool_input": input, "tool_response": out }),
+    )
+    .await;
     if post.context.is_empty() {
         (out, true)
     } else {
         (format!("{out}\n[hook] {}", post.context), true)
     }
+}
+
+/// Hooks around a tool call, off the async thread: they can take 30 seconds,
+/// and Stop must not have to wait for them.
+async fn tool_hooks(prepared: &Prepared, event: HookEvent, payload: Value) -> HookResult {
+    if prepared.hooks.get(event).is_empty() {
+        return HookResult::default();
+    }
+    let hooks = prepared.hooks.clone();
+    let ws = prepared.workspace.clone();
+    tokio::task::spawn_blocking(move || hooks::run_hooks(&hooks, event, &payload, Path::new(&ws)))
+        .await
+        .unwrap_or_else(|e| HookResult {
+            // A guard that crashed has not said yes.
+            blocked: Some(format!("Hook failed: {e}")),
+            ..HookResult::default()
+        })
 }
 
 async fn exec(call: &ToolCall, prepared: &Prepared, input: &Value) -> Result<String, String> {
@@ -2193,5 +2259,182 @@ mod tests {
         );
         assert!(again.system.contains("port 3000"), "{}", again.system);
         crate::memory::close();
+    }
+
+    /// Run one `write_file` for a turn prepared in one folder while the
+    /// thread's fallback folder is another; returns (its folder, the other,
+    /// approvals asked).
+    async fn write_from_elsewhere(
+        path: &str,
+        mode: crate::config::Mode,
+    ) -> (TempDir, TempDir, usize) {
+        let own = workspace();
+        let cfg = Config {
+            mode,
+            ..config(&own)
+        };
+        let path = path.to_string();
+        let mock = spawn_mock(Arc::new(move |r: &crate::test_support::Record| {
+            let body = if r.body.contains("tool_call_id") {
+                text_turn("done")
+            } else {
+                tool_turn(&[("w", "write_file", json!({ "path": path, "content": "x" }))])
+            };
+            (200, "text/event-stream".into(), body)
+        }));
+        let prepared = prepare(&cfg, "go", PrepareOpts::default()).await.unwrap();
+        let other = workspace(); // now the thread points somewhere else
+        let script = Script::new(vec![Decision::Run]);
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        run_turn(
+            &client,
+            &prepared,
+            "go",
+            Effort::Medium,
+            &script.cb(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        let asked = script.asked.lock().unwrap().len();
+        (own, other, asked)
+    }
+
+    #[tokio::test]
+    async fn turn_uses_prepared_workspace() {
+        let (own, other, _) = write_from_elsewhere("note.txt", crate::config::Mode::Ask).await;
+        assert!(own.path().join("note.txt").exists());
+        assert!(!other.path().join("note.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn protected_check_uses_prepared_workspace() {
+        let (own, other, asked) =
+            write_from_elsewhere(".git/config", crate::config::Mode::Auto).await;
+        assert_eq!(asked, 1, "protected write must ask in Auto");
+        assert!(own.path().join(".git/config").exists());
+        assert!(!other.path().join(".git").exists());
+    }
+
+    /// A provider that rejects any request longer than `cap` bytes the way
+    /// OpenAI does, and otherwise plays `script[n]` for the n-th accepted one.
+    fn capped_mock(cap: usize, script: Vec<String>) -> crate::test_support::MockServer {
+        let accepted = Mutex::new(0usize);
+        spawn_mock(Arc::new(move |r: &crate::test_support::Record| {
+            if r.body.len() > cap {
+                return (
+                    400,
+                    "application/json".into(),
+                    r#"{"error":{"message":"This model's maximum context length is 8192 tokens."}}"#
+                        .into(),
+                );
+            }
+            let mut n = accepted.lock().unwrap();
+            let body = script[(*n).min(script.len() - 1)].clone();
+            *n += 1;
+            (200, "text/event-stream".into(), body)
+        }))
+    }
+
+    /// One turn's own tool output must not grow past the window: older
+    /// results are clipped before the request is sent.
+    #[tokio::test]
+    async fn long_turn_trims_old_tool_output() {
+        let ws = workspace();
+        std::fs::write(ws.path().join("big.txt"), "z".repeat(18_000)).unwrap();
+        let read = |id: &str| tool_turn(&[(id, "read_file", json!({ "path": "big.txt" }))]);
+        let mock = capped_mock(usize::MAX, vec![read("r1"), read("r2"), text_turn("done")]);
+        let mut prepared = prepare(&config(&ws), "go", PrepareOpts::default())
+            .await
+            .unwrap();
+        prepared.window = 10_000;
+        prepared.overhead = 0;
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        let cb = Script::new(vec![]).cb();
+        run_turn(&client, &prepared, "go", Effort::Medium, &cb, &mut |_| {})
+            .await
+            .unwrap();
+        let reqs = mock.requests.lock().unwrap();
+        assert!(!reqs[1].body.contains("to fit the context window"));
+        assert!(
+            reqs[2].body.contains("to fit the context window"),
+            "the first read should have been clipped by request 3"
+        );
+    }
+
+    /// An overflow after a write resumes at the failed step: the write is
+    /// neither asked for nor run again.
+    #[tokio::test]
+    async fn overflow_mid_turn_resumes_the_step() {
+        let ws = workspace();
+        std::fs::write(ws.path().join("big.txt"), "z".repeat(18_000)).unwrap();
+        let mock = capped_mock(
+            22_000,
+            vec![
+                tool_turn(&[
+                    (
+                        "w",
+                        "write_file",
+                        json!({ "path": "a.txt", "content": "x" }),
+                    ),
+                    ("r", "read_file", json!({ "path": "big.txt" })),
+                ]),
+                text_turn("done"),
+            ],
+        );
+        let prepared = prepare(&config(&ws), "go", PrepareOpts::default())
+            .await
+            .unwrap();
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        let script = Script::new(vec![Decision::Run]);
+        let out = run_turn(
+            &client,
+            &prepared,
+            "go",
+            Effort::Medium,
+            &script.cb(),
+            &mut |_| {},
+        )
+        .await
+        .expect("the trimmed retry fits");
+        assert_eq!(out.text, "done");
+        assert_eq!(*script.asked.lock().unwrap(), vec!["w".to_string()]);
+        assert_eq!(mock.requests.lock().unwrap().len(), 3);
+    }
+
+    /// Nothing left to trim: the overflow is reported, not retried forever.
+    #[tokio::test]
+    async fn overflow_with_nothing_to_trim_fails_once() {
+        let ws = workspace();
+        let first = Mutex::new(true);
+        let mock = spawn_mock(Arc::new(move |_: &crate::test_support::Record| {
+            if std::mem::take(&mut *first.lock().unwrap()) {
+                let call = tool_turn(&[("l", "list_files", json!({}))]);
+                return (200, "text/event-stream".into(), call);
+            }
+            let err = r#"{"error":{"message":"maximum context length exceeded"}}"#;
+            (400, "application/json".into(), err.into())
+        }));
+        let prepared = prepare(&config(&ws), "go", PrepareOpts::default())
+            .await
+            .unwrap();
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        let cb = Script::new(vec![]).cb();
+        let Err(err) = run_turn(&client, &prepared, "go", Effort::Medium, &cb, &mut |_| {}).await
+        else {
+            panic!("still too long");
+        };
+        assert!(crate::context::is_overflow(&err.to_string()), "{err}");
+        assert_eq!(mock.requests.lock().unwrap().len(), 2);
+    }
+
+    /// Nothing runs in a folder that is gone.
+    #[tokio::test]
+    async fn missing_folder_is_refused() {
+        let ws = workspace();
+        let cfg = config(&ws);
+        drop(ws);
+        let err = prepare(&cfg, "go", PrepareOpts::default()).await.err();
+        assert!(err.unwrap_or_default().contains("no longer exists"));
     }
 }

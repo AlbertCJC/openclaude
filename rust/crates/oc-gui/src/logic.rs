@@ -7,7 +7,7 @@ use oc_core::commands::Command;
 use oc_core::context::{self, Entry};
 use oc_core::provider::{Msg, ToolCall};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 /// #68: queued messages kept while a turn is busy; the oldest drops first.
 pub const QUEUE_CAP: usize = 5;
@@ -15,6 +15,9 @@ pub const QUEUE_CAP: usize = 5;
 pub const HISTORY_CAP: usize = 50;
 /// route.ts `OVERFLOW_MSG`: what the user sees after a failed overflow retry.
 pub const OVERFLOW_MSG: &str = "This request exceeded the model's context window. Run /compact to summarize older messages, then resend.";
+
+/// The same, when the reply had already used tools.
+pub const OVERFLOW_MID_TURN_MSG: &str = "This reply outgrew the model's context window partway through. What it already did is saved. Run /compact, then ask it to continue.";
 
 // ---------------------------------------------------------------- queue (#68)
 
@@ -151,6 +154,37 @@ pub fn slash_insert(input: &str, cmd: &Command) -> Option<String> {
     (input.trim_end() != format!("/{}", cmd.name)).then_some(insert)
 }
 
+// ----------------------------------------------------------- chat folder
+
+/// Where a reopened chat works.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChatFolder {
+    Ready(String),
+    /// The folder was moved or deleted since.
+    Missing(String),
+    /// A home folder or drive root, saved by an older version.
+    Unsafe(String),
+}
+
+/// A chat keeps the folder it was started in; one saved without a folder
+/// uses the current one.
+pub fn chat_folder(
+    saved: Option<&str>,
+    current: &str,
+    exists: impl Fn(&str) -> bool,
+) -> ChatFolder {
+    let Some(ws) = saved.filter(|w| !w.is_empty()) else {
+        return ChatFolder::Ready(current.to_string());
+    };
+    if !exists(ws) {
+        ChatFolder::Missing(ws.to_string())
+    } else if oc_core::jail::unsafe_workspace(ws) {
+        ChatFolder::Unsafe(ws.to_string())
+    } else {
+        ChatFolder::Ready(ws.to_string())
+    }
+}
+
 // ------------------------------------------------------- overflow (#48/#13)
 
 #[derive(Debug, PartialEq)]
@@ -163,16 +197,17 @@ pub enum OverflowAction {
 
 /// route.ts's retry loop as a pure function: an overflow on the first
 /// attempt retries (the caller shrinks + compacts first); anything else —
-/// or a second overflow — fails, with the user-facing copy rewritten.
-pub fn overflow_action(err: &str, attempt: u8) -> OverflowAction {
-    if context::is_overflow(err) {
-        if attempt == 0 {
-            OverflowAction::Retry
-        } else {
-            OverflowAction::Fail(OVERFLOW_MSG.to_string())
-        }
-    } else {
+/// or a second overflow — fails, with the user-facing copy rewritten. A turn
+/// whose tools already ran is never restarted: they would run twice.
+pub fn overflow_action(err: &str, attempt: u8, tools_ran: bool) -> OverflowAction {
+    if !context::is_overflow(err) {
         OverflowAction::Fail(err.to_string())
+    } else if tools_ran {
+        OverflowAction::Fail(OVERFLOW_MID_TURN_MSG.to_string())
+    } else if attempt == 0 {
+        OverflowAction::Retry
+    } else {
+        OverflowAction::Fail(OVERFLOW_MSG.to_string())
     }
 }
 
@@ -244,6 +279,46 @@ pub fn tool_part(call_id: &str, name: &str, input: &str, output: &str, ok: bool)
         "input": parsed,
         "output": output,
     })
+}
+
+/// What a tool call that was cut off mid-run reports: it may have changed
+/// something, and the model must know that on the next turn.
+pub const STOPPED_TOOL: &str = "Stopped before it finished; it may have partly run.";
+
+/// The same for a call that was still waiting on its approval card.
+pub const NOT_RUN_TOOL: &str = "Not run: stopped before it was approved.";
+
+/// What a turn produced so far, kept so that a failed or stopped turn is
+/// saved like a finished one.
+#[derive(Default)]
+pub struct TurnRec {
+    pub text: String,
+    /// Finished tool calls, as transcript parts.
+    pub parts: Vec<Value>,
+    /// Calls still running: id -> (tool name, input).
+    pub running: BTreeMap<String, (String, String)>,
+    /// The running call that is still on its approval card.
+    pub awaiting: Option<String>,
+}
+
+/// The chat file's messages for a turn at any point of its life: everything
+/// saved before it, its prompt, then whatever it produced.
+pub fn transcript(base: &[Value], user: &Value, rec: &TurnRec) -> Vec<Value> {
+    let mut parts = rec.parts.clone();
+    parts.extend(rec.running.iter().map(|(id, (name, input))| {
+        let why = if rec.awaiting.as_ref() == Some(id) {
+            NOT_RUN_TOOL
+        } else {
+            STOPPED_TOOL
+        };
+        tool_part(id, name, input, why, false)
+    }));
+    let mut out = base.to_vec();
+    out.push(user.clone());
+    if !rec.text.is_empty() || !parts.is_empty() {
+        out.push(assistant_value(&new_id(), &rec.text, &parts));
+    }
+    out
 }
 
 /// `convertToModelMessages` port: UIMessage values → the OpenAI wire
@@ -623,13 +698,13 @@ mod tests {
     #[test]
     fn overflow_retries_once_then_fails_with_user_copy() {
         let overflow = "This model's maximum context length is 8192 tokens";
-        assert_eq!(overflow_action(overflow, 0), OverflowAction::Retry);
+        assert_eq!(overflow_action(overflow, 0, false), OverflowAction::Retry);
         assert_eq!(
-            overflow_action(overflow, 1),
+            overflow_action(overflow, 1, false),
             OverflowAction::Fail(OVERFLOW_MSG.into())
         );
         assert_eq!(
-            overflow_action("rate limit exceeded", 0),
+            overflow_action("rate limit exceeded", 0, false),
             OverflowAction::Fail("rate limit exceeded".into())
         );
         // #48: the user copy offers /compact and never leaks the provider's raw error.
@@ -777,5 +852,79 @@ mod tests {
         assert_eq!(title_from("  hello world  "), "hello world");
         let long: String = "x".repeat(80);
         assert_eq!(title_from(&long).chars().count(), 60);
+    }
+
+    #[test]
+    fn failed_turn_keeps_history() {
+        let base = [user_value("a", "one"), assistant_value("b", "two", &[])];
+        let user = user_value("c", "three");
+        let out = transcript(&base, &user, &TurnRec::default());
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[..2], base);
+        assert_eq!(out[2], user);
+    }
+
+    #[test]
+    fn partial_turn_keeps_tools_and_text() {
+        let part = tool_part("t", "bash", "{}", "out", true);
+        let rec = TurnRec {
+            text: "working".into(),
+            parts: vec![part.clone()],
+            ..TurnRec::default()
+        };
+        let out = transcript(&[], &user_value("u", "go"), &rec);
+        assert_eq!(out[1]["parts"][0]["text"], "working");
+        assert_eq!(out[1]["parts"][1], part);
+    }
+
+    #[test]
+    fn running_tool_is_marked_stopped() {
+        let mut rec = TurnRec::default();
+        rec.running
+            .insert("t".into(), ("bash".into(), r#"{"command":"x"}"#.into()));
+        let out = transcript(&[], &user_value("u", "go"), &rec);
+        let p = &out[1]["parts"][0];
+        assert_eq!(p["state"], "output-denied");
+        assert_eq!(p["output"], STOPPED_TOOL);
+        assert_eq!(p["input"]["command"], "x");
+    }
+
+    #[test]
+    fn chat_folder_matrix() {
+        let (own, cur) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let own = own.path().to_string_lossy().into_owned();
+        let cur = cur.path().to_string_lossy().into_owned();
+        let there = |p: &str| p != "/gone";
+        assert_eq!(
+            chat_folder(Some(&own), &cur, there),
+            ChatFolder::Ready(own.clone()),
+            "the chat's own folder wins"
+        );
+        for none in [None, Some("")] {
+            assert_eq!(
+                chat_folder(none, &cur, there),
+                ChatFolder::Ready(cur.clone())
+            );
+        }
+        assert_eq!(
+            chat_folder(Some("/gone"), &cur, there),
+            ChatFolder::Missing("/gone".into())
+        );
+        let home = oc_core::config::home_dir().to_string_lossy().into_owned();
+        assert_eq!(
+            chat_folder(Some(&home), &cur, there),
+            ChatFolder::Unsafe(home.clone())
+        );
+    }
+
+    /// Restarting a turn whose tools already ran would run them twice.
+    #[test]
+    fn no_restart_after_tools() {
+        let msg = "maximum context length exceeded";
+        assert_eq!(overflow_action(msg, 0, false), OverflowAction::Retry);
+        assert_eq!(
+            overflow_action(msg, 0, true),
+            OverflowAction::Fail(OVERFLOW_MID_TURN_MSG.to_string())
+        );
     }
 }

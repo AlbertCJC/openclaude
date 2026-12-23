@@ -30,7 +30,10 @@ async fn main() {
 /// `.claude/commands/*.md` custom files, and user-invocable skills (the
 /// skills-as-commands listing; the GUI slash menu is P4).
 fn commands() {
-    let cfg = config::load().unwrap_or_default();
+    let cfg = config::load().unwrap_or_else(|e| {
+        eprintln!("config: {e}");
+        std::process::exit(1);
+    });
     for c in oc_core::commands::slash_commands(&cfg) {
         let hint = c
             .args

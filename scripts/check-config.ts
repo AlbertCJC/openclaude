@@ -59,6 +59,43 @@ async function main() {
   delete g.__ocAdmin;
   process.env.OC_ADMIN = admin;
 
+  // Migrating a plaintext key must not leave it readable in the backup.
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ ...stored(), keys: { groq: ['gsk_plain'] } }));
+  assert.deepStrictEqual((await (await import('../lib/config')).loadConfig()).keys.groq, ['gsk_plain']);
+  for (const n of ['config.json', 'config.json.bak']) assert(!fs.readFileSync(path.join(dir, n), 'utf8').includes('gsk_plain'), n);
+
+  // A chat file that can't be read right now is never replaced by just the patch.
+  const { saveChat } = await import('../lib/history');
+  fs.mkdirSync(path.join(dir, 'chats'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'chats', 'half.json'), '{"id":"half","mess');
+  await assert.rejects(saveChat({ id: 'half', pinned: true }));
+  assert.strictEqual(fs.readFileSync(path.join(dir, 'chats', 'half.json'), 'utf8'), '{"id":"half","mess');
+
+  // A damaged config.json never costs the user their keys: the last good save comes back, the damaged file is kept.
+  const { loadConfig, saveConfig } = await import('../lib/config');
+  const file = path.join(dir, 'config.json');
+  const damaged = () => fs.readdirSync(dir).filter(n => n.startsWith('config.damaged-')).length;
+  const c = await loadConfig();
+  await saveConfig({ ...c, keys: { groq: ['gsk_test'] } });
+  await saveConfig({ ...c, keys: { groq: ['gsk_test'] } });
+  let n = 0;
+  for (const broken of ['{"keys":', '', '[]', '{"keys":{"groq":"oops"}}']) {
+    fs.writeFileSync(file, broken);
+    assert.deepStrictEqual((await loadConfig()).keys.groq, ['gsk_test'], broken);
+    assert.strictEqual(damaged(), ++n);
+    await loadConfig();
+    assert.strictEqual(damaged(), n, 'restored once, not per load');
+  }
+  fs.writeFileSync(file, '\uFEFF' + fs.readFileSync(file, 'utf8')); // saved by Notepad
+  assert.deepStrictEqual((await loadConfig()).keys.groq, ['gsk_test']);
+  // No backup either: an error, and the file stays as it is.
+  fs.rmSync(file + '.bak');
+  fs.writeFileSync(file, '{"keys":');
+  await assert.rejects(loadConfig(), /can't be read/);
+  assert.strictEqual((await put({ mode: 'auto' })).status, 500);
+  assert.match((await (await GET(new Request('http://127.0.0.1/api/config'))).json()).error, /can't be read/);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), '{"keys":');
+
   fs.rmSync(dir, { recursive: true, force: true });
   console.log('config ok');
 }

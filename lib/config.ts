@@ -162,9 +162,47 @@ const decrypt = (k: string) => {
   return k;
 };
 
+const BACKUP = FILE + '.bak';
+/** Settings text -> object; throws when damaged (not JSON, or keys that can't be carried over). */
+function parseConfig(text: string): Partial<Config> {
+  const raw = JSON.parse(text.replace(/^\uFEFF/, '')); // Notepad's BOM
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('not a JSON object');
+  const keys = raw.keys ?? {};
+  if (typeof keys !== 'object' || Array.isArray(keys) || !Object.values(keys).every(ks => Array.isArray(ks) && ks.every(k => typeof k === 'string'))) throw new Error('keys are not lists of text');
+  return raw;
+}
+/** Write so that a crash or a full disk leaves either the old content or the new, never half of it. */
+let writes = 0;
+export async function writeAtomic(file: string, text: string) {
+  const tmp = `${file}.${process.pid}-${++writes}.tmp`;
+  await fs.writeFile(tmp, text, { mode: 0o600 });
+  for (let i = 0; ; i++) {
+    try { return await fs.rename(tmp, file); } catch (e) {
+      // Windows refuses while another program has the file open; that lasts milliseconds.
+      if (i < 10 && ['EPERM', 'EACCES', 'EBUSY'].includes((e as NodeJS.ErrnoException).code ?? '')) { await new Promise(r => setTimeout(r, 20)); continue; }
+      await fs.rm(tmp, { force: true });
+      throw e;
+    }
+  }
+}
+/** The settings on disk. A missing file yields {}; a damaged one is put aside and replaced by the last good save, or is an error without one: saving defaults over it would drop the user's keys. */
+async function readConfig(): Promise<Partial<Config>> {
+  let text: string;
+  try { text = await fs.readFile(FILE, 'utf8'); } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw new Error(`The settings file can't be read: ${(e as Error).message}`);
+  }
+  try { return parseConfig(text); } catch (e) {
+    let good: string, raw: Partial<Config>;
+    try { good = await fs.readFile(BACKUP, 'utf8'); raw = parseConfig(good); } catch { throw new Error(`The settings file can't be read: ${(e as Error).message} (${FILE})`); }
+    await fs.writeFile(path.join(DATA, `config.damaged-${Date.now()}.json`), text, { mode: 0o600 });
+    await writeAtomic(FILE, good);
+    return raw;
+  }
+}
+
 export async function loadConfig(): Promise<Config> {
-  let raw: Partial<Config>;
-  try { raw = JSON.parse(await fs.readFile(FILE, 'utf8')); } catch { return { ...DEFAULTS }; }
+  const raw = await readConfig();
   const rawKeys = raw.keys ?? {};
   const c: Config = { ...DEFAULTS, ...raw, keys: mapKeys(rawKeys, decrypt) };
   // migrate: plaintext -> current format (enc: with OC_KEY, enc2: without); enc2 -> enc: once OC_KEY appears.
@@ -176,9 +214,16 @@ export async function loadConfig(): Promise<Config> {
 
 export async function saveConfig(c: Config) {
   const kc = keyCrypto();
-  const keys = mapKeys(c.keys, k => (k.startsWith(ENC) || k.startsWith(ENC2)) ? k : kc ? ENC + kc.enc(k) : ENC2 + enc2(k));
+  const stored = (k: string) => (k.startsWith(ENC) || k.startsWith(ENC2)) ? k : kc ? ENC + kc.enc(k) : ENC2 + enc2(k);
+  const keys = mapKeys(c.keys, stored);
   await fs.mkdir(DATA, { recursive: true });
-  await fs.writeFile(FILE, JSON.stringify({ ...c, keys }, null, 2), { mode: 0o600 });
+  // The version being replaced becomes the backup, if it is a good one.
+  const old = await fs.readFile(FILE, 'utf8').catch(() => null);
+  let prev: Partial<Config> | null = null;
+  try { prev = old === null ? null : parseConfig(old); } catch { /* damaged: keep the older backup */ }
+  const plain = Object.values(prev?.keys ?? {}).flat().some(k => !k.startsWith(ENC) && !k.startsWith(ENC2)); // never back up a key in plain text
+  if (prev) await writeAtomic(BACKUP, plain ? JSON.stringify({ ...prev, keys: mapKeys(prev.keys!, stored) }, null, 2) : old!);
+  await writeAtomic(FILE, JSON.stringify({ ...c, keys }, null, 2));
 }
 
 export const allProviders = (c: Config) => [...PROVIDERS, ...c.custom];

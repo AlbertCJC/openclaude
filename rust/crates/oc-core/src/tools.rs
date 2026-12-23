@@ -18,6 +18,7 @@ use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -212,6 +213,7 @@ fn run_shell(
     command: &str,
     cwd: &Path,
     timeout_ms: u64,
+    cancel: &AtomicBool,
 ) -> Result<(String, String, String), String> {
     let mut child = jobs::shell_command(command, cwd)
         .spawn()
@@ -234,8 +236,8 @@ fn run_shell(
     let (exit, timed_out) = loop {
         match child.try_wait() {
             Ok(Some(st)) => break (Some(st.code().unwrap_or(-1)), false),
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
+            Ok(None) if Instant::now() >= deadline || cancel.load(Ordering::Relaxed) => {
+                jobs::kill_tree(&mut child);
                 let _ = child.wait();
                 break (None, true);
             }
@@ -278,8 +280,18 @@ fn drain_into(mut pipe: impl std::io::Read, buf: Arc<Mutex<String>>) {
 }
 
 /// The bash tool body: 120s timeout, combined output clipped to 20000 chars.
-fn run(command: &str, ws: &Path) -> Result<String, String> {
-    let (out, err, suffix) = run_shell(command, ws, BASH_TIMEOUT_MS)?;
+/// Sets the flag when dropped: a stopped turn drops the tool call's future,
+/// and the blocking thread behind it sees the flag and kills the command.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn run(command: &str, ws: &Path, cancel: &AtomicBool) -> Result<String, String> {
+    let (out, err, suffix) = run_shell(command, ws, BASH_TIMEOUT_MS, cancel)?;
     Ok(clip(&format!("{out}{err}{suffix}"), CLIP))
 }
 
@@ -793,7 +805,9 @@ pub async fn execute(name: &str, input: &Value) -> Result<String, String> {
                 // is thread-local, spawn_blocking runs elsewhere.
                 let ws = jail::workspace();
                 let command = s("command").to_string();
-                tokio::task::spawn_blocking(move || run(&command, &ws))
+                let guard = CancelOnDrop(Arc::default());
+                let cancel = Arc::clone(&guard.0);
+                tokio::task::spawn_blocking(move || run(&command, &ws, &cancel))
                     .await
                     .map_err(|e| e.to_string())?
             }
@@ -1004,12 +1018,24 @@ mod tests {
     #[test]
     fn bash_foreground_output_and_suffix() {
         let _dir = setup();
-        let (out, _, suffix) = run_shell("echo hello-bash", &jail::workspace(), 10_000).unwrap();
+        let (out, _, suffix) = run_shell(
+            "echo hello-bash",
+            &jail::workspace(),
+            10_000,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert!(out.contains("hello-bash"), "{out}");
         assert_eq!(suffix, "");
 
         // Non-zero exit carries `[exit N]` like the TS exec callback.
-        let (_, _, suffix) = run_shell("exit 3", &jail::workspace(), 10_000).unwrap();
+        let (_, _, suffix) = run_shell(
+            "exit 3",
+            &jail::workspace(),
+            10_000,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(suffix, "\n[exit 3]");
 
         // Timeout kills the child and reports `[exit error]`.
@@ -1017,10 +1043,17 @@ mod tests {
         let cmd = "ping -n 11 127.0.0.1 >nul";
         #[cfg(not(windows))]
         let cmd = "sleep 11";
-        let (_, _, suffix) = run_shell(cmd, &jail::workspace(), 300).unwrap();
+        let (_, _, suffix) =
+            run_shell(cmd, &jail::workspace(), 300, &AtomicBool::new(false)).unwrap();
         assert_eq!(suffix, "\n[exit error]");
         // A failing command still exits cleanly (stderr carries the message).
-        assert!(run_shell("definitely-not-a-command-xyz", &jail::workspace(), 10_000).is_ok());
+        assert!(run_shell(
+            "definitely-not-a-command-xyz",
+            &jail::workspace(),
+            10_000,
+            &AtomicBool::new(false)
+        )
+        .is_ok());
     }
 
     /// fetchPublic #8: private/loopback targets are refused before any dial.
@@ -1210,5 +1243,25 @@ mod tests {
             second.chars().count()
         );
         assert_eq!(format_hits(&[]), "");
+    }
+
+    /// Stop drops the tool call's future: the command must end with it
+    /// instead of running on in the background.
+    #[tokio::test]
+    async fn dropped_bash_call_kills_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        jail::set_workspace(&dir.path().to_string_lossy());
+        let command = if cfg!(windows) {
+            "ping -n 4 127.0.0.1 >NUL & echo x> marker.txt"
+        } else {
+            "sleep 3; echo x > marker.txt"
+        };
+        let input = serde_json::json!({ "command": command });
+        let call = execute("bash", &input);
+        assert!(tokio::time::timeout(Duration::from_millis(500), call)
+            .await
+            .is_err());
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!dir.path().join("marker.txt").exists());
     }
 }

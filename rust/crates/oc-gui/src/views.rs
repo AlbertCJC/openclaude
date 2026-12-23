@@ -28,6 +28,10 @@ impl eframe::App for App {
 
 impl App {
     pub fn render(&mut self, ui: &mut egui::Ui) {
+        if self.cfg_error.is_some() {
+            self.settings_error_gate(ui);
+            return;
+        }
         if self.needs_workspace() && self.view != crate::app::View::Settings {
             self.workspace_gate(ui);
             return;
@@ -46,6 +50,40 @@ impl App {
     }
 
     // ------------------------------------------------------------ startup
+
+    /// Settings that can't be read must not be saved over: stop here until
+    /// the user repairs the file or chooses to start over.
+    fn settings_error_gate(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(90.0);
+                ui.heading("Your settings file can't be read. Nothing has been changed.");
+                ui.add_space(6.0);
+                if let Some(e) = &self.cfg_error {
+                    ui.label(RichText::new(e).weak());
+                }
+                ui.add_space(14.0);
+                if ui.button("Open folder").clicked() {
+                    crate::shell::open_folder(&oc_core::config::data_dir());
+                }
+                ui.add_space(4.0);
+                if ui.button("Try again").clicked() {
+                    self.refresh_cfg();
+                    if self.msgs.is_empty() {
+                        self.chat_workspace = self.cfg.workspace.clone();
+                    }
+                }
+                ui.add_space(4.0);
+                if ui
+                    .button("Start with new settings")
+                    .on_hover_text("Keeps the damaged file. You'll need to add your keys again.")
+                    .clicked()
+                {
+                    self.start_with_new_settings();
+                }
+            });
+        });
+    }
 
     fn workspace_gate(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
@@ -108,7 +146,7 @@ impl App {
                     let label = self.workspace_label();
                     if ui
                         .button(&label)
-                        .on_hover_text(self.cfg.workspace.clone())
+                        .on_hover_text(self.chat_workspace.clone())
                         .clicked()
                     {
                         self.pick_workspace();
@@ -350,22 +388,19 @@ impl App {
             Mode::Auto => "Auto",
             Mode::Plan => "Plan",
         };
+        let mut mode = self.cfg.mode;
         let mut changed = false;
         egui::ComboBox::from_id_salt("mode")
             .selected_text(label)
             .show_ui(ui, |ui| {
                 changed |= ui
-                    .selectable_value(&mut self.cfg.mode, Mode::Ask, "Manual")
+                    .selectable_value(&mut mode, Mode::Ask, "Manual")
                     .changed();
-                changed |= ui
-                    .selectable_value(&mut self.cfg.mode, Mode::Auto, "Auto")
-                    .changed();
-                changed |= ui
-                    .selectable_value(&mut self.cfg.mode, Mode::Plan, "Plan")
-                    .changed();
+                changed |= ui.selectable_value(&mut mode, Mode::Auto, "Auto").changed();
+                changed |= ui.selectable_value(&mut mode, Mode::Plan, "Plan").changed();
             });
         if changed {
-            self.save_cfg();
+            self.update_cfg(|c| c.mode = mode);
         }
     }
 
@@ -378,6 +413,7 @@ impl App {
             Effort::Xhigh => "xhigh",
             Effort::Max => "max",
         };
+        let mut effort = self.cfg.effort;
         let mut changed = false;
         egui::ComboBox::from_id_salt("effort")
             .selected_text(label)
@@ -389,11 +425,11 @@ impl App {
                     (Effort::Xhigh, "xhigh"),
                     (Effort::Max, "max"),
                 ] {
-                    changed |= ui.selectable_value(&mut self.cfg.effort, e, text).changed();
+                    changed |= ui.selectable_value(&mut effort, e, text).changed();
                 }
             });
         if changed {
-            self.save_cfg();
+            self.update_cfg(|c| c.effort = effort);
         }
     }
 
@@ -676,6 +712,9 @@ impl App {
                 });
             }
 
+            if let Some(why) = self.folder_problem.clone() {
+                self.folder_banner(ui, &why);
+            }
             self.slash_menu_ui(ui);
             self.composer_input(ui);
 
@@ -694,7 +733,9 @@ impl App {
                         }
                     } else if ui
                         .add_enabled(
-                            !self.composer.trim().is_empty() || !self.attachments.is_empty(),
+                            self.folder_problem.is_none()
+                                && (!self.composer.trim().is_empty()
+                                    || !self.attachments.is_empty()),
                             egui::Button::new("Send"),
                         )
                         .clicked()
@@ -729,6 +770,23 @@ impl App {
             if self.note.as_deref() == Some(text) {
                 self.note = None;
             }
+        }
+    }
+
+    /// The chat can be read but not continued until it has a usable folder.
+    fn folder_banner(&mut self, ui: &mut egui::Ui, why: &str) {
+        let mut pick = false;
+        egui::Frame::NONE
+            .fill(WARN.gamma_multiply(0.15))
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(why).wrap());
+                if ui.button("Choose folder\u{2026}").clicked() {
+                    pick = true;
+                }
+            });
+        if pick {
+            self.pick_workspace();
         }
     }
 

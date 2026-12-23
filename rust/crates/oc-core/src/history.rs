@@ -83,23 +83,43 @@ pub fn list_chats() -> Vec<Chat> {
     out
 }
 
+/// Whether the chat has a file, readable or not.
+pub fn chat_exists(id: &str) -> bool {
+    file(id).is_ok_and(|f| f.exists())
+}
+
 pub fn load_chat(id: &str) -> Result<Chat, String> {
     let f = file(id)?;
     let text = std::fs::read_to_string(&f).map_err(|e| e.to_string())?;
     serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 
+/// Chat files are changed by load-merge-write from the window's thread, the
+/// engine's and the scheduler's: one at a time.
+fn write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// `saveChat`: merge the patch over the stored chat, then write. Omitted
 /// (`None`) fields keep their old value — a pin toggle must not wipe messages.
+///
+/// A file that exists but can't be read is an error: writing would replace
+/// the whole chat with just the patch.
 pub fn save_chat(patch: &Chat) -> Result<(), String> {
+    let _guard = write_lock();
     let f = file(&patch.id)?;
     if let Some(dir) = f.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let mut c = load_chat(&patch.id).unwrap_or_else(|_| Chat {
-        id: patch.id.clone(),
-        ..Chat::default()
-    });
+    let mut c = if f.exists() {
+        load_chat(&patch.id)?
+    } else {
+        Chat {
+            id: patch.id.clone(),
+            ..Chat::default()
+        }
+    };
     macro_rules! merge {
         ($($field:ident),* $(,)?) => {$(
             if patch.$field.is_some() { c.$field = patch.$field.clone(); }
@@ -118,20 +138,22 @@ pub fn save_chat(patch: &Chat) -> Result<(), String> {
         overhead,
     );
     let text = serde_json::to_string(&c).map_err(|e| e.to_string())?;
-    std::fs::write(&f, text).map_err(|e| e.to_string())
+    crate::config::write_atomic(&f, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// Accumulate token usage onto an existing chat (no-op when it is gone).
 pub fn add_usage(id: &str, input: u64, output: u64) -> Result<(), String> {
+    let _guard = write_lock();
     let mut c = load_chat(id)?;
     let u = c.usage.get_or_insert_with(Usage::default);
     u.input += input;
     u.output += output;
     let text = serde_json::to_string(&c).map_err(|e| e.to_string())?;
-    std::fs::write(file(id)?, text).map_err(|e| e.to_string())
+    crate::config::write_atomic(&file(id)?, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 pub fn delete_chat(id: &str) -> Result<(), String> {
+    let _guard = write_lock();
     let f = file(id)?;
     match std::fs::remove_file(&f) {
         Ok(()) => Ok(()),
@@ -273,5 +295,51 @@ mod tests {
         delete_chat("old").unwrap(); // idempotent
         assert!(load_chat("old").is_err());
         assert_eq!(list_chats().len(), 1);
+    }
+
+    /// Renaming or pinning a chat whose file can't be read right now must
+    /// not replace it with an empty one.
+    #[test]
+    fn unreadable_chat_is_never_overwritten() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        std::fs::create_dir(dir.path().join("chats")).unwrap();
+        let f = dir.path().join("chats").join("c.json");
+        std::fs::write(&f, "{\"id\":\"c\",\"mess").unwrap();
+        let rename = Chat {
+            id: "c".into(),
+            title: Some("new".into()),
+            ..Chat::default()
+        };
+        assert!(save_chat(&rename).is_err());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "{\"id\":\"c\",\"mess");
+    }
+
+    /// The window and the engine write the same chat from two threads.
+    #[test]
+    fn concurrent_saves_lose_nothing() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        let patch = |f: fn(&mut Chat)| {
+            let mut c = Chat {
+                id: "c".into(),
+                ..Chat::default()
+            };
+            f(&mut c);
+            save_chat(&c).unwrap();
+        };
+        for _ in 0..50 {
+            let _ = delete_chat("c");
+            patch(|c| c.title = Some("old".into()));
+            std::thread::scope(|s| {
+                s.spawn(|| patch(|c| c.messages = Some(vec![json!({"id": "m"})])));
+                s.spawn(|| patch(|c| c.title = Some("new".into())));
+            });
+            let c = load_chat("c").unwrap();
+            assert_eq!(c.title.as_deref(), Some("new"));
+            assert_eq!(c.messages.map(|m| m.len()), Some(1));
+        }
     }
 }

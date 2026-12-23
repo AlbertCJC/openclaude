@@ -88,7 +88,7 @@ export async function POST(req: Request) {
       messages: ctx.messages,
       tools: a.tools,
       stopWhen: isStepCount(20),
-      prepareStep: trimStep(ctx.stats.window, overhead),
+      prepareStep: trimStep(ctx.stats.window, overhead + ctx.stats.parts.system + ctx.stats.parts.summary),
       toolApproval: a.toolApproval,
       experimental_toolApprovalSecret: APPROVAL_SECRET,
       onError: ({ error }) => { if (!OVERFLOW.test(errText(error))) console.error(error); }, // overflow is retried below

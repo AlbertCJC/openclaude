@@ -3,8 +3,6 @@
 //! `scripts/check-jail.mjs`.
 //!
 //! Known gaps vs lib/tools.ts (P0 scope, see docs/rust-desktop-plan.md):
-//! - `runWithWorkspace` (AsyncLocalStorage, #13) is not ported; `set_workspace`
-//!   is the process/thread fallback (single-threaded runs, like Node's loop).
 //! - `fetchPublic` / `requestPinned` live in `tools.rs` (P1) with their own
 //!   pin test; the blocked-address matrix is tested through `resolve_public`.
 
@@ -17,12 +15,14 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use thiserror::Error;
 
+tokio::task_local! {
+    // The running turn's folder, like TS AsyncLocalStorage (#13).
+    static SCOPE: PathBuf;
+}
+
 thread_local! {
-    // TS scopes the workspace per request via AsyncLocalStorage (#13); this
-    // thread-local is the setWorkspace fallback. P1's agent loop runs on a
-    // current-thread tokio runtime (like Node's single event loop), so the
-    // workspace stays consistent for one turn; a scope stack for truly
-    // parallel turns is P2+ if a server ever needs it.
+    // The setWorkspace fallback for code outside a turn (tests). A turn never
+    // relies on it: tokio may resume the turn on another thread.
     static WORKSPACE: RefCell<PathBuf> = RefCell::new(initial_workspace());
 }
 
@@ -37,8 +37,17 @@ pub fn set_workspace(w: &str) {
     WORKSPACE.with(|x| *x.borrow_mut() = resolve(w));
 }
 
+/// Run `fut` with `ws` as its workspace, on whichever threads it is polled
+/// (`runWithWorkspace`, #13). Tasks and threads it spawns don't inherit the
+/// scope: hand them the folder explicitly.
+pub async fn with_workspace<F: std::future::Future>(ws: &str, fut: F) -> F::Output {
+    SCOPE.scope(resolve(ws), fut).await
+}
+
 pub fn workspace() -> PathBuf {
-    WORKSPACE.with(|x| x.borrow().clone())
+    SCOPE
+        .try_with(PathBuf::clone)
+        .unwrap_or_else(|_| WORKSPACE.with(|x| x.borrow().clone()))
 }
 
 /// Node `path.resolve` for a single path (cwd-relative, `.`/`..` collapsed,
@@ -682,5 +691,29 @@ mod tests {
             out.push(c);
         }
         out.to_string_lossy().into_owned()
+    }
+
+    /// Two turns in different folders on a shared pool never see each
+    /// other's folder, however often they move between threads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scopes_do_not_leak() {
+        let tasks: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|n| {
+                let dir = std::env::temp_dir().join(n);
+                tokio::spawn(async move {
+                    with_workspace(&dir.to_string_lossy(), async {
+                        for _ in 0..200 {
+                            assert_eq!(workspace(), dir);
+                            tokio::time::sleep(std::time::Duration::from_micros(50)).await;
+                        }
+                    })
+                    .await
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.expect("folder stayed put");
+        }
     }
 }

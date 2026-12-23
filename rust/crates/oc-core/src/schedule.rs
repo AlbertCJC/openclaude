@@ -24,6 +24,10 @@ pub struct Schedule {
     pub created_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missed: Option<Vec<i64>>,
+    /// The folder it was created in; older schedules have none and run in
+    /// the current one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 fn now_ms() -> i64 {
@@ -69,7 +73,7 @@ fn days_from_civil(y: i64, m: u64, d: u64) -> i64 {
     let yoe = y - era * 400;
     let mp = if m > 2 { m - 3 } else { m + 9 };
     let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy as i64;
     era * 146_097 + doe - 719_468
 }
 
@@ -301,7 +305,7 @@ fn write(list: &[Schedule]) -> Result<(), String> {
     std::fs::write(file(), text).map_err(|e| e.to_string())
 }
 
-pub fn add_schedule(cron: &str, prompt: &str) -> Result<Schedule, String> {
+pub fn add_schedule(cron: &str, prompt: &str, workspace: &str) -> Result<Schedule, String> {
     cron_matches(cron, now_ms())?; // validate: throws on a bad spec
     let s = Schedule {
         id: format!("sched-{:08x}", rand::random::<u32>()),
@@ -311,6 +315,7 @@ pub fn add_schedule(cron: &str, prompt: &str) -> Result<Schedule, String> {
         last_run: None,
         created_at: Some(now_ms()),
         missed: None,
+        workspace: Some(workspace.to_string()),
     };
     let mut list = list_schedules();
     list.push(s.clone());
@@ -385,10 +390,17 @@ pub async fn run_headless(s: &Schedule) {
         Err(_) => return,
     };
     c.mode = crate::config::Mode::Auto;
+    if let Some(ws) = s.workspace.as_deref().filter(|w| !w.is_empty()) {
+        c.workspace = ws.to_string();
+        if !std::path::Path::new(ws).is_dir() {
+            let why = format!("Scheduled run skipped: folder not found: {ws}");
+            save_run(s, &why, &c.workspace);
+            return;
+        }
+    }
     if c.workspace.is_empty() {
         return;
     }
-    crate::jail::set_workspace(&c.workspace);
     let opts = crate::agent::PrepareOpts {
         headless: true,
         chat_id: None,
@@ -429,10 +441,10 @@ pub async fn run_headless(s: &Schedule) {
         Ok(r) => r.text,
         Err(e) => format!("Scheduled run failed: {e}"),
     };
-    save_run(s, &text);
+    save_run(s, &text, &c.workspace);
 }
 
-fn save_run(s: &Schedule, text: &str) {
+fn save_run(s: &Schedule, text: &str, workspace: &str) {
     let now = now_ms();
     let id = format!("{}-{now}", s.id);
     let title: String = s.prompt.chars().take(50).collect();
@@ -453,6 +465,7 @@ fn save_run(s: &Schedule, text: &str) {
         title: Some(format!("\u{23f0} {title}")),
         updated: Some(now),
         messages: Some(messages),
+        workspace: Some(workspace.to_string()),
         ..crate::history::Chat::default()
     });
 }
@@ -600,6 +613,7 @@ mod tests {
             last_run: None,
             created_at: Some(0),
             missed: None,
+            workspace: None,
         };
         let now = 1_000_000_000_000i64;
         assert!(due(&s, now));
@@ -631,11 +645,11 @@ mod tests {
         let _g = env_lock();
         let dir = tempfile::tempdir().expect("tempdir");
         std::env::set_var("OPENCLAUDE_DATA", dir.path());
-        let s = add_schedule("* * * * *", "say hi").expect("add");
+        let s = add_schedule("* * * * *", "say hi", "/tmp/x").expect("add");
         assert!(s.id.starts_with("sched-"));
         assert!(s.enabled);
         assert!(
-            add_schedule("bad cron", "x").is_err(),
+            add_schedule("bad cron", "x", "").is_err(),
             "a bad spec never stores"
         );
         let list = list_schedules();
@@ -657,12 +671,66 @@ mod tests {
         let _g = env_lock();
         let dir = tempfile::tempdir().expect("tempdir");
         std::env::set_var("OPENCLAUDE_DATA", dir.path());
-        let s = add_schedule("* * * * *", "say hi").expect("add");
+        let s = add_schedule("* * * * *", "say hi", "/tmp/x").expect("add");
         set_schedule_enabled(&s.id, false).expect("disable");
         let list = list_schedules();
         assert!(!list[0].enabled);
         assert_eq!(list[0].cron, "* * * * *");
         assert_eq!(list[0].prompt, "say hi");
         set_schedule_enabled("nope", true).expect_err("unknown id");
+    }
+
+    /// A schedule runs in the folder it was made for, not in whichever is
+    /// open when it fires; without that folder it runs nowhere.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the lock guards OPENCLAUDE_DATA for the whole test
+    async fn scheduled_run_uses_its_folder() {
+        use crate::test_support::{spawn_mock, text_turn, tool_turn, Record};
+        let _g = env_lock();
+        let data = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENCLAUDE_DATA", data.path());
+        let (own, open) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(own.path().join("mine.txt"), "").unwrap();
+        let mock = spawn_mock(std::sync::Arc::new(|r: &Record| {
+            let body = if r.body.contains("tool_call_id") {
+                text_turn("done")
+            } else {
+                tool_turn(&[("l", "list_files", serde_json::json!({}))])
+            };
+            (200, "text/event-stream".into(), body)
+        }));
+        let own_path = own.path().to_string_lossy().into_owned();
+        crate::config::save(&crate::config::Config {
+            custom: vec![serde_json::from_value(serde_json::json!({
+                "id": "mock", "name": "Mock", "baseURL": mock.base_url, "baseUrl": mock.base_url,
+                "keyName": "Mock", "example": "mock/x", "local": true
+            }))
+            .unwrap()],
+            model: "mock/x".into(),
+            memory: Some(false),
+            workspace: open.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        let s = add_schedule("0 9 * * *", "list", &own_path).unwrap();
+        assert_eq!(list_schedules()[0].workspace, Some(own_path.clone()));
+
+        run_headless(&s).await;
+        let last = mock.requests.lock().unwrap().last().unwrap().body.clone();
+        assert!(last.contains("mine.txt"), "{last}");
+        assert_eq!(
+            crate::history::list_chats()[0].workspace,
+            Some(own_path.clone())
+        );
+
+        let asked = mock.requests.lock().unwrap().len();
+        drop(own);
+        run_headless(&s).await;
+        assert_eq!(mock.requests.lock().unwrap().len(), asked);
+        let skipped = format!("Scheduled run skipped: folder not found: {own_path}");
+        assert!(crate::history::list_chats()
+            .iter()
+            .filter_map(|c| c.messages.as_ref())
+            .any(|m| m[1]["parts"][0]["text"] == skipped.as_str()));
     }
 }

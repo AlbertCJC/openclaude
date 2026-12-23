@@ -95,7 +95,7 @@ export default function Page() {
     window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k);
   }, []);
   const [modelGroups, setModelGroups] = useState<ModelGroup[] | null>(null); // models from providers with a key (or a running local server)
-  useEffect(() => { fetch('/api/config').then(r => r.json()).then(setCfg); }, []);
+  useEffect(() => { fetch('/api/config').then(async r => { const j = await r.json(); if (r.ok) setCfg(j); else setNote(j.error); }); }, []);
   /** Saves a config patch; false when cancelled or rejected (the reason is shown). */
   const saveChain = useRef<Promise<boolean>>(Promise.resolve(true));
   const save = (p: Partial<Cfg>): Promise<boolean> => {

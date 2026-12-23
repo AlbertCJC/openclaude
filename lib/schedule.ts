@@ -3,7 +3,7 @@ import path from 'path';
 import { randomUUID } from 'crypto';
 import { DATA, loadConfig } from './config';
 
-export type Schedule = { id: string; cron: string; prompt: string; enabled: boolean; lastRun?: number; createdAt?: number; missed?: number[] };
+export type Schedule = { id: string; cron: string; prompt: string; enabled: boolean; lastRun?: number; createdAt?: number; missed?: number[]; workspace?: string };
 const FILE = path.join(DATA, 'schedules.json');
 
 export const listSchedules = async (): Promise<Schedule[]> => JSON.parse(await fs.readFile(FILE, 'utf8').catch(() => '[]'));
@@ -26,9 +26,9 @@ export function cronMatches(cron: string, d: Date) {
     && field(f[3], d.getMonth() + 1, 1, 12) && field(f[4], d.getDay(), 0, 6);
 }
 
-export async function addSchedule(cron: string, prompt: string) {
+export async function addSchedule(cron: string, prompt: string, workspace: string) {
   cronMatches(cron, new Date()); // validate
-  const s: Schedule = { id: `sched-${randomUUID().slice(0, 8)}`, cron, prompt, enabled: true, createdAt: Date.now() };
+  const s: Schedule = { id: `sched-${randomUUID().slice(0, 8)}`, cron, prompt, enabled: true, createdAt: Date.now(), workspace };
   await write([...await listSchedules(), s]);
   ensureScheduler();
   return s;
@@ -62,12 +62,20 @@ async function recordMissed() {
   if (changed) await write(list);
 }
 
-async function runHeadless(s: Schedule) {
+/** One scheduled run in the schedule's own folder (older schedules have none and use the current one). Exported for its check script. */
+export async function runHeadless(s: Schedule) {
   const { generateText, isStepCount } = await import('ai');
   const { prepareAgent } = await import('./agent');
   const { saveChat } = await import('./history');
   const { runWithWorkspace } = await import('./tools');
-  const c = { ...await loadConfig(), mode: 'auto' as const };
+  const cfg = await loadConfig();
+  const c = { ...cfg, workspace: s.workspace || cfg.workspace, mode: 'auto' as const };
+  const id = `${s.id}-${Date.now()}`;
+  const save = (text: string) => saveChat({ id, title: `⏰ ${s.prompt.slice(0, 50)}`, updated: Date.now(), workspace: c.workspace, messages: [
+    { id: `${id}-u`, role: 'user', parts: [{ type: 'text', text: s.prompt }] },
+    { id: `${id}-a`, role: 'assistant', parts: [{ type: 'text', text }] },
+  ] });
+  if (s.workspace && !await fs.stat(s.workspace).then(x => x.isDirectory(), () => false)) return save(`Scheduled run skipped: folder not found: ${s.workspace}`);
   // #13: run the whole headless turn inside its workspace scope, like the chat route does.
   await runWithWorkspace(c.workspace, async () => {
     const a = await prepareAgent(c, s.prompt, { headless: true });
@@ -84,11 +92,7 @@ async function runHeadless(s: Schedule) {
       });
       text = r.text;
     } catch (e) { text = `Scheduled run failed: ${(e as Error).message}`; }
-    const id = `${s.id}-${Date.now()}`;
-    await saveChat({ id, title: `⏰ ${s.prompt.slice(0, 50)}`, updated: Date.now(), messages: [
-      { id: `${id}-u`, role: 'user', parts: [{ type: 'text', text: s.prompt }] },
-      { id: `${id}-a`, role: 'assistant', parts: [{ type: 'text', text }] },
-    ] });
+    await save(text);
   });
 }
 

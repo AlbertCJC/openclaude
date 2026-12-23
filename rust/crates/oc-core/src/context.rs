@@ -553,11 +553,15 @@ pub fn learn_overhead(chat_id: Option<&str>, real_input: Option<u64>, estimate_n
     });
 }
 
+/// Estimated tokens of a request's messages.
+pub fn message_tokens(messages: &[Msg]) -> u64 {
+    tokens(serde_json::to_string(messages).unwrap_or_default().len())
+}
+
 /// `prepareStep`: if one turn's own tool calls push the payload past 90%,
 /// clip tool results older than the last two messages.
 pub fn trim_step(window: u64, overhead: u64, messages: &[Msg]) -> Option<Vec<Msg>> {
-    let json = serde_json::to_string(messages).unwrap_or_default();
-    if ((tokens(json.len()) + overhead) as f64) < 0.9 * (window as f64) {
+    if ((message_tokens(messages) + overhead) as f64) < 0.9 * (window as f64) {
         return None;
     }
     let n = messages.len();
@@ -579,6 +583,30 @@ pub fn trim_step(window: u64, overhead: u64, messages: &[Msg]) -> Option<Vec<Msg
     )
 }
 
+/// The last resort when a request in the middle of a turn is still rejected
+/// as too long: clip every long tool result, the newest included. `None` when
+/// there is nothing left to clip.
+pub fn trim_all_tools(messages: &[Msg]) -> Option<Vec<Msg>> {
+    let mut clipped = false;
+    let out = messages
+        .iter()
+        .map(|msg| match msg {
+            Msg::Tool {
+                tool_call_id,
+                content,
+            } if content.len() > OLD_TOOL_CHARS => {
+                clipped = true;
+                Msg::Tool {
+                    tool_call_id: tool_call_id.clone(),
+                    content: clip(content, OLD_TOOL_CHARS, " to fit the context window"),
+                }
+            }
+            other => other.clone(),
+        })
+        .collect();
+    clipped.then_some(out)
+}
+
 /// The provider's "too long" errors, whichever wording it uses (#48).
 pub fn is_overflow(msg: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -591,12 +619,15 @@ pub fn is_overflow(msg: &str) -> bool {
 /// The model rejected the prompt as too long: remember a smaller window for
 /// it so the next estimate compacts earlier (halving, floor 2000).
 pub fn shrink_window(c: &Config) -> Result<(), String> {
-    let mut fresh = crate::config::load().map_err(|e| e.to_string())?;
     let half = (window_for(c, &c.model, None) / 2).max(2000);
-    let mut cw = fresh.context_windows.clone().unwrap_or_default();
-    cw.insert(c.model.clone(), half);
-    fresh.context_windows = Some(cw);
-    crate::config::save(&fresh).map_err(|e| e.to_string())
+    crate::config::update(|fresh| {
+        fresh
+            .context_windows
+            .get_or_insert_default()
+            .insert(c.model.clone(), half);
+    })
+    .map(drop)
+    .map_err(|e| e.to_string())
 }
 
 /// A summarizer backed by a real (mock) provider: non-tools streaming call,

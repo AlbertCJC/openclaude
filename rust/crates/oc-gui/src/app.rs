@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 use crate::engine::{Cmd, Engine, Ev, ModelGroup};
 use crate::logic::{
     self, folder_name, new_id, slash_insert, slash_matches, title_from, ui_from_value, with_refs,
-    Block, Queue, QueueItem, Recall, Role, ToolUi, UiMsg, HISTORY_CAP, QUEUE_CAP,
+    Block, ChatFolder, Queue, QueueItem, Recall, Role, ToolUi, UiMsg, HISTORY_CAP, QUEUE_CAP,
 };
 use eframe::egui;
 use egui_commonmark::CommonMarkCache;
@@ -55,11 +55,17 @@ pub enum Bg {
 pub struct App {
     pub engine: Engine,
     pub cfg: Config,
+    /// The settings file can't be read; nothing may be saved over it.
+    pub cfg_error: Option<String>,
     /// Startup: inline single-field key entry (P4b owns the full forms).
     pub key_input: String,
 
     pub chat_id: String,
     pub title: String,
+    /// The folder this chat works in; `cfg.workspace` is where new chats start.
+    pub chat_workspace: String,
+    /// Why this chat can't run: its folder is gone or too broad.
+    pub folder_problem: Option<String>,
     pub msgs: Vec<UiMsg>,
     pub chats: Vec<Chat>,
 
@@ -103,18 +109,25 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let cfg = config::load().unwrap_or_default();
+        let (cfg, cfg_error) = match config::load() {
+            Ok(c) => (c, None),
+            Err(e) => (Config::default(), Some(e.to_string())),
+        };
         let ctx = cc.egui_ctx.clone();
         let engine = Engine::new(Arc::new(move || ctx.request_repaint()));
         let (bg_tx, bg_rx) = std::sync::mpsc::channel();
         // #15: record runs missed while the app was closed, then tick.
         oc_core::schedule::ensure_scheduler();
+        let chat_workspace = cfg.workspace.clone();
         App {
             engine,
             cfg,
+            cfg_error,
             key_input: String::new(),
             chat_id: new_id(),
             title: String::new(),
+            chat_workspace,
+            folder_problem: None,
             msgs: Vec::new(),
             chats: history::list_chats(),
             composer: String::new(),
@@ -198,6 +211,13 @@ impl App {
                 Ev::Compacted { stats } => {
                     self.meter = Some(stats);
                     self.refresh_chats();
+                }
+                Ev::Saved { chat_id } => {
+                    self.refresh_chats();
+                    // Reopened before the stopped turn was written: show it.
+                    if chat_id == self.chat_id && !self.busy {
+                        self.reload_messages();
+                    }
                 }
                 Ev::Models(groups) => self.models = Some(groups),
                 Ev::McpStatus(status) => self.st.mcp_status = Some(status),
@@ -337,7 +357,7 @@ impl App {
 
     /// Returns true when the item starts a turn (busy follows).
     pub fn deliver(&mut self, text: String, files: Vec<String>) -> bool {
-        let cmds = commands::slash_commands(&self.cfg);
+        let cmds = commands::slash_commands(&self.chat_cfg());
         if let Some((name, arg)) = commands::parse_command(&text, &cmds) {
             let builtin = commands::builtin_commands().iter().any(|c| c.name == name);
             if builtin {
@@ -346,7 +366,7 @@ impl App {
             }
             // Skill or `.claude/commands` file: expand server-side style
             // (TS runSkill), then the turn gets that skill's grants.
-            return match skills::load_skill(&self.cfg, &name, &arg, By::User) {
+            return match skills::load_skill(&self.chat_cfg(), &name, &arg, By::User) {
                 Ok(l) => {
                     self.start_turn(text, Some((name, l.text)), files);
                     true
@@ -362,6 +382,7 @@ impl App {
     }
 
     fn start_turn(&mut self, text: String, skill: Option<(String, String)>, files: Vec<String>) {
+        self.refresh_cfg();
         let display = with_refs(&text, &files);
         self.msgs.push(UiMsg {
             id: new_id(),
@@ -378,6 +399,7 @@ impl App {
             prompt: text,
             skill,
             files,
+            workspace: self.chat_workspace.clone(),
         });
     }
 
@@ -386,9 +408,12 @@ impl App {
         if self.composer.trim().is_empty() && self.attachments.is_empty() {
             return;
         }
+        if self.folder_problem.is_some() {
+            return; // the banner says why, and the text stays in the box
+        }
         let text = std::mem::take(&mut self.composer);
         let files = std::mem::take(&mut self.attachments);
-        let cmds = commands::slash_commands(&self.cfg);
+        let cmds = commands::slash_commands(&self.chat_cfg());
         let local = commands::parse_command(&text, &cmds)
             .is_some_and(|(name, _)| commands::builtin_commands().iter().any(|c| c.name == name));
         if self.busy && !local {
@@ -445,13 +470,13 @@ impl App {
 
     /// The slash menu's rows for the current input (empty = closed).
     pub fn slash_menu(&self) -> Vec<usize> {
-        slash_matches(&self.composer, &commands::slash_commands(&self.cfg))
+        slash_matches(&self.composer, &commands::slash_commands(&self.chat_cfg()))
     }
 
     /// Enter/Tab on the highlighted slash row: replace the composer, or
     /// submit when the input already is exactly `/name`.
     pub fn slash_pick(&mut self, submit_instead: bool) {
-        let cmds = commands::slash_commands(&self.cfg);
+        let cmds = commands::slash_commands(&self.chat_cfg());
         let matches = slash_matches(&self.composer, &cmds);
         if matches.is_empty() {
             return;
@@ -480,12 +505,12 @@ impl App {
     fn run_builtin(&mut self, name: &str, arg: &str) {
         match name {
             "plan" | "auto" | "ask" => {
-                self.cfg.mode = match name {
+                let mode = match name {
                     "plan" => Mode::Plan,
                     "auto" => Mode::Auto,
                     _ => Mode::Ask,
                 };
-                self.save_cfg();
+                self.update_cfg(|c| c.mode = mode);
             }
             "model" => {
                 if arg.is_empty() {
@@ -494,26 +519,25 @@ impl App {
                         self.cfg.model
                     ));
                 } else {
-                    self.cfg.model = arg.to_string();
-                    self.save_cfg();
+                    self.set_model(arg.to_string());
                 }
             }
             "effort" => match arg {
                 "low" | "medium" | "high" | "xhigh" | "max" => {
-                    self.cfg.effort = match arg {
+                    let effort = match arg {
                         "low" => Effort::Low,
                         "medium" => Effort::Medium,
                         "high" => Effort::High,
                         "xhigh" => Effort::Xhigh,
                         _ => Effort::Max,
                     };
-                    self.save_cfg();
+                    self.update_cfg(|c| c.effort = effort);
                 }
                 _ => self.note = Some("Usage: /effort low|medium|high|xhigh|max".into()),
             },
             "clear" => self.new_chat(),
             "help" => {
-                let list = commands::slash_commands(&self.cfg)
+                let list = commands::slash_commands(&self.chat_cfg())
                     .iter()
                     .map(|c| {
                         format!(
@@ -598,10 +622,10 @@ impl App {
             return;
         }
         let rows = if arg.is_empty() {
-            memory::list_memories(&self.cfg.workspace, 50)
+            memory::list_memories(&self.chat_workspace, 50)
         } else {
             let embed = memory::embedder(&self.cfg);
-            memory::search_memory(arg, &self.cfg.workspace, embed.as_deref(), Some(20))
+            memory::search_memory(arg, &self.chat_workspace, embed.as_deref(), Some(20))
         };
         match rows {
             Ok(list) if !list.is_empty() => {
@@ -638,6 +662,7 @@ impl App {
         self.engine.send(Cmd::Compact {
             turn: self.turn_seq,
             chat_id: self.chat_id.clone(),
+            workspace: self.chat_workspace.clone(),
         });
     }
 
@@ -647,13 +672,35 @@ impl App {
         self.engine.send(Cmd::Cancel);
         self.turn_seq += 1; // invalidate the dying turn's late events
         self.busy = false;
-        self.pending = None; // dropped reply = denied
+        // Dropped reply = denied; that call never started.
+        let unanswered = self.pending.take().map(|p| p.id);
+        for b in self.msgs.iter_mut().flat_map(|m| m.blocks.iter_mut()) {
+            if let Block::Tool {
+                call_id,
+                state,
+                output,
+                ..
+            } = b
+            {
+                if *state == ToolUi::Running {
+                    *state = ToolUi::Denied;
+                    let why = if unanswered.as_ref() == Some(call_id) {
+                        logic::NOT_RUN_TOOL
+                    } else {
+                        logic::STOPPED_TOOL
+                    };
+                    *output = why.to_string();
+                }
+            }
+        }
         self.live_used = None;
     }
 
     pub fn new_chat(&mut self) {
         self.stop();
         self.chat_id = new_id();
+        self.chat_workspace = self.cfg.workspace.clone();
+        self.folder_problem = None;
         self.title.clear();
         self.msgs.clear();
         self.queue = Queue::default();
@@ -679,15 +726,24 @@ impl App {
         self.stop();
         self.queue = Queue::default();
         self.chat_id = c.id.clone();
+        let exists = |p: &str| std::path::Path::new(p).is_dir();
+        let (folder, problem) =
+            match logic::chat_folder(c.workspace.as_deref(), &self.cfg.workspace, exists) {
+                ChatFolder::Ready(ws) => (ws, None),
+                ChatFolder::Missing(ws) => {
+                    let why = format!("This chat's folder no longer exists: {ws}");
+                    (ws, Some(why))
+                }
+                ChatFolder::Unsafe(ws) => {
+                    let why = format!("This chat's folder is too broad to work in: {ws}");
+                    (ws, Some(why))
+                }
+            };
+        self.chat_workspace = folder;
+        self.folder_problem = problem;
         self.view = View::Chat;
         self.title = c.title.clone().unwrap_or_default();
-        self.msgs = c
-            .messages
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .filter_map(ui_from_value)
-            .collect();
+        self.msgs = ui_msgs(&c);
         self.meter = None;
         self.error = None;
         self.note = None;
@@ -698,22 +754,36 @@ impl App {
         self.md_caches.clear();
     }
 
+    fn reload_messages(&mut self) {
+        if let Ok(c) = history::load_chat(&self.chat_id) {
+            self.msgs = ui_msgs(&c);
+            self.md_caches.clear();
+        }
+    }
+
     pub fn delete_chat(&mut self, id: &str) {
-        let _ = history::delete_chat(id);
+        // The engine deletes the file, after any running turn has let go of it.
+        self.engine.send(Cmd::Delete {
+            chat_id: id.to_string(),
+        });
+        self.chats.retain(|c| c.id != id);
+        self.confirm_del = None;
         if id == self.chat_id {
             self.new_chat();
-        } else {
-            self.refresh_chats();
         }
     }
 
     pub fn rename_chat(&mut self, id: &str, title: &str) {
-        let _ = history::save_chat(&Chat {
+        let saved = history::save_chat(&Chat {
             id: id.to_string(),
             title: Some(title.to_string()),
             updated: Some(now_ms()),
             ..Chat::default()
         });
+        if let Err(e) = saved {
+            self.note = Some(format!("Not renamed: {e}"));
+            return;
+        }
         if id == self.chat_id {
             self.title = title.to_string();
         }
@@ -727,16 +797,47 @@ impl App {
 
     // ------------------------------------------------------------ config
 
-    pub fn save_cfg(&mut self) {
-        if let Err(e) = config::save(&self.cfg) {
-            self.note = Some(format!("Settings not saved: {e}"));
+    /// Change settings: `f` runs on what is on disk now, so changes made by
+    /// the web version or the engine since we last looked survive.
+    pub fn update_cfg(&mut self, f: impl FnOnce(&mut Config)) -> bool {
+        match config::update(f) {
+            Ok(c) => {
+                self.cfg = c;
+                true
+            }
+            Err(e) => {
+                self.note = Some(format!("Settings not saved: {e}"));
+                false
+            }
         }
+    }
+
+    /// Show what is on disk, which is what the engine will act on.
+    pub fn refresh_cfg(&mut self) {
+        match config::load() {
+            Ok(c) => {
+                self.cfg = c;
+                self.cfg_error = None;
+            }
+            Err(e) => self.cfg_error = Some(e.to_string()),
+        }
+    }
+
+    /// The settings file is damaged beyond recovery and the user chose to
+    /// start over; the damaged file is kept beside the new one.
+    pub fn start_with_new_settings(&mut self) {
+        if let Err(e) = config::reset_damaged() {
+            self.cfg_error = Some(e.to_string());
+            return;
+        }
+        self.refresh_cfg();
+        self.new_chat();
     }
 
     /// `/trust`: allow this folder's `.claude/settings.json` hooks to run.
     /// PROTECTED, so the native confirm guards it like any other patch.
     pub fn trust_workspace(&mut self) {
-        let ws = self.cfg.workspace.clone();
+        let ws = self.chat_workspace.clone();
         if ws.is_empty() {
             self.note = Some("Open a project folder first.".into());
             return;
@@ -797,26 +898,60 @@ impl App {
             ));
             return;
         }
-        self.cfg.keys.entry(pid).or_default().push(key);
-        self.save_cfg();
-        self.key_input.clear();
-        if self.error.is_none() {
-            self.note = Some("Key saved.".into());
+        if !self.update_cfg(|c| c.keys.entry(pid).or_default().push(key)) {
+            return; // the note says why; the key stays in the box
         }
+        self.key_input.clear();
+        self.note = Some("Key saved.".into());
         self.models_requested = false; // refetch the catalog now it's usable
         self.models = None;
     }
 
+    /// Choose the folder to work in. A chat belongs to one folder, so with
+    /// messages on screen this starts a new chat there; a chat whose folder
+    /// is gone is pointed at the new one instead.
     pub fn pick_workspace(&mut self) {
-        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-            self.cfg.workspace = dir.to_string_lossy().into_owned();
-            self.save_cfg();
+        let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let dir = dir.to_string_lossy().into_owned();
+        if jail::unsafe_workspace(&dir) {
+            self.note = Some(
+                "Your home folder or a drive root is too broad to work in. Choose a project folder."
+                    .into(),
+            );
+            return;
+        }
+        if self.folder_problem.is_some() {
+            let _ = history::save_chat(&Chat {
+                id: self.chat_id.clone(),
+                workspace: Some(dir.clone()),
+                ..Chat::default()
+            });
+            self.chat_workspace = dir;
+            self.folder_problem = None;
+            return;
+        }
+        if !self.update_cfg(|c| c.workspace = dir) {
+            return;
+        }
+        if self.msgs.is_empty() {
+            self.chat_workspace = self.cfg.workspace.clone();
+        } else {
+            self.new_chat();
+        }
+    }
+
+    /// The config as this chat sees it: same settings, its own folder.
+    fn chat_cfg(&self) -> Config {
+        Config {
+            workspace: self.chat_workspace.clone(),
+            ..self.cfg.clone()
         }
     }
 
     pub fn set_model(&mut self, id: String) {
-        self.cfg.model = id;
-        self.save_cfg();
+        self.update_cfg(|c| c.model = id);
         self.pop = Pop::None;
         self.meter = None; // window belongs to the old model
     }
@@ -835,7 +970,7 @@ impl App {
     }
 
     pub fn workspace_label(&self) -> String {
-        let name = folder_name(&self.cfg.workspace);
+        let name = folder_name(&self.chat_workspace);
         if name.is_empty() {
             "Open folder".to_string()
         } else {
@@ -872,6 +1007,15 @@ impl App {
             })
             .unwrap_or_else(|| "New chat".into())
     }
+}
+
+fn ui_msgs(c: &Chat) -> Vec<UiMsg> {
+    c.messages
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(ui_from_value)
+        .collect()
 }
 
 pub fn now_ms() -> i64 {
