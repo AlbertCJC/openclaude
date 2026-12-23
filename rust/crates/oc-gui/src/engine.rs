@@ -33,11 +33,17 @@ pub enum Cmd {
         prompt: String,
         skill: Option<(String, String)>,
         files: Vec<String>,
+        /// The chat's folder (not necessarily the config's current one).
+        workspace: String,
     },
     /// Abort the running turn (pending approvals deny themselves).
     Cancel,
     /// Manual `/compact`: force-summarize this chat's history.
-    Compact { turn: u64, chat_id: String },
+    Compact {
+        turn: u64,
+        chat_id: String,
+        workspace: String,
+    },
     /// Delete a chat; its running turn, if any, is stopped and not saved.
     Delete { chat_id: String },
     /// Refresh the model catalog (providers with a key, plus local servers).
@@ -285,6 +291,7 @@ async fn supervisor(
                 prompt,
                 skill,
                 files,
+                workspace,
             } => {
                 let tagged = Tagged::new(ev_tx.clone(), turn);
                 let live = Live::default();
@@ -292,17 +299,24 @@ async fn supervisor(
                 slot.start(
                     chat_id.clone(),
                     tokio::spawn(async move {
-                        run_send(chat_id, prompt, skill, files, live2, &tagged, &rp).await;
+                        run_send(
+                            chat_id, prompt, skill, files, workspace, live2, &tagged, &rp,
+                        )
+                        .await;
                     }),
                     live,
                 );
             }
-            Cmd::Compact { turn, chat_id } => {
+            Cmd::Compact {
+                turn,
+                chat_id,
+                workspace,
+            } => {
                 let tagged = Tagged::new(ev_tx.clone(), turn);
                 slot.start(
                     chat_id.clone(),
                     tokio::spawn(async move {
-                        run_compact(chat_id, &tagged, &rp).await;
+                        run_compact(chat_id, workspace, &tagged, &rp).await;
                     }),
                     Live::default(),
                 );
@@ -346,17 +360,19 @@ struct TurnAcc {
     last: Option<(u64, u64)>,
 }
 
+#[allow(clippy::too_many_arguments)] // one call site, unpacking Cmd::Send
 async fn run_send(
     chat_id: String,
     prompt: String,
     skill: Option<(String, String)>,
     files: Vec<String>,
+    workspace: String,
     live: Live,
     ev: &Tagged,
     repaint: &Repaint,
 ) {
     let cfg0 = match config::load() {
-        Ok(c) => c,
+        Ok(c) => Config { workspace, ..c },
         Err(e) => {
             emit(ev, repaint, Ev::Error(format!("config: {e}")));
             emit(ev, repaint, Ev::TurnDone { stats: None });
@@ -618,7 +634,12 @@ async fn run_send(
                         );
                         let _ = context::shrink_window(&cfg);
                         match config::load() {
-                            Ok(fresh) => cfg = fresh,
+                            Ok(fresh) => {
+                                cfg = Config {
+                                    workspace: cfg.workspace,
+                                    ..fresh
+                                }
+                            }
                             Err(_) => break,
                         }
                         continue;
@@ -634,9 +655,9 @@ async fn run_send(
     fail(ev, repaint, "Config could not be reloaded.".into());
 }
 
-async fn run_compact(chat_id: String, ev: &Tagged, repaint: &Repaint) {
+async fn run_compact(chat_id: String, workspace: String, ev: &Tagged, repaint: &Repaint) {
     let cfg0 = match config::load() {
-        Ok(c) => c,
+        Ok(c) => Config { workspace, ..c },
         Err(e) => {
             emit(ev, repaint, Ev::Error(format!("config: {e}")));
             return;

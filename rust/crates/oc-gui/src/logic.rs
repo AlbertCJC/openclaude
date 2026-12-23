@@ -151,6 +151,37 @@ pub fn slash_insert(input: &str, cmd: &Command) -> Option<String> {
     (input.trim_end() != format!("/{}", cmd.name)).then_some(insert)
 }
 
+// ----------------------------------------------------------- chat folder
+
+/// Where a reopened chat works.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChatFolder {
+    Ready(String),
+    /// The folder was moved or deleted since.
+    Missing(String),
+    /// A home folder or drive root, saved by an older version.
+    Unsafe(String),
+}
+
+/// A chat keeps the folder it was started in; one saved without a folder
+/// uses the current one.
+pub fn chat_folder(
+    saved: Option<&str>,
+    current: &str,
+    exists: impl Fn(&str) -> bool,
+) -> ChatFolder {
+    let Some(ws) = saved.filter(|w| !w.is_empty()) else {
+        return ChatFolder::Ready(current.to_string());
+    };
+    if !exists(ws) {
+        ChatFolder::Missing(ws.to_string())
+    } else if oc_core::jail::unsafe_workspace(ws) {
+        ChatFolder::Unsafe(ws.to_string())
+    } else {
+        ChatFolder::Ready(ws.to_string())
+    }
+}
+
 // ------------------------------------------------------- overflow (#48/#13)
 
 #[derive(Debug, PartialEq)]
@@ -844,5 +875,33 @@ mod tests {
         assert_eq!(p["state"], "output-denied");
         assert_eq!(p["output"], STOPPED_TOOL);
         assert_eq!(p["input"]["command"], "x");
+    }
+
+    #[test]
+    fn chat_folder_matrix() {
+        let (own, cur) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let own = own.path().to_string_lossy().into_owned();
+        let cur = cur.path().to_string_lossy().into_owned();
+        let there = |p: &str| p != "/gone";
+        assert_eq!(
+            chat_folder(Some(&own), &cur, there),
+            ChatFolder::Ready(own.clone()),
+            "the chat's own folder wins"
+        );
+        for none in [None, Some("")] {
+            assert_eq!(
+                chat_folder(none, &cur, there),
+                ChatFolder::Ready(cur.clone())
+            );
+        }
+        assert_eq!(
+            chat_folder(Some("/gone"), &cur, there),
+            ChatFolder::Missing("/gone".into())
+        );
+        let home = oc_core::config::home_dir().to_string_lossy().into_owned();
+        assert_eq!(
+            chat_folder(Some(&home), &cur, there),
+            ChatFolder::Unsafe(home.clone())
+        );
     }
 }

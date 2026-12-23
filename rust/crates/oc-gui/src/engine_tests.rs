@@ -186,6 +186,7 @@ impl Rig {
             prompt: prompt.into(),
             skill: None,
             files: vec![],
+            workspace: self.ws.path().to_string_lossy().into_owned(),
         });
     }
 
@@ -321,4 +322,29 @@ fn deleted_running_chat_stays_deleted() {
     });
     std::thread::sleep(Duration::from_millis(100));
     assert!(!history::chat_exists("c1"));
+}
+
+/// A chat works in its own folder even when the app's current one differs.
+#[test]
+fn turn_runs_in_the_chats_folder() {
+    let server = serve(|n, _| match n {
+        1 => call("w1", "write_file", json!({"path":"a.txt","content":"hi"})),
+        _ => text("ok"),
+    });
+    let rig = Rig::new(&server);
+    let own = tempfile::tempdir().unwrap();
+    let own_path = own.path().to_string_lossy().into_owned();
+    rig.engine.send(Cmd::Send {
+        turn: 1,
+        chat_id: "c1".into(),
+        prompt: "go".into(),
+        skill: None,
+        files: vec![],
+        workspace: own_path.clone(),
+    });
+    rig.turn_done();
+    assert!(own.path().join("a.txt").exists());
+    assert!(!rig.ws.path().join("a.txt").exists());
+    let chat = history::load_chat("c1").unwrap();
+    assert_eq!(chat.workspace, Some(own_path));
 }

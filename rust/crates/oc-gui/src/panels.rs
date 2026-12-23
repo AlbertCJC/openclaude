@@ -35,7 +35,7 @@ impl App {
     pub fn open_memory(&mut self) {
         self.view = View::Memory;
         self.mem.err = None;
-        match memory::list_memories(&self.cfg.workspace, 50) {
+        match memory::list_memories(&self.chat_workspace, 50) {
             Ok(list) => self.mem.results = Some(list),
             Err(e) => {
                 self.mem.err = Some(format!("Memory error: {e}"));
@@ -254,7 +254,7 @@ impl App {
         }
         self.mem.busy = true;
         self.mem.err = None;
-        let ws = self.cfg.workspace.clone();
+        let ws = self.chat_workspace.clone();
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             let cfg = oc_core::config::load().unwrap_or_default();

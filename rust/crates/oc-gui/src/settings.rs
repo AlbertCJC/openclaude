@@ -205,6 +205,9 @@ impl App {
         match config::save(&next) {
             Ok(()) => {
                 self.cfg = next;
+                if self.msgs.is_empty() {
+                    self.chat_workspace = self.cfg.workspace.clone();
+                }
                 self.st.err = None;
                 if patch.contains_key("keys") {
                     // New keys change which models the catalog can list.
@@ -971,7 +974,7 @@ impl App {
             });
         }
         if import {
-            let found = forms::import_claude_mcp(&self.cfg.workspace);
+            let found = forms::import_claude_mcp(&self.chat_workspace);
             if found.is_empty() {
                 self.st.err = Some("Nothing to import.".into());
             } else {
@@ -1707,8 +1710,8 @@ impl App {
         });
         ui.label(
             RichText::new(
-                "Every file and command runs inside this folder. Your home folder or a drive root \
-                 is too broad to work in.",
+                "New chats start in this folder; existing chats keep their own. Your home folder \
+                 or a drive root is too broad to work in.",
             )
             .weak(),
         );

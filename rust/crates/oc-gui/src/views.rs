@@ -108,7 +108,7 @@ impl App {
                     let label = self.workspace_label();
                     if ui
                         .button(&label)
-                        .on_hover_text(self.cfg.workspace.clone())
+                        .on_hover_text(self.chat_workspace.clone())
                         .clicked()
                     {
                         self.pick_workspace();
@@ -676,6 +676,9 @@ impl App {
                 });
             }
 
+            if let Some(why) = self.folder_problem.clone() {
+                self.folder_banner(ui, &why);
+            }
             self.slash_menu_ui(ui);
             self.composer_input(ui);
 
@@ -694,7 +697,9 @@ impl App {
                         }
                     } else if ui
                         .add_enabled(
-                            !self.composer.trim().is_empty() || !self.attachments.is_empty(),
+                            self.folder_problem.is_none()
+                                && (!self.composer.trim().is_empty()
+                                    || !self.attachments.is_empty()),
                             egui::Button::new("Send"),
                         )
                         .clicked()
@@ -729,6 +734,23 @@ impl App {
             if self.note.as_deref() == Some(text) {
                 self.note = None;
             }
+        }
+    }
+
+    /// The chat can be read but not continued until it has a usable folder.
+    fn folder_banner(&mut self, ui: &mut egui::Ui, why: &str) {
+        let mut pick = false;
+        egui::Frame::NONE
+            .fill(WARN.gamma_multiply(0.15))
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(why).wrap());
+                if ui.button("Choose folder\u{2026}").clicked() {
+                    pick = true;
+                }
+            });
+        if pick {
+            self.pick_workspace();
         }
     }
 
