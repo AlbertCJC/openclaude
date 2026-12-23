@@ -44,7 +44,7 @@ export async function GET(req?: Request) {
     for (const k of Object.keys(cfg.mcpServers ?? {})) delete found[k];
     return Response.json(found);
   }
-  return Response.json(masked(await loadConfig()));
+  try { return Response.json(masked(await loadConfig())); } catch (e) { return Response.json({ error: (e as Error).message }, { status: 500 }); }
 }
 
 export async function PUT(req: Request) {
@@ -55,7 +55,8 @@ export async function PUT(req: Request) {
   const parsed = ConfigPatch.safeParse(body);
   if (!parsed.success) return Response.json({ error: 'Invalid config', issues: parsed.error.issues }, { status: 400 });
   const next = parsed.data as Partial<Config>;
-  const old = await loadConfig();
+  let old: Config;
+  try { old = await loadConfig(); } catch (e) { return Response.json({ error: (e as Error).message }, { status: 500 }); }
   if (next.workspace !== undefined && next.workspace !== old.workspace && (!next.workspace || unsafeWorkspace(next.workspace)))
     return Response.json({ error: 'Pick a project folder, not your home folder or a drive root.' }, { status: 400 });
 

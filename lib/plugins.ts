@@ -125,13 +125,13 @@ export async function refreshMarketplace(c: Config, name: string) {
 }
 
 export async function addMarketplace(source: string) {
-  const c = await loadConfig();
   const local = await exists(source);
   const tmp = local ? path.resolve(source) : path.join(MDIR(), `.tmp-${Date.now()}`);
   if (!local) await clone(gitUrl(source), tmp);
   const m = await readJson(path.join(tmp, '.claude-plugin', 'marketplace.json'));
   if (!m || !NAME.test(m.name ?? '')) { if (!local) await fs.rm(tmp, { recursive: true, force: true }); throw new Error('No valid .claude-plugin/marketplace.json found'); }
   if (!local) { await fs.rm(path.join(MDIR(), m.name), { recursive: true, force: true }); await fs.rename(tmp, path.join(MDIR(), m.name)); }
+  const c = await loadConfig(); // now, not before the clone: other settings may have changed meanwhile
   c.marketplaces = { ...c.marketplaces, [m.name]: { source } };
   await saveConfig(c);
   return m.name as string;
@@ -141,8 +141,7 @@ export const sourceSupported = (e: Entry) => typeof e.source === 'string' || ['g
 
 // ---- install / enable / uninstall (UI and API only; never exposed to the model)
 export async function installPlugin(mkt: string, name: string) {
-  const c = await loadConfig();
-  const m = await readMarketplace(c, mkt);
+  const m = await readMarketplace(await loadConfig(), mkt);
   const e = m.plugins.find(p => p.name === name);
   if (!e) throw new Error(`No plugin ${name} in ${mkt}`);
   if (!sourceSupported(e)) throw new Error(`Unsupported source type for ${name}`);
@@ -157,6 +156,7 @@ export async function installPlugin(mkt: string, name: string) {
   } else await clone(gitUrl(s.repo ?? s.url ?? ''), dest, s.ref, s.sha);
   const id = `${name}@${mkt}`;
   await readPlugin(dest, e, id); // validates component paths before it is recorded
+  const c = await loadConfig(); // now, not before the clone
   c.plugins = { ...c.plugins, [id]: { enabled: false, path: dest, marketplace: mkt, entry: e } };
   await saveConfig(c);
   return id;
