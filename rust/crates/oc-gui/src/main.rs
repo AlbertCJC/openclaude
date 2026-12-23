@@ -19,6 +19,7 @@ mod views;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    let _ = oc_core::config::migrate_legacy_if_default();
     // Second launch focuses the running window instead of opening a twin.
     // On failure we proceed unguarded (best-effort; one instance is still
     // what the user gets in practice).

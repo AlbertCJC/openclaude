@@ -1,6 +1,6 @@
 # Approval Follow-up Implementation Plan
 
-Status: released as v0.4.0. Implemented T1-T6, T9, T11, T12, T13; T10 serialized + awaited (not optimistic). Remaining work tracked in #117 (T7), #118 (T8), #119 (T10), #120 (T15), #121 (T16), #122 (L9/L17), #123 (L10), #124 (L14). Gates run: `npm test`, `npm run typecheck`, `npm run lint` (warnings only), `npm run build`, `cargo +stable-x86_64-pc-windows-gnu test --workspace`, `cargo +stable-x86_64-pc-windows-gnu clippy --workspace --all-targets -- -D warnings`, `cargo +stable-x86_64-pc-windows-gnu fmt --check`.
+Status: v0.4.1 (released with T8 data-dir unification/migration). Implemented T1-T6, T8, T9, T11, T12, T13; T10 serialized + awaited (not optimistic). Remaining work tracked in #117 (T7), #119 (T10), #120 (T15), #121 (T16), #122 (L9/L17), #123 (L10), #124 (L14). Gates run: `npm test`, `npm run typecheck`, `npm run lint` (warnings only), `npm run build`, `cargo +stable-x86_64-pc-windows-gnu test --workspace`, `cargo +stable-x86_64-pc-windows-gnu clippy --workspace --all-targets -- -D warnings`, `cargo +stable-x86_64-pc-windows-gnu fmt --check`.
 
 Implemented:
 - T1: `scripts/check-models.ts` expects `32000`.
@@ -14,6 +14,7 @@ Implemented:
 - T11: `exit_plan_mode` answers only after `save({mode:'auto'})` succeeds.
 - T12: Rust prompt lists only ported tools; Plan mode asks for a final markdown plan instead of `exit_plan_mode`.
 - T13: web Auto description states bash and protected paths still ask.
+- T8 (v0.4.1): canonical default data dir `%USERPROFILE%\.openclaude` with `OPENCLAUDE_DATA` override in both TS (`lib/config.ts`) and Rust (`oc-core::config`); one-time copy migration from legacy Tauri `%APPDATA%\OpenClaude` when target is absent (never overwrites existing data; config/keys, chats, memory, schedules, plugins, skills); NSIS shortcut sets explicit `%USERPROFILE%` working directory; tests isolated via temp `OPENCLAUDE_DATA`; focused TS + Rust resolution/migration tests added.
 
 Current working-tree fix (before this batch):
 - `app/api/chat/route.ts`: drops stale historical approval responses, ignores resolved calls, passes `originalMessages` to `toUIMessageStream`.
@@ -123,7 +124,7 @@ Encountered during the mode investigation. Each can cause a later error, dead en
 ### Suggested tasks for latent issues
 
 - **T7 (P0):** Repoint desktop shortcut or rebuild/install current Rust desktop app; delete/retire stale `E:\App\OpenClaude` Tauri build. Verify approval replay + #75 rules on the installed app.
-- **T8 (P1):** Unify or document data dir resolution; ensure packaged app, npx, direct dev, and Rust GUI point to the same `config.json`/chats/keys, or surface the active path clearly.
+- **T8 (P1, done in v0.4.1):** Unified data dir `%USERPROFILE%\.openclaude` in TS and Rust (override `OPENCLAUDE_DATA`), one-time legacy `%APPDATA%\OpenClaude` copy migration without overwriting, explicit shortcut working directory.
 - **T9 (P1):** Run local mode slash commands before the busy-queue check in web and Rust; allow `/plan`, `/auto`, `/ask` during approval wait.
 - **T10 (P1):** Make mode saves optimistic/serialized and await pending save before sending chat; mirror in Rust if any async save path exists.
 - **T11 (P1):** In `exit_plan_mode` approval handler, check `save()` result; only answer with "Mode is now Auto-edit" after save succeeds.

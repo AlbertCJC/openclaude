@@ -15,7 +15,8 @@ use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 // IndexMap (not serde_json::Map) so `keys: Record<string, string[]>` keeps TS
 // insertion order AND supports index/eq/debug like a normal map.
@@ -407,15 +408,120 @@ pub enum ConfigError {
     Json(#[from] serde_json::Error),
 }
 
-/// TS: `process.env.OPENCLAUDE_DATA || path.join(process.cwd(), 'data')`.
-pub fn data_dir() -> PathBuf {
-    std::env::var_os("OPENCLAUDE_DATA")
+/// User home (`%USERPROFILE%` on Windows, then `HOME`), matching Node `os.homedir()`.
+pub fn home_dir() -> PathBuf {
+    ["USERPROFILE", "HOME"]
+        .iter()
+        .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join("data")
+        .unwrap_or_default()
+}
+
+/// Shared resolution: non-empty `OPENCLAUDE_DATA`, else `<home>/.openclaude`.
+pub fn resolve_data_dir(explicit: Option<OsString>, home: Option<PathBuf>) -> PathBuf {
+    explicit
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.unwrap_or_default().join(".openclaude"))
+}
+
+/// TS `resolveDataDir`: `process.env.OPENCLAUDE_DATA || path.join(os.homedir(), '.openclaude')`.
+pub fn data_dir() -> PathBuf {
+    resolve_data_dir(std::env::var_os("OPENCLAUDE_DATA"), Some(home_dir()))
+}
+
+/// Old Tauri 0.3.0 app data dir (`%APPDATA%\OpenClaude`).
+pub fn legacy_data_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"))
+        .join("OpenClaude")
+}
+
+const LEGACY_DATA_ENTRIES: [&str; 11] = [
+    "config.json",
+    ".key",
+    "key.bin",
+    "chats",
+    "memory.db",
+    "memory.db-wal",
+    "memory.db-shm",
+    "schedules.json",
+    "plugins",
+    "marketplaces",
+    "skills",
+];
+
+fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else if meta.is_file() {
+        std::fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+/// Copy relevant legacy Tauri files into a fresh target dir. Never overwrites existing data.
+pub fn migrate_legacy_data(target: &Path, legacy: &Path) -> std::io::Result<bool> {
+    if target.exists() || !legacy.is_dir() {
+        return Ok(false);
+    }
+    let entries: Vec<&str> = LEGACY_DATA_ENTRIES
+        .iter()
+        .copied()
+        .filter(|name| legacy.join(name).exists())
+        .collect();
+    if entries.is_empty() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(target)?;
+    for name in entries {
+        let dst = target.join(name);
+        if !dst.exists() {
+            copy_tree(&legacy.join(name), &dst)?;
+        }
+    }
+    Ok(true)
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let absolute = |p: &Path| {
+        std::fs::canonicalize(p).unwrap_or_else(|_| {
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::env::current_dir().unwrap_or_default().join(p)
+            }
         })
+    };
+    let norm = |p: &Path| {
+        let s = absolute(p).to_string_lossy().replace('/', "\\");
+        if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s
+        }
+    };
+    norm(a) == norm(b)
+}
+
+/// Startup hook: copy `%APPDATA%\OpenClaude` -> `~/.openclaude` once if the target is absent.
+pub fn migrate_legacy_if_default() -> std::io::Result<bool> {
+    let target = data_dir();
+    let default = resolve_data_dir(None, Some(home_dir()));
+    if !same_dir(&target, &default) || target.exists() {
+        return Ok(false);
+    }
+    migrate_legacy_data(&target, &legacy_data_dir())
 }
 
 fn config_file() -> PathBuf {
@@ -892,5 +998,187 @@ mod tests {
             !Path::new(&dir.path().join(".key")).exists(),
             "no salt until an enc2 key is needed"
         );
+    }
+
+    #[test]
+    fn data_dir_resolution_matches_ts() {
+        let _guard = env_lock();
+        let home = tempfile::tempdir().expect("tempdir");
+        let default = home.path().join(".openclaude");
+        assert_eq!(
+            resolve_data_dir(None, Some(home.path().to_path_buf())),
+            default
+        );
+        assert_eq!(
+            resolve_data_dir(Some(OsString::new()), Some(home.path().to_path_buf())),
+            default,
+            "empty override falls back to the default"
+        );
+        let custom = home.path().join("custom-data");
+        assert_eq!(
+            resolve_data_dir(
+                Some(custom.clone().into_os_string()),
+                Some(home.path().to_path_buf())
+            ),
+            custom
+        );
+
+        let old_data = std::env::var_os("OPENCLAUDE_DATA");
+        let old_profile = std::env::var_os("USERPROFILE");
+        let old_home = std::env::var_os("HOME");
+        let old_appdata = std::env::var_os("APPDATA");
+        std::env::remove_var("OPENCLAUDE_DATA");
+        std::env::set_var("USERPROFILE", home.path());
+        std::env::set_var("HOME", home.path());
+        assert_eq!(data_dir(), default);
+        std::env::remove_var("APPDATA");
+        assert_eq!(
+            legacy_data_dir(),
+            home.path()
+                .join("AppData")
+                .join("Roaming")
+                .join("OpenClaude")
+        );
+        std::env::set_var("APPDATA", home.path().join("Roaming"));
+        assert_eq!(
+            legacy_data_dir(),
+            home.path().join("Roaming").join("OpenClaude")
+        );
+        std::env::set_var("OPENCLAUDE_DATA", &custom);
+        assert_eq!(data_dir(), custom);
+        match old_data {
+            Some(v) => std::env::set_var("OPENCLAUDE_DATA", v),
+            None => std::env::remove_var("OPENCLAUDE_DATA"),
+        }
+        match old_profile {
+            Some(v) => std::env::set_var("USERPROFILE", v),
+            None => std::env::remove_var("USERPROFILE"),
+        }
+        match old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match old_appdata {
+            Some(v) => std::env::set_var("APPDATA", v),
+            None => std::env::remove_var("APPDATA"),
+        }
+    }
+
+    #[test]
+    fn migrates_legacy_tauri_data_without_overwriting() {
+        let _guard = env_lock();
+        let legacy = tempfile::tempdir().expect("legacy");
+        for (rel, text) in [
+            ("config.json", "{\"keys\":{}}"),
+            (".key", "salt"),
+            ("key.bin", "legacy"),
+            ("chats/a.json", "{\"id\":\"a\"}"),
+            ("memory.db", "db"),
+            ("memory.db-wal", "wal"),
+            ("schedules.json", "[]"),
+            ("plugins/p/x.txt", "p"),
+            ("marketplaces/m/x.txt", "m"),
+            ("skills/s/SKILL.md", "s"),
+            ("Cache/junk.bin", "junk"),
+        ] {
+            let f = legacy.path().join(rel);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        }
+        let parent = tempfile::tempdir().expect("parent");
+        let target = parent.path().join(".openclaude");
+        assert!(migrate_legacy_data(&target, legacy.path()).unwrap());
+        for rel in [
+            "config.json",
+            ".key",
+            "key.bin",
+            "chats/a.json",
+            "memory.db",
+            "memory.db-wal",
+            "schedules.json",
+            "plugins/p/x.txt",
+            "marketplaces/m/x.txt",
+            "skills/s/SKILL.md",
+        ] {
+            assert!(target.join(rel).is_file(), "{rel}");
+        }
+        assert!(
+            !target.join("Cache").exists(),
+            "browser cache junk not migrated"
+        );
+
+        // Existing target data is never overwritten.
+        std::fs::write(legacy.path().join("config.json"), "changed").unwrap();
+        std::fs::write(target.join("config.json"), "keep").unwrap();
+        assert!(!migrate_legacy_data(&target, legacy.path()).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(target.join("config.json")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            std::fs::read_to_string(legacy.path().join("config.json")).unwrap(),
+            "changed"
+        );
+
+        // Missing legacy or only browser junk: no-op, target not created.
+        let junk = tempfile::tempdir().expect("junk");
+        std::fs::create_dir(junk.path().join("Cache")).unwrap();
+        let target2 = parent.path().join(".openclaude2");
+        assert!(!migrate_legacy_data(&target2, junk.path()).unwrap());
+        assert!(!target2.exists());
+        assert!(!migrate_legacy_data(&target2, &parent.path().join("missing")).unwrap());
+    }
+
+    #[test]
+    fn startup_migrates_only_into_canonical_default() {
+        let _guard = env_lock();
+        let home = tempfile::tempdir().expect("home");
+        let roaming = tempfile::tempdir().expect("roaming");
+        let legacy = roaming.path().join("OpenClaude");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("config.json"), "{}").unwrap();
+        std::fs::write(legacy.join("chats.json"), "ignored").unwrap();
+
+        let old_data = std::env::var_os("OPENCLAUDE_DATA");
+        let old_profile = std::env::var_os("USERPROFILE");
+        let old_home = std::env::var_os("HOME");
+        let old_appdata = std::env::var_os("APPDATA");
+        std::env::remove_var("OPENCLAUDE_DATA");
+        std::env::set_var("USERPROFILE", home.path());
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("APPDATA", roaming.path());
+        assert!(migrate_legacy_if_default().unwrap());
+        let target = home.path().join(".openclaude");
+        assert!(target.join("config.json").is_file());
+        assert!(!target.join("chats.json").exists());
+        assert!(
+            !migrate_legacy_if_default().unwrap(),
+            "idempotent once target exists"
+        );
+
+        // Custom OPENCLAUDE_DATA never auto-imports legacy data into a temp/test dir.
+        let custom_home = tempfile::tempdir().expect("custom home");
+        std::fs::remove_dir_all(&target).unwrap();
+        let custom = custom_home.path().join("data");
+        std::env::set_var("OPENCLAUDE_DATA", &custom);
+        assert!(!migrate_legacy_if_default().unwrap());
+        assert!(!custom.exists());
+
+        match old_data {
+            Some(v) => std::env::set_var("OPENCLAUDE_DATA", v),
+            None => std::env::remove_var("OPENCLAUDE_DATA"),
+        }
+        match old_profile {
+            Some(v) => std::env::set_var("USERPROFILE", v),
+            None => std::env::remove_var("USERPROFILE"),
+        }
+        match old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match old_appdata {
+            Some(v) => std::env::set_var("APPDATA", v),
+            None => std::env::remove_var("APPDATA"),
+        }
     }
 }

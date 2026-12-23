@@ -45,11 +45,11 @@ Optional: type `/init` to have it write a `CLAUDE.md` describing the project.
 - The counter next to the send button shows how full the context window is; click it for a breakdown by part. Older messages are summarized automatically at 75%, and `/compact` summarizes them on demand.
 - HTML pages it builds open in the **Artifacts** panel with Preview, Code, Copy and Download.
 
-Your settings, keys and chats are stored in `%USERPROFILE%\.openclaude`.
+Your settings, keys and chats are stored in `%USERPROFILE%\.openclaude` (override with `OPENCLAUDE_DATA`). The web, `npx`, dev and native desktop apps all use this folder. If `%USERPROFILE%\.openclaude` does not exist yet, legacy Tauri 0.3.0 data in `%APPDATA%\OpenClaude` is copied there once (config/keys, chats, memory, schedules, plugins and skills); existing data is never overwritten.
 
 ## Desktop app (Rust)
 
-The Windows app installed above is written in Rust - a native UI (`rust/` workspace: `oc-core` engine, `oc-cli` headless runner, `oc-gui` egui app) with a tray icon, single-instance behaviour and native file/confirm dialogs. It needs no Node.js and no webview, and ships as an NSIS installer attached to every GitHub release (what `install.ps1` downloads). Its data folder follows `OPENCLAUDE_DATA` (default: `data` under the working directory; unifying this with the web server's `%USERPROFILE%\.openclaude` is tracked in #118). The web and `npx` paths are unchanged. To work on it from source: `npm run desktop` runs the app via cargo, `npm run dist` builds the release exe + installer.
+The Windows app installed above is written in Rust - a native UI (`rust/` workspace: `oc-core` engine, `oc-cli` headless runner, `oc-gui` egui app) with a tray icon, single-instance behaviour and native file/confirm dialogs. It needs no Node.js and no webview, and ships as an NSIS installer attached to every GitHub release (what `install.ps1` downloads). It shares the same data folder as the web server and `npx` (`%USERPROFILE%\.openclaude`, or `OPENCLAUDE_DATA`) and performs the same one-time legacy Tauri migration when that folder is absent. The installer shortcut sets `%USERPROFILE%` as its working directory explicitly. To work on it from source: `npm run desktop` runs the app via cargo, `npm run dist` builds the release exe + installer.
 
 ## Tools
 

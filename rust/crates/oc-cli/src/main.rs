@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    let _ = oc_core::config::migrate_legacy_if_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") | Some("-V") => println!("oc-cli {}", env!("CARGO_PKG_VERSION")),

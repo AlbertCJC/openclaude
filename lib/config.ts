@@ -1,4 +1,4 @@
-import { promises as fs, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { promises as fs, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync, timingSafeEqual } from 'crypto';
@@ -85,7 +85,39 @@ export function isAdmin(req: Request) {
   return want.length > 0 && got.length === want.length && timingSafeEqual(got, want);
 }
 
-export const DATA = process.env.OPENCLAUDE_DATA || path.join(process.cwd(), 'data');
+/** Canonical data dir, identical to Rust oc-core::config::data_dir and bin/openclaude.js. */
+export function resolveDataDir(env: Record<string, string | undefined> = process.env, home = os.homedir()): string {
+  return env.OPENCLAUDE_DATA || path.join(home, '.openclaude');
+}
+/** Old Tauri 0.3.0 data dir (%APPDATA%\OpenClaude). */
+export function legacyDataDir(env: Record<string, string | undefined> = process.env, home = os.homedir()): string {
+  return path.join(env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'OpenClaude');
+}
+export const LEGACY_DATA_ENTRIES = ['config.json', '.key', 'key.bin', 'chats', 'memory.db', 'memory.db-wal', 'memory.db-shm', 'schedules.json', 'plugins', 'marketplaces', 'skills'];
+/** Copy relevant legacy Tauri files into a fresh target dir. Never overwrites existing data. */
+export function migrateLegacyData(target: string, legacy: string): boolean {
+  if (existsSync(target) || !existsSync(legacy)) return false;
+  const entries = LEGACY_DATA_ENTRIES.filter(name => existsSync(path.join(legacy, name)));
+  if (!entries.length) return false;
+  mkdirSync(target, { recursive: true });
+  for (const name of entries) {
+    const dest = path.join(target, name);
+    if (existsSync(dest)) continue;
+    cpSync(path.join(legacy, name), dest, { recursive: true, errorOnExist: true, force: false });
+  }
+  return true;
+}
+const samePath = (a: string, b: string) => {
+  const na = path.resolve(a), nb = path.resolve(b);
+  return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+};
+export const DATA = (() => {
+  const dir = resolveDataDir();
+  if (samePath(dir, path.join(os.homedir(), '.openclaude'))) {
+    try { migrateLegacyData(dir, legacyDataDir()); } catch { /* best-effort migration; keep canonical dir */ }
+  }
+  return dir;
+})();
 const FILE = path.join(DATA, 'config.json');
 const DEFAULTS: Config = { keys: {}, custom: [], model: 'open_router/openrouter/free', workspace: '', mode: 'ask', effort: 'medium', mcpServers: {}, hooks: {}, trustedWorkspaces: [], allowBash: [], search: 'auto', plugins: {},
   marketplaces: { 'anthropic-agent-skills': { source: 'anthropics/skills' }, 'claude-plugins-official': { source: 'anthropics/claude-plugins-official' } } };

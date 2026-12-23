@@ -36,7 +36,8 @@ Section "Install"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
   CreateDirectory "$SMPROGRAMS\OpenClaude"
-  CreateShortCut "$SMPROGRAMS\OpenClaude\OpenClaude.lnk" "$INSTDIR\oc-gui.exe"
+  ; The working directory is explicit (`%USERPROFILE%`) so the app never depends on the install/launch dir.
+  nsExec::ExecToLog `powershell -NoProfile -Command "$$s=(New-Object -ComObject WScript.Shell).CreateShortcut('$SMPROGRAMS\OpenClaude\OpenClaude.lnk'); $$s.TargetPath='$INSTDIR\oc-gui.exe'; $$s.WorkingDirectory='$PROFILE'; $$s.Save()"`
 
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenClaude" "DisplayName" "OpenClaude"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenClaude" "DisplayVersion" "${VERSION}"

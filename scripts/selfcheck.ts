@@ -4,18 +4,21 @@ import { promises as fs } from 'fs';
 import { existsSync } from 'fs';
 import os from 'os';
 import path from 'path';
-import { cronMatches, missedTimes } from '../lib/schedule';
-import { setWorkspace, tools, webSearch } from '../lib/tools';
-import { listSkills } from '../lib/skills';
-import { runHooks } from '../lib/hooks';
-import { readJob, startJob } from '../lib/jobs';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { authorized } = require('../desktop/auth.js');
-import { approvalPolicy, hostInPrompt } from '../lib/agent';
 
 const call = (t: { execute?: (...a: never[]) => unknown }, input: unknown) => (t.execute as (i: unknown, o: unknown) => Promise<string>)(input, {});
 
 async function main() {
+  // DATA is read at module load, so point it at a temp dir before importing lib modules.
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-selfcheck-data-'));
+  process.env.OPENCLAUDE_DATA = dataDir;
+  const { cronMatches, missedTimes } = await import('../lib/schedule');
+  const { setWorkspace, tools, webSearch } = await import('../lib/tools');
+  const { listSkills } = await import('../lib/skills');
+  const { runHooks } = await import('../lib/hooks');
+  const { readJob, startJob } = await import('../lib/jobs');
+  const { approvalPolicy, hostInPrompt } = await import('../lib/agent');
   const d = new Date(2026, 10, 27, 9, 30); // Fri
   assert(cronMatches('30 9 * * 1-5', d));
   assert(cronMatches('*/15 * * * *', d));
@@ -165,6 +168,7 @@ async function main() {
   assert(!authorized(rq({ origin: 'https://evil.com' }), T, 5000));
 
   await fs.rm(ws, { recursive: true, force: true });
+  await fs.rm(dataDir, { recursive: true, force: true });
   console.log('selfcheck ok');
 }
 main().catch(e => { console.error(e); process.exit(1); });
