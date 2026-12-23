@@ -189,6 +189,7 @@ pub fn kill_job(id: &str) -> Result<String, String> {
             }
             #[cfg(not(windows))]
             {
+                let mut child = child;
                 let _ = child.kill();
             }
         }

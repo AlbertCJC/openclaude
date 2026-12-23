@@ -69,7 +69,7 @@ fn days_from_civil(y: i64, m: u64, d: u64) -> i64 {
     let yoe = y - era * 400;
     let mp = if m > 2 { m - 3 } else { m + 9 };
     let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy as i64;
     era * 146_097 + doe - 719_468
 }
 
