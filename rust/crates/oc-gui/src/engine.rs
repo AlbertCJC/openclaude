@@ -185,7 +185,9 @@ type Live = Arc<Mutex<Option<LiveTurn>>>;
 /// Everything needed to write a turn to its chat file at any moment.
 struct LiveTurn {
     chat_id: String,
-    title: String,
+    /// Set for a chat that has none yet, and only until the first save: a
+    /// rename while the reply runs must stick.
+    title: Option<String>,
     workspace: String,
     /// The chat's messages before this turn.
     base: Vec<Value>,
@@ -194,15 +196,18 @@ struct LiveTurn {
 }
 
 impl LiveTurn {
-    fn save(&self) {
-        let _ = history::save_chat(&Chat {
+    fn save(&mut self) -> Result<(), String> {
+        history::save_chat(&Chat {
             id: self.chat_id.clone(),
-            title: Some(self.title.clone()),
+            title: self.title.clone(),
             updated: Some(now_ms()),
             messages: Some(transcript(&self.base, &self.user, &self.rec)),
             workspace: Some(self.workspace.clone()),
             ..Chat::default()
-        });
+        })
+        .map_err(|e| format!("This chat couldn't be saved: {e}"))?;
+        self.title = None;
+        Ok(())
     }
 }
 
@@ -233,10 +238,10 @@ impl TurnSlot {
 
     /// Abort the task and save what it produced; the chat id when something
     /// was saved.
-    async fn cancel(&mut self) -> Option<String> {
-        let turn = self.abort().await?;
-        turn.save();
-        Some(turn.chat_id)
+    async fn cancel(&mut self) -> Option<(String, Result<(), String>)> {
+        let mut turn = self.abort().await?;
+        let saved = turn.save();
+        Some((turn.chat_id, saved))
     }
 
     fn is_running(&self, chat_id: &str) -> bool {
@@ -253,12 +258,12 @@ async fn supervisor(
     while let Some(cmd) = cmd_rx.recv().await {
         // One turn at a time: a new one replaces (and saves) the old.
         if matches!(cmd, Cmd::Cancel | Cmd::Send { .. } | Cmd::Compact { .. }) {
-            if let Some(chat_id) = slot.cancel().await {
-                emit(
-                    &Tagged::new(ev_tx.clone(), 0),
-                    &repaint,
-                    Ev::Saved { chat_id },
-                );
+            if let Some((chat_id, saved)) = slot.cancel().await {
+                let tagged = Tagged::new(ev_tx.clone(), 0);
+                match saved {
+                    Ok(()) => emit(&tagged, &repaint, Ev::Saved { chat_id }),
+                    Err(e) => emit(&tagged, &repaint, Ev::Error(e)),
+                }
             }
         }
         let rp = Arc::clone(&repaint);
@@ -397,15 +402,19 @@ async fn run_send(
     let mut entries = entries_from_history(&base);
     let user_id = new_id();
     entries.push(Entry::user(user_id.clone(), prompt.clone()));
-    let turn = LiveTurn {
+    let mut turn = LiveTurn {
         chat_id: chat_id.clone(),
-        title: chat.title.clone().unwrap_or_else(|| title_from(&prompt)),
+        title: chat.title.is_none().then(|| title_from(&prompt)),
         workspace: cfg0.workspace.clone(),
         base,
         user: user_value(&user_id, &prompt),
         rec: TurnRec::default(),
     };
-    turn.save();
+    if let Err(e) = turn.save() {
+        emit(ev, repaint, Ev::Error(e));
+        emit(ev, repaint, Ev::TurnDone { stats: None });
+        return;
+    }
     *lock(&live) = Some(turn);
     // Every exit saves what the turn produced, then clears `live` so a late
     // Stop can't write it again.
@@ -414,7 +423,9 @@ async fn run_send(
             if let Some(text) = final_text {
                 t.rec.text = text;
             }
-            t.save();
+            if let Err(e) = t.save() {
+                emit(ev, repaint, Ev::Error(e));
+            }
         }
     };
     let fail = |ev: &Tagged, repaint: &Repaint, msg: String| {
@@ -475,6 +486,7 @@ async fn run_send(
                 t.rec
                     .running
                     .insert(id.clone(), (name.clone(), input.clone()));
+                let _ = t.save(); // quitting mid-call must leave a trace of it
             }
             emit(&ev2, &rp2, Ev::ToolStart { id, name, input });
         }
@@ -490,7 +502,7 @@ async fn run_send(
                 if !t.rec.text.is_empty() && !t.rec.text.ends_with('\n') {
                     t.rec.text.push_str("\n\n"); // the next step starts a paragraph
                 }
-                t.save();
+                let _ = t.save(); // the final save reports a lasting problem
             }
             emit(
                 &ev2,
@@ -516,10 +528,18 @@ async fn run_send(
     let approval: ApprovalCb = {
         let ev = ev.clone();
         let rp = Arc::clone(repaint);
+        let live = Arc::clone(&live);
         Arc::new(move |call| {
+            let live = Arc::clone(&live);
             let ev = ev.clone();
             let rp = Arc::clone(&rp);
             Box::pin(async move {
+                let awaiting = |id: Option<String>| {
+                    if let Some(t) = lock(&live).as_mut() {
+                        t.rec.awaiting = id;
+                    }
+                };
+                awaiting(Some(call.id.clone()));
                 let (tx, rx) = oneshot::channel();
                 emit(
                     &ev,
@@ -531,7 +551,9 @@ async fn run_send(
                         reply: tx,
                     },
                 );
-                match rx.await {
+                let answer = rx.await;
+                awaiting(None);
+                match answer {
                     Ok(Decision::Run) => Decision::Run,
                     Ok(d) => d,
                     // Dropped (turn cancelled / card gone) = deny.

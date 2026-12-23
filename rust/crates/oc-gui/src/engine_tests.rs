@@ -128,10 +128,12 @@ fn call(id: &str, name: &str, input: Value) -> Reply {
 }
 
 struct Rig {
-    _lock: MutexGuard<'static, ()>,
-    _data: TempDir,
-    ws: TempDir,
+    // Dropped in this order: the engine stops before its folders go, and the
+    // lock is held until the last late save has nowhere wrong to land.
     engine: Engine,
+    ws: TempDir,
+    _data: TempDir,
+    _lock: MutexGuard<'static, ()>,
 }
 
 impl Rig {
@@ -361,4 +363,59 @@ fn overflow_after_a_tool_does_not_restart_the_turn() {
     rig.turn_done();
     assert_eq!(server.seen.lock().unwrap().len(), 2, "turn was restarted");
     assert_eq!(saved().len(), 2);
+}
+
+/// Stop during a slow hook: the write it was guarding never happens.
+#[test]
+fn stop_during_a_hook_prevents_the_write() {
+    let server = serve(|_, _| call("w1", "write_file", json!({"path":"a.txt","content":"hi"})));
+    let rig = Rig::new(&server);
+    let slow = if cfg!(windows) {
+        "echo x> started.txt & ping -n 2 127.0.0.1 >NUL"
+    } else {
+        "echo x > started.txt; sleep 1"
+    };
+    config::update(|c| {
+        c.hooks.insert(
+            "PreToolUse".into(),
+            vec![json!({"hooks":[{"type":"command","command":slow}]})],
+        );
+    })
+    .unwrap();
+    rig.send("go");
+    wait("the hook to start", || {
+        rig.ws.path().join("started.txt").exists()
+    });
+    rig.engine.send(Cmd::Cancel);
+    // Stop is immediate: it doesn't wait for the hook.
+    let asked = Instant::now();
+    rig.run_until("Saved", |e| matches!(e, Ev::Saved { .. }));
+    assert!(asked.elapsed() < Duration::from_millis(700));
+    std::thread::sleep(Duration::from_millis(1800));
+    assert!(!rig.ws.path().join("a.txt").exists());
+}
+
+/// A call stopped on its approval card never ran, and is saved as such.
+#[test]
+fn stop_on_the_approval_card_says_not_run() {
+    let server = serve(|_, _| call("w1", "write_file", json!({"path":"a.txt","content":"hi"})));
+    let rig = Rig::new(&server);
+    config::update(|c| c.mode = Mode::Ask).unwrap();
+    rig.send("go");
+    let end = Instant::now() + Duration::from_secs(10);
+    let reply = loop {
+        assert!(Instant::now() < end, "no approval card");
+        let ask = rig.engine.poll().into_iter().find_map(|m| match m.ev {
+            Ev::Approval { reply, .. } => Some(reply),
+            _ => None,
+        });
+        if let Some(r) = ask {
+            break r;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    rig.engine.send(Cmd::Cancel);
+    rig.run_until("Saved", |e| matches!(e, Ev::Saved { .. }));
+    drop(reply);
+    assert_eq!(saved()[1]["parts"][0]["output"], crate::logic::NOT_RUN_TOOL);
 }

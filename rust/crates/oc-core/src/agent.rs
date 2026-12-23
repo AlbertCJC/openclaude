@@ -135,6 +135,9 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
         );
     }
     let ws_path = Path::new(&c.workspace);
+    if !ws_path.is_dir() {
+        return Err(format!("This folder no longer exists: {}", c.workspace));
+    }
     let hooks = hooks::load_hooks(c);
 
     // SessionStart (#76): once per chat. No chatId (scheduled prompt) = a
@@ -873,15 +876,17 @@ async fn run_call_inner(
         Ok(v) => v,
         Err(e) => return (format!("Invalid tool arguments: {e}"), false),
     };
-    let ws = Path::new(&prepared.workspace);
+    // Stop takes effect where the turn yields: give it a chance before every
+    // call, so the rest of a batch doesn't run on after it.
+    tokio::task::yield_now().await;
 
     // PreToolUse runs before approval: a blocked call is denied, never asked.
-    let pre = hooks::run_hooks(
-        &prepared.hooks,
+    let pre = tool_hooks(
+        prepared,
         HookEvent::PreToolUse,
-        &json!({ "tool_name": call.name, "tool_input": input }),
-        ws,
-    );
+        json!({ "tool_name": call.name, "tool_input": input }),
+    )
+    .await;
     if let Some(reason) = pre.blocked {
         return (reason, false);
     }
@@ -931,17 +936,34 @@ async fn run_call_inner(
     };
 
     // PostToolUse: hook stdout is appended to the tool result.
-    let post = hooks::run_hooks(
-        &prepared.hooks,
+    let post = tool_hooks(
+        prepared,
         HookEvent::PostToolUse,
-        &json!({ "tool_name": call.name, "tool_input": input, "tool_response": out }),
-        ws,
-    );
+        json!({ "tool_name": call.name, "tool_input": input, "tool_response": out }),
+    )
+    .await;
     if post.context.is_empty() {
         (out, true)
     } else {
         (format!("{out}\n[hook] {}", post.context), true)
     }
+}
+
+/// Hooks around a tool call, off the async thread: they can take 30 seconds,
+/// and Stop must not have to wait for them.
+async fn tool_hooks(prepared: &Prepared, event: HookEvent, payload: Value) -> HookResult {
+    if prepared.hooks.get(event).is_empty() {
+        return HookResult::default();
+    }
+    let hooks = prepared.hooks.clone();
+    let ws = prepared.workspace.clone();
+    tokio::task::spawn_blocking(move || hooks::run_hooks(&hooks, event, &payload, Path::new(&ws)))
+        .await
+        .unwrap_or_else(|e| HookResult {
+            // A guard that crashed has not said yes.
+            blocked: Some(format!("Hook failed: {e}")),
+            ..HookResult::default()
+        })
 }
 
 async fn exec(call: &ToolCall, prepared: &Prepared, input: &Value) -> Result<String, String> {
@@ -2404,5 +2426,15 @@ mod tests {
         };
         assert!(crate::context::is_overflow(&err.to_string()), "{err}");
         assert_eq!(mock.requests.lock().unwrap().len(), 2);
+    }
+
+    /// Nothing runs in a folder that is gone.
+    #[tokio::test]
+    async fn missing_folder_is_refused() {
+        let ws = workspace();
+        let cfg = config(&ws);
+        drop(ws);
+        let err = prepare(&cfg, "go", PrepareOpts::default()).await.err();
+        assert!(err.unwrap_or_default().contains("no longer exists"));
     }
 }

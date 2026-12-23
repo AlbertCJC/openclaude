@@ -1,6 +1,6 @@
 import { promises as fs } from 'fs';
 import path from 'path';
-import { DATA } from './config';
+import { DATA, writeAtomic } from './config';
 
 export type Chat = { id: string; title: string; updated: number; messages: unknown[]; usage?: { input: number; output: number }; workspace?: string; pinned?: boolean;
   summary?: string; summaryUpTo?: string; summaryAt?: number; overhead?: number }; // rolling compaction state (lib/context.ts)
@@ -19,15 +19,16 @@ export async function listChats() {
 export const loadChat = async (id: string) => JSON.parse(await fs.readFile(file(id), 'utf8')) as Chat;
 export async function saveChat(c: Partial<Chat> & { id: string }) {
   await fs.mkdir(DIR, { recursive: true });
-  const old = await loadChat(c.id).catch(() => null);
+  // Only a missing file is a new chat: replacing one that can't be read would drop its messages.
+  const old = await loadChat(c.id).catch(e => { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null; throw e; });
   // Partial updates (e.g. pin toggle) must not wipe fields they omit.
   const patch = Object.fromEntries(Object.entries(c).filter(([, v]) => v !== undefined));
-  await fs.writeFile(file(c.id), JSON.stringify({ ...old, ...patch }));
+  await writeAtomic(file(c.id), JSON.stringify({ ...old, ...patch }));
 }
 export async function addUsage(id: string, input: number, output: number) {
   const c = await loadChat(id).catch(() => null);
   if (!c) return;
   c.usage = { input: (c.usage?.input ?? 0) + input, output: (c.usage?.output ?? 0) + output };
-  await fs.writeFile(file(id), JSON.stringify(c));
+  await writeAtomic(file(id), JSON.stringify(c));
 }
 export const deleteChat = (id: string) => fs.rm(file(id), { force: true });

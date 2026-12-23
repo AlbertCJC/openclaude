@@ -730,6 +730,7 @@ mod tests {
         let skipped = format!("Scheduled run skipped: folder not found: {own_path}");
         assert!(crate::history::list_chats()
             .iter()
-            .any(|c| format!("{:?}", c.messages).contains(&skipped)));
+            .filter_map(|c| c.messages.as_ref())
+            .any(|m| m[1]["parts"][0]["text"] == skipped.as_str()));
     }
 }

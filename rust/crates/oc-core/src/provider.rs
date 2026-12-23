@@ -263,16 +263,19 @@ async fn parse_stream(
     on_text: &mut (dyn FnMut(&str) + Send),
 ) -> Result<Completion, ProviderError> {
     let mut stream = res.bytes_stream();
-    let mut buf = String::new();
+    // Bytes, not text: a character may be split across two chunks.
+    let mut buf: Vec<u8> = Vec::new();
+    let mut finished = false;
     let mut content = String::new();
     let mut calls: BTreeMap<u64, ToolCall> = BTreeMap::new();
     let mut usage: Option<Usage> = None;
 
     'outer: while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| ProviderError::Message(e.to_string()))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(nl) = buf.find('\n') {
-            let line: String = buf.drain(..=nl).collect();
+        buf.extend_from_slice(&bytes);
+        while let Some(nl) = buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&line);
             let line = line.trim_end_matches(['\n', '\r']);
             let Some(payload) = line.strip_prefix("data:") else {
                 continue; // headers/keep-alive comments are not data lines
@@ -282,15 +285,24 @@ async fn parse_stream(
                 continue;
             }
             if payload == "[DONE]" {
+                finished = true;
                 break 'outer;
             }
             let v: Value = serde_json::from_str(payload)
                 .map_err(|e| ProviderError::Message(format!("bad SSE data: {e}")))?;
+            // A failure after the 200 went out arrives as an event.
+            if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+                let msg = e.get("message").and_then(Value::as_str);
+                return Err(ProviderError::Message(
+                    msg.map_or_else(|| e.to_string(), String::from),
+                ));
+            }
             if let Some(choice) = v
                 .get("choices")
                 .and_then(Value::as_array)
                 .and_then(|c| c.first())
             {
+                finished |= choice.get("finish_reason").is_some_and(|f| !f.is_null());
                 if let Some(delta) = choice.get("delta") {
                     if let Some(t) = delta.get("content").and_then(Value::as_str) {
                         if !t.is_empty() {
@@ -334,6 +346,12 @@ async fn parse_stream(
                 }
             }
         }
+    }
+
+    if !finished {
+        return Err(ProviderError::Message(
+            "The connection closed before the reply finished, so it was cut off.".into(),
+        ));
     }
 
     let mut calls: Vec<ToolCall> = calls.into_values().collect();
@@ -573,5 +591,54 @@ mod tests {
             mock.requests.lock().unwrap()[1].auth.as_deref(),
             Some("Bearer secret")
         );
+    }
+
+    /// Some providers report a failure inside a 200 stream, and connections
+    /// drop: neither is a finished reply.
+    #[tokio::test]
+    async fn broken_streams_are_errors() {
+        let part =
+            r#"data: {"choices":[{"index":0,"delta":{"content":"half"},"finish_reason":null}]}"#;
+        for (tail, want) in [
+            (
+                r#"data: {"error":{"message":"Provider overloaded","code":502}}"#,
+                "Provider overloaded",
+            ),
+            ("", "cut off"),
+        ] {
+            let body = format!("{part}\n\n{tail}\n\n");
+            let mock = spawn_mock(Arc::new(move |_: &crate::test_support::Record| {
+                (200, "text/event-stream".into(), body.clone())
+            }));
+            let (out, text) = run(&client(&mock.base_url, &["k"], false), Effort::Medium).await;
+            let err = out.expect_err(want).to_string();
+            assert!(err.contains(want), "{err}");
+            assert_eq!(text.concat(), "half");
+        }
+    }
+
+    /// A character split across two network packets arrives whole.
+    #[tokio::test]
+    async fn split_characters_survive() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut [0u8; 65536]);
+            let body = text_turn("mañana 中文");
+            let cut = body.find('ñ').unwrap() + 1; // inside the character
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(&body.as_bytes()[..cut]).unwrap();
+            s.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            s.write_all(&body.as_bytes()[cut..]).unwrap();
+        });
+        let (out, _) = run(&client(&url, &["k"], false), Effort::Medium).await;
+        assert_eq!(out.unwrap().content, "mañana 中文");
     }
 }

@@ -59,6 +59,18 @@ async function main() {
   delete g.__ocAdmin;
   process.env.OC_ADMIN = admin;
 
+  // Migrating a plaintext key must not leave it readable in the backup.
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ ...stored(), keys: { groq: ['gsk_plain'] } }));
+  assert.deepStrictEqual((await (await import('../lib/config')).loadConfig()).keys.groq, ['gsk_plain']);
+  for (const n of ['config.json', 'config.json.bak']) assert(!fs.readFileSync(path.join(dir, n), 'utf8').includes('gsk_plain'), n);
+
+  // A chat file that can't be read right now is never replaced by just the patch.
+  const { saveChat } = await import('../lib/history');
+  fs.mkdirSync(path.join(dir, 'chats'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'chats', 'half.json'), '{"id":"half","mess');
+  await assert.rejects(saveChat({ id: 'half', pinned: true }));
+  assert.strictEqual(fs.readFileSync(path.join(dir, 'chats', 'half.json'), 'utf8'), '{"id":"half","mess');
+
   // A damaged config.json never costs the user their keys: the last good save comes back, the damaged file is kept.
   const { loadConfig, saveConfig } = await import('../lib/config');
   const file = path.join(dir, 'config.json');

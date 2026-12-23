@@ -173,7 +173,7 @@ function parseConfig(text: string): Partial<Config> {
 }
 /** Write so that a crash or a full disk leaves either the old content or the new, never half of it. */
 let writes = 0;
-async function writeAtomic(file: string, text: string) {
+export async function writeAtomic(file: string, text: string) {
   const tmp = `${file}.${process.pid}-${++writes}.tmp`;
   await fs.writeFile(tmp, text, { mode: 0o600 });
   for (let i = 0; ; i++) {
@@ -214,11 +214,15 @@ export async function loadConfig(): Promise<Config> {
 
 export async function saveConfig(c: Config) {
   const kc = keyCrypto();
-  const keys = mapKeys(c.keys, k => (k.startsWith(ENC) || k.startsWith(ENC2)) ? k : kc ? ENC + kc.enc(k) : ENC2 + enc2(k));
+  const stored = (k: string) => (k.startsWith(ENC) || k.startsWith(ENC2)) ? k : kc ? ENC + kc.enc(k) : ENC2 + enc2(k);
+  const keys = mapKeys(c.keys, stored);
   await fs.mkdir(DATA, { recursive: true });
   // The version being replaced becomes the backup, if it is a good one.
   const old = await fs.readFile(FILE, 'utf8').catch(() => null);
-  if (old !== null) { let ok = true; try { parseConfig(old); } catch { ok = false; } if (ok) await writeAtomic(BACKUP, old); }
+  let prev: Partial<Config> | null = null;
+  try { prev = old === null ? null : parseConfig(old); } catch { /* damaged: keep the older backup */ }
+  const plain = Object.values(prev?.keys ?? {}).flat().some(k => !k.startsWith(ENC) && !k.startsWith(ENC2)); // never back up a key in plain text
+  if (prev) await writeAtomic(BACKUP, plain ? JSON.stringify({ ...prev, keys: mapKeys(prev.keys!, stored) }, null, 2) : old!);
   await writeAtomic(FILE, JSON.stringify({ ...c, keys }, null, 2));
 }
 

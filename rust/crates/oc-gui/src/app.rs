@@ -672,12 +672,24 @@ impl App {
         self.engine.send(Cmd::Cancel);
         self.turn_seq += 1; // invalidate the dying turn's late events
         self.busy = false;
-        self.pending = None; // dropped reply = denied
+        // Dropped reply = denied; that call never started.
+        let unanswered = self.pending.take().map(|p| p.id);
         for b in self.msgs.iter_mut().flat_map(|m| m.blocks.iter_mut()) {
-            if let Block::Tool { state, output, .. } = b {
+            if let Block::Tool {
+                call_id,
+                state,
+                output,
+                ..
+            } = b
+            {
                 if *state == ToolUi::Running {
                     *state = ToolUi::Denied;
-                    *output = logic::STOPPED_TOOL.to_string();
+                    let why = if unanswered.as_ref() == Some(call_id) {
+                        logic::NOT_RUN_TOOL
+                    } else {
+                        logic::STOPPED_TOOL
+                    };
+                    *output = why.to_string();
                 }
             }
         }
@@ -762,12 +774,16 @@ impl App {
     }
 
     pub fn rename_chat(&mut self, id: &str, title: &str) {
-        let _ = history::save_chat(&Chat {
+        let saved = history::save_chat(&Chat {
             id: id.to_string(),
             title: Some(title.to_string()),
             updated: Some(now_ms()),
             ..Chat::default()
         });
+        if let Err(e) = saved {
+            self.note = Some(format!("Not renamed: {e}"));
+            return;
+        }
         if id == self.chat_id {
             self.title = title.to_string();
         }

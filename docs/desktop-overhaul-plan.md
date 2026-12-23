@@ -10,7 +10,7 @@
 
 **Spec:** The Decisions section below. This plan supersedes `docs/desktop-ui-improvement-plan.md`.
 
-**Status:** Draft for review, 2026-12-23. The bugs were found by reading the code at `b528f11`; none has been reproduced yet. Each fix starts with a failing test, which is what confirms the bug.
+**Status:** Phase 1 (Tasks 1-8) is implemented on `fix/desktop-safety`, 2026-12-23; its bugs were reproduced by failing tests first. Later phases are not started.
 
 ## Phases
 

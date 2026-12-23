@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 // IndexMap (not serde_json::Map) so `keys: Record<string, string[]>` keeps TS
@@ -762,7 +763,10 @@ fn load_locked() -> Result<Config, ConfigError> {
     };
     let (c, stale) = match parse(&bytes) {
         Ok(x) => x,
-        Err(why) => {
+        // Valid JSON the user can fix: say what's wrong rather than swap in
+        // the backup behind their back.
+        Err(Bad::Rule(why)) => return Err(ConfigError::Unreadable(why)),
+        Err(Bad::Damaged(why)) => {
             let good = std::fs::read(backup_file()).unwrap_or_default();
             let restored = parse(&good).map_err(|_| ConfigError::Unreadable(why))?;
             write_private(&damaged_file(), &bytes)?;
@@ -776,11 +780,36 @@ fn load_locked() -> Result<Config, ConfigError> {
     Ok(c)
 }
 
+/// Settings that decide what may run. One that can't be understood must not
+/// be dropped: a typo in a deny rule would allow what it was meant to block.
+const NEVER_DROP: [&str; 7] = [
+    "hooks",
+    "allowBash",
+    "denyRules",
+    "askRules",
+    "trustedWorkspaces",
+    "mcpServers",
+    "custom",
+];
+
+/// Why settings can't be used.
+enum Bad {
+    /// Not JSON, or keys that can't be carried over.
+    Damaged(String),
+    /// Readable, but a `NEVER_DROP` setting has the wrong shape.
+    Rule(String),
+}
+
+impl From<&str> for Bad {
+    fn from(why: &str) -> Self {
+        Bad::Damaged(why.to_string())
+    }
+}
+
 /// File bytes to config, plus whether a plaintext key still needs migrating.
-/// `Err` means damaged: not JSON, or keys that can't be carried over.
-fn parse(bytes: &[u8]) -> Result<(Config, bool), String> {
+fn parse(bytes: &[u8]) -> Result<(Config, bool), Bad> {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes); // Notepad's BOM
-    let raw: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let raw: Value = serde_json::from_slice(bytes).map_err(|e| Bad::Damaged(e.to_string()))?;
     let obj = raw.as_object().ok_or("not a JSON object")?;
 
     // { ...DEFAULTS, ...raw, keys: mapKeys(raw.keys, decrypt) }
@@ -822,14 +851,18 @@ fn parse(bytes: &[u8]) -> Result<(Config, bool), String> {
     for k in obj.keys().filter(|k| *k != "keys") {
         let mut probe = defaults.clone();
         probe.insert(k.clone(), merged[k].clone());
-        if serde_json::from_value::<Config>(Value::Object(probe)).is_err() {
+        if let Err(e) = serde_json::from_value::<Config>(Value::Object(probe)) {
+            if NEVER_DROP.contains(&k.as_str()) {
+                return Err(Bad::Rule(format!("\"{k}\" isn't valid ({e})")));
+            }
             match defaults.get(k) {
                 Some(d) => merged.insert(k.clone(), d.clone()),
                 None => merged.shift_remove(k),
             };
         }
     }
-    let c = serde_json::from_value(Value::Object(merged)).map_err(|e| e.to_string())?;
+    let c =
+        serde_json::from_value(Value::Object(merged)).map_err(|e| Bad::Damaged(e.to_string()))?;
     Ok((c, stale))
 }
 
@@ -840,30 +873,47 @@ pub fn save(c: &Config) -> Result<(), ConfigError> {
     save_locked(c)
 }
 
-fn save_locked(c: &Config) -> Result<(), ConfigError> {
+/// The file's text for `c`, keys encrypted.
+fn to_file(c: &Config) -> Result<String, ConfigError> {
     let mut out = c.clone();
     out.keys = c
         .keys
         .iter()
         .map(|(p, ks)| (p.clone(), ks.iter().map(|k| encrypt_key(k)).collect()))
         .collect();
+    Ok(serde_json::to_string_pretty(&out)?)
+}
+
+fn save_locked(c: &Config) -> Result<(), ConfigError> {
     std::fs::create_dir_all(data_dir())?;
-    let json = serde_json::to_string_pretty(&out)?;
+    let json = to_file(c)?;
     // The version being replaced becomes the backup, if it is a good one.
     if let Ok(old) = std::fs::read(config_file()) {
-        if parse(&old).is_ok() {
-            write_atomic(&backup_file(), &old)?;
+        match parse(&old) {
+            // Never back up a key in plain text.
+            Ok((old, true)) => write_atomic(&backup_file(), to_file(&old)?.as_bytes())?,
+            Ok(_) => write_atomic(&backup_file(), &old)?,
+            Err(_) => {}
         }
     }
     write_atomic(&config_file(), json.as_bytes())?;
     Ok(())
 }
 
+/// Access denied, or Windows' sharing (32) and lock (33) violations, which
+/// have no `ErrorKind` of their own.
+fn in_use(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)))
+}
+
 /// Write a private file so that a crash or a full disk leaves either the old
 /// content or the new, never half of it.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, Ordering::Relaxed);
+    tmp.push(format!(".{}-{n}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
     write_private(&tmp, bytes)?;
     // Windows refuses while another program (the web version, a virus scanner)
@@ -871,7 +921,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
         match std::fs::rename(&tmp, path) {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tries < 10 => {
+            Err(e) if tries < 10 && in_use(&e) => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -1347,10 +1397,9 @@ mod tests {
     fn failed_save_keeps_old_config() {
         let _guard = env_lock();
         let dir = saved_twice();
-        let tmp = dir
-            .path()
-            .join(format!("config.json.{}.tmp", std::process::id()));
-        std::fs::create_dir(tmp).unwrap();
+        let bak = dir.path().join("config.json.bak");
+        std::fs::remove_file(&bak).unwrap();
+        std::fs::create_dir(&bak).unwrap(); // the backup step can't succeed
         assert!(save(&Config::default()).is_err());
         assert_eq!(load().unwrap().keys["groq"], vec!["gsk_test"]);
     }
@@ -1366,5 +1415,35 @@ mod tests {
         let disk = load().unwrap();
         assert_eq!((disk.model.as_str(), disk.mode), ("groq/other", Mode::Plan));
         assert_eq!(disk.keys["groq"], vec!["gsk_test"]);
+    }
+
+    /// Migrating a plaintext key must not leave it readable in the backup.
+    #[test]
+    fn backup_never_holds_a_plaintext_key() {
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        let file = dir.path().join("config.json");
+        std::fs::write(&file, r#"{"keys":{"groq":["gsk_plain"]}}"#).unwrap();
+        assert_eq!(load().unwrap().keys["groq"], vec!["gsk_plain"]);
+        for name in ["config.json", "config.json.bak"] {
+            let text = std::fs::read_to_string(dir.path().join(name)).unwrap();
+            assert!(!text.contains("gsk_plain"), "{name}: {text}");
+        }
+        std::fs::write(&file, "{").unwrap();
+        assert_eq!(load().unwrap().keys["groq"], vec!["gsk_plain"]);
+    }
+
+    /// A mistyped safety rule stops the app instead of quietly vanishing.
+    #[test]
+    fn bad_safety_rules_are_never_dropped() {
+        let _guard = env_lock();
+        let dir = saved_twice();
+        let file = dir.path().join("config.json");
+        let text = r#"{"mode":"auto","denyRules":"Bash(rm *)"}"#;
+        std::fs::write(&file, text).unwrap();
+        let err = load().unwrap_err().to_string();
+        assert!(err.contains("denyRules"), "{err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     }
 }

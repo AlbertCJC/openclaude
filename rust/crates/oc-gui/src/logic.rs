@@ -285,6 +285,9 @@ pub fn tool_part(call_id: &str, name: &str, input: &str, output: &str, ok: bool)
 /// something, and the model must know that on the next turn.
 pub const STOPPED_TOOL: &str = "Stopped before it finished; it may have partly run.";
 
+/// The same for a call that was still waiting on its approval card.
+pub const NOT_RUN_TOOL: &str = "Not run: stopped before it was approved.";
+
 /// What a turn produced so far, kept so that a failed or stopped turn is
 /// saved like a finished one.
 #[derive(Default)]
@@ -294,17 +297,22 @@ pub struct TurnRec {
     pub parts: Vec<Value>,
     /// Calls still running: id -> (tool name, input).
     pub running: BTreeMap<String, (String, String)>,
+    /// The running call that is still on its approval card.
+    pub awaiting: Option<String>,
 }
 
 /// The chat file's messages for a turn at any point of its life: everything
 /// saved before it, its prompt, then whatever it produced.
 pub fn transcript(base: &[Value], user: &Value, rec: &TurnRec) -> Vec<Value> {
     let mut parts = rec.parts.clone();
-    parts.extend(
-        rec.running
-            .iter()
-            .map(|(id, (name, input))| tool_part(id, name, input, STOPPED_TOOL, false)),
-    );
+    parts.extend(rec.running.iter().map(|(id, (name, input))| {
+        let why = if rec.awaiting.as_ref() == Some(id) {
+            NOT_RUN_TOOL
+        } else {
+            STOPPED_TOOL
+        };
+        tool_part(id, name, input, why, false)
+    }));
     let mut out = base.to_vec();
     out.push(user.clone());
     if !rec.text.is_empty() || !parts.is_empty() {
