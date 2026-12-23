@@ -17,6 +17,7 @@ pub mod provider;
 pub mod schedule;
 pub mod skills;
 pub mod tools;
+pub mod update;
 
 mod jobs;
 

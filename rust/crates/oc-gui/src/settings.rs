@@ -1813,6 +1813,21 @@ impl App {
         );
 
         ui.add_space(8.0);
+        ui.strong("Updates");
+        let mut check = self.cfg.check_updates != Some(false);
+        if ui.checkbox(&mut check, "Check for updates").changed() {
+            self.update_cfg(|c| c.check_updates = Some(check));
+        }
+        ui.label(
+            RichText::new(concat!(
+                "This is version ",
+                env!("OC_VERSION"),
+                ". Asks GitHub once a day and shows a link; nothing is downloaded by itself.",
+            ))
+            .weak(),
+        );
+
+        ui.add_space(8.0);
         ui.label(
             RichText::new(
                 "One home per setting: approval mode lives in Permissions, reasoning effort and \

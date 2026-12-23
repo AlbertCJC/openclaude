@@ -395,6 +395,9 @@ pub struct Config {
     pub embedding_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<bool>,
+    /// Desktop only: look for a newer version once a day (on unless `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_updates: Option<bool>,
     /// Unknown fields from the TS side, preserved on save (the TS code spreads raw JSON).
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -446,6 +449,7 @@ impl Default for Config {
             context_windows: None,
             embedding_model: None,
             memory: None,
+            check_updates: None,
             extra: Map::new(),
         }
     }

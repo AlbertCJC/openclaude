@@ -88,6 +88,8 @@ pub struct App {
     pub live_used: Option<u64>,
     pub models: Option<Vec<ModelGroup>>,
     models_requested: bool,
+    /// A newer version that is out, e.g. `0.5.0`.
+    pub update: Option<String>,
     /// Smaller windows this chat learned from overflows, by model.
     window_caps: indexmap::IndexMap<String, u64>,
 
@@ -149,6 +151,7 @@ impl App {
             live_used: None,
             models: None,
             models_requested: false,
+            update: None,
             window_caps: Default::default(),
             pop: Pop::None,
             renaming: None,
@@ -164,6 +167,7 @@ impl App {
             bg_rx,
         };
         app.reset_models();
+        app.engine.send(Cmd::WatchUpdates);
         app
     }
 
@@ -225,6 +229,7 @@ impl App {
                         self.reload_messages();
                     }
                 }
+                Ev::Update(v) => self.update = Some(v),
                 Ev::Models(groups) => self.models = Some(groups),
                 Ev::McpStatus(status) => self.st.mcp_status = Some(status),
             }

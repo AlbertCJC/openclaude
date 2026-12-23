@@ -151,6 +151,14 @@ impl App {
                     {
                         self.pick_workspace();
                     }
+                    if let Some(v) = &self.update {
+                        if self.cfg.check_updates != Some(false) {
+                            ui.hyperlink_to(
+                                RichText::new(format!("Update available: {v}")).small(),
+                                oc_core::update::PAGE,
+                            );
+                        }
+                    }
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui

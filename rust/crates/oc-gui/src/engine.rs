@@ -48,6 +48,8 @@ pub enum Cmd {
     Delete { chat_id: String },
     /// Refresh the model catalog (providers with a key, plus local servers).
     FetchModels,
+    /// Look for a newer release now and then, for as long as the app runs.
+    WatchUpdates,
     /// MCP status for the settings tab: connect every configured server
     /// (`get_mcp`), optionally reconnecting one first. Turn `0` = global.
     Mcp { reconnect: Option<String> },
@@ -55,6 +57,8 @@ pub enum Cmd {
 
 /// engine → UI.
 pub enum Ev {
+    /// A newer version is out.
+    Update(String),
     TextDelta(String),
     ToolStart {
         id: String,
@@ -281,6 +285,20 @@ async fn supervisor(
                 tokio::spawn(async move {
                     let groups = fetch_models().await;
                     emit(&tagged, &rp, Ev::Models(groups));
+                });
+            }
+            Cmd::WatchUpdates => {
+                let tagged = Tagged::new(ev_tx.clone(), 0); // global data
+                tokio::spawn(async move {
+                    loop {
+                        // Read each time, so turning it off takes effect.
+                        if config::load().is_ok_and(|c| c.check_updates != Some(false)) {
+                            if let Some(v) = oc_core::update::check(env!("OC_VERSION")).await {
+                                emit(&tagged, &rp, Ev::Update(v));
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+                    }
                 });
             }
             Cmd::Mcp { reconnect } => {
