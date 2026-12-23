@@ -197,7 +197,10 @@ async function readConfig(): Promise<Partial<Config>> {
   try { return parseConfig(text); } catch (e) {
     let good: string, raw: Partial<Config>;
     try { good = await fs.readFile(BACKUP, 'utf8'); raw = parseConfig(good); } catch { throw new Error(`The settings file can't be read: ${(e as Error).message} (${FILE})`); }
-    await fs.writeFile(path.join(DATA, `config.damaged-${Date.now()}.json`), text, { mode: 0o600 });
+    // `wx`: never over an earlier copy, even one from the same millisecond.
+    for (let at = Date.now(); ; at++) {
+      try { await fs.writeFile(path.join(DATA, `config.damaged-${at}.json`), text, { mode: 0o600, flag: 'wx' }); break; } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
+    }
     await writeAtomic(FILE, good);
     return raw;
   }
