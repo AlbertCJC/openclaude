@@ -9,6 +9,8 @@
 
 mod app;
 mod engine;
+#[cfg(test)]
+mod engine_tests;
 mod forms;
 mod logic;
 mod panels;

@@ -3010,6 +3010,7 @@ dependencies = [
  "serde",
  "serde_json",
  "single-instance",
+ "tempfile",
  "tokio",
  "tray-icon",
  "windows-sys 0.61.2",

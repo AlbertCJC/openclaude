@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
 use crate::logic::{
-    self, assistant_value, entries_from_history, new_id, pretty_input, title_from, tool_part,
-    user_value, with_refs, OverflowAction,
+    self, entries_from_history, new_id, pretty_input, title_from, tool_part, transcript,
+    user_value, with_refs, OverflowAction, TurnRec,
 };
 
 /// UI → engine.
@@ -38,6 +38,8 @@ pub enum Cmd {
     Cancel,
     /// Manual `/compact`: force-summarize this chat's history.
     Compact { turn: u64, chat_id: String },
+    /// Delete a chat; its running turn, if any, is stopped and not saved.
+    Delete { chat_id: String },
     /// Refresh the model catalog (providers with a key, plus local servers).
     FetchModels,
     /// MCP status for the settings tab: connect every configured server
@@ -80,6 +82,11 @@ pub enum Ev {
         stats: CtxStats,
     },
     Models(Vec<ModelGroup>),
+    /// The chat's file changed outside its running turn: a stopped turn was
+    /// written, or the chat was deleted (turn `0`).
+    Saved {
+        chat_id: String,
+    },
     /// MCP server states + tools for the settings tab (turn `0`).
     McpStatus(BTreeMap<String, oc_core::mcp::McpStatus>),
 }
@@ -165,32 +172,108 @@ impl Drop for Engine {
     }
 }
 
+/// The running turn's saveable state; `None` before it has read the chat and
+/// after its final save.
+type Live = Arc<Mutex<Option<LiveTurn>>>;
+
+/// Everything needed to write a turn to its chat file at any moment.
+struct LiveTurn {
+    chat_id: String,
+    title: String,
+    workspace: String,
+    /// The chat's messages before this turn.
+    base: Vec<Value>,
+    user: Value,
+    rec: TurnRec,
+}
+
+impl LiveTurn {
+    fn save(&self) {
+        let _ = history::save_chat(&Chat {
+            id: self.chat_id.clone(),
+            title: Some(self.title.clone()),
+            updated: Some(now_ms()),
+            messages: Some(transcript(&self.base, &self.user, &self.rec)),
+            workspace: Some(self.workspace.clone()),
+            ..Chat::default()
+        });
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The one task Stop acts on. Only a turn or a compaction goes in here:
+/// storing anything else would detach the running turn from Stop.
+#[derive(Default)]
+struct TurnSlot {
+    task: Option<(String, tokio::task::JoinHandle<()>, Live)>,
+}
+
+impl TurnSlot {
+    fn start(&mut self, chat_id: String, handle: tokio::task::JoinHandle<()>, live: Live) {
+        self.task = Some((chat_id, handle, live));
+    }
+
+    /// Abort the task; its unsaved turn, if it had one.
+    async fn abort(&mut self) -> Option<LiveTurn> {
+        let (_, handle, live) = self.task.take()?;
+        handle.abort();
+        let _ = handle.await; // no late event may touch the record we save
+        let turn = lock(&live).take();
+        turn
+    }
+
+    /// Abort the task and save what it produced; the chat id when something
+    /// was saved.
+    async fn cancel(&mut self) -> Option<String> {
+        let turn = self.abort().await?;
+        turn.save();
+        Some(turn.chat_id)
+    }
+
+    fn is_running(&self, chat_id: &str) -> bool {
+        self.task.as_ref().is_some_and(|(id, ..)| id == chat_id)
+    }
+}
+
 async fn supervisor(
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
     ev_tx: Sender<Marked>,
     repaint: Repaint,
 ) {
-    let mut current: Option<tokio::task::JoinHandle<()>> = None;
+    let mut slot = TurnSlot::default();
     while let Some(cmd) = cmd_rx.recv().await {
+        // One turn at a time: a new one replaces (and saves) the old.
+        if matches!(cmd, Cmd::Cancel | Cmd::Send { .. } | Cmd::Compact { .. }) {
+            if let Some(chat_id) = slot.cancel().await {
+                emit(
+                    &Tagged::new(ev_tx.clone(), 0),
+                    &repaint,
+                    Ev::Saved { chat_id },
+                );
+            }
+        }
+        let rp = Arc::clone(&repaint);
         match cmd {
-            Cmd::Cancel => {
-                if let Some(h) = current.take() {
-                    h.abort();
+            Cmd::Cancel => {}
+            Cmd::Delete { chat_id } => {
+                if slot.is_running(&chat_id) {
+                    slot.abort().await;
                 }
+                let _ = history::delete_chat(&chat_id);
+                emit(&Tagged::new(ev_tx.clone(), 0), &rp, Ev::Saved { chat_id });
             }
             Cmd::FetchModels => {
                 let tagged = Tagged::new(ev_tx.clone(), 0); // global data
-                let rp = Arc::clone(&repaint);
-                current = Some(tokio::spawn(async move {
+                tokio::spawn(async move {
                     let groups = fetch_models().await;
                     emit(&tagged, &rp, Ev::Models(groups));
-                }));
+                });
             }
             Cmd::Mcp { reconnect } => {
-                // Deliberately not stored in `current`: a status refresh must
-                // never steal the running turn's Cancel handle.
                 let tagged = Tagged::new(ev_tx.clone(), 0); // global data
-                let rp = Arc::clone(&repaint);
                 tokio::spawn(async move {
                     let status = mcp_refresh(reconnect).await;
                     emit(&tagged, &rp, Ev::McpStatus(status));
@@ -203,24 +286,26 @@ async fn supervisor(
                 skill,
                 files,
             } => {
-                if let Some(h) = current.take() {
-                    h.abort(); // one turn at a time; the queue drains after
-                }
                 let tagged = Tagged::new(ev_tx.clone(), turn);
-                let rp = Arc::clone(&repaint);
-                current = Some(tokio::spawn(async move {
-                    run_send(chat_id, prompt, skill, files, &tagged, &rp).await;
-                }));
+                let live = Live::default();
+                let live2 = Arc::clone(&live);
+                slot.start(
+                    chat_id.clone(),
+                    tokio::spawn(async move {
+                        run_send(chat_id, prompt, skill, files, live2, &tagged, &rp).await;
+                    }),
+                    live,
+                );
             }
             Cmd::Compact { turn, chat_id } => {
-                if let Some(h) = current.take() {
-                    h.abort();
-                }
                 let tagged = Tagged::new(ev_tx.clone(), turn);
-                let rp = Arc::clone(&repaint);
-                current = Some(tokio::spawn(async move {
-                    run_compact(chat_id, &tagged, &rp).await;
-                }));
+                slot.start(
+                    chat_id.clone(),
+                    tokio::spawn(async move {
+                        run_compact(chat_id, &tagged, &rp).await;
+                    }),
+                    Live::default(),
+                );
             }
         }
     }
@@ -253,15 +338,12 @@ pub fn gate(cfg: &Config) -> Result<(Config, ChatClient), String> {
     Ok((cfg.clone(), client))
 }
 
-/// Per-turn accumulators: token usage for the meter/history and each tool
-/// call's input (needed to persist the transcript's tool parts).
+/// Per-turn token usage for the meter and history.
 #[derive(Default)]
 struct TurnAcc {
     usage: (u64, u64),
     first_input: Option<u64>,
     last: Option<(u64, u64)>,
-    inputs: BTreeMap<String, String>,
-    parts: Vec<Value>,
 }
 
 async fn run_send(
@@ -269,6 +351,7 @@ async fn run_send(
     prompt: String,
     skill: Option<(String, String)>,
     files: Vec<String>,
+    live: Live,
     ev: &Tagged,
     repaint: &Repaint,
 ) {
@@ -282,26 +365,44 @@ async fn run_send(
     };
     let prompt = with_refs(&prompt, &files);
 
-    // The transcript: everything on disk plus this turn's user message.
-    let chat = history::load_chat(&chat_id).unwrap_or_default();
-    let mut entries = entries_from_history(chat.messages.as_deref().unwrap_or(&[]));
+    // The transcript: everything on disk plus this turn's user message. A
+    // file that exists but can't be read must not be mistaken for a new chat.
+    let chat = match history::load_chat(&chat_id) {
+        Ok(c) => c,
+        Err(_) if !history::chat_exists(&chat_id) => Chat::default(),
+        Err(e) => {
+            let msg = format!("This chat's file can't be read, so nothing was sent: {e}");
+            emit(ev, repaint, Ev::Error(msg));
+            emit(ev, repaint, Ev::TurnDone { stats: None });
+            return;
+        }
+    };
+    let base = chat.messages.clone().unwrap_or_default();
+    let mut entries = entries_from_history(&base);
     let user_id = new_id();
     entries.push(Entry::user(user_id.clone(), prompt.clone()));
-    let user_json = user_value(&user_id, &prompt);
-
-    // Persist the user message on failure paths too, like the TS client's
-    // "persist after every finished turn" effect.
-    let persist_user = |cfg: &Config, msgs: Vec<Value>| {
-        let _ = history::save_chat(&Chat {
-            id: chat_id.clone(),
-            title: chat.title.clone().or_else(|| Some(title_from(&prompt))),
-            updated: Some(now_ms()),
-            messages: Some(msgs),
-            workspace: Some(cfg.workspace.clone()),
-            ..Chat::default()
-        });
+    let turn = LiveTurn {
+        chat_id: chat_id.clone(),
+        title: chat.title.clone().unwrap_or_else(|| title_from(&prompt)),
+        workspace: cfg0.workspace.clone(),
+        base,
+        user: user_value(&user_id, &prompt),
+        rec: TurnRec::default(),
+    };
+    turn.save();
+    *lock(&live) = Some(turn);
+    // Every exit saves what the turn produced, then clears `live` so a late
+    // Stop can't write it again.
+    let finish = |final_text: Option<String>| {
+        if let Some(mut t) = lock(&live).take() {
+            if let Some(text) = final_text {
+                t.rec.text = text;
+            }
+            t.save();
+        }
     };
     let fail = |ev: &Tagged, repaint: &Repaint, msg: String| {
+        finish(None);
         emit(ev, repaint, Ev::Error(msg));
         emit(ev, repaint, Ev::TurnDone { stats: None });
     };
@@ -309,7 +410,6 @@ async fn run_send(
     let (mut cfg, client) = match gate(&cfg0) {
         Ok(x) => x,
         Err(e) => {
-            persist_user(&cfg0, vec![user_json]);
             fail(ev, repaint, e);
             return;
         }
@@ -328,13 +428,11 @@ async fn run_send(
     {
         Ok(p) => p,
         Err(e) => {
-            persist_user(&cfg, vec![user_json]);
             fail(ev, repaint, e);
             return;
         }
     };
     if let Some(reason) = &prepared.blocked {
-        persist_user(&cfg, vec![user_json]);
         fail(
             ev,
             repaint,
@@ -352,15 +450,16 @@ async fn run_send(
     // Events: forward to the UI, remember tool parts for the transcript.
     let acc: Arc<Mutex<TurnAcc>> = Arc::new(Mutex::new(TurnAcc::default()));
     let sink_acc = Arc::clone(&acc);
+    let sink_live = Arc::clone(&live);
     let ev2 = ev.clone();
     let rp2 = Arc::clone(repaint);
     prepared.events = Some(Arc::new(move |e: Event| match e {
         Event::ToolStart { id, name, input } => {
-            sink_acc
-                .lock()
-                .unwrap_or_else(|x| x.into_inner())
-                .inputs
-                .insert(id.clone(), input.clone());
+            if let Some(t) = lock(&sink_live).as_mut() {
+                t.rec
+                    .running
+                    .insert(id.clone(), (name.clone(), input.clone()));
+            }
             emit(&ev2, &rp2, Ev::ToolStart { id, name, input });
         }
         Event::ToolEnd {
@@ -369,15 +468,14 @@ async fn run_send(
             output,
             ok,
         } => {
-            let input = {
-                let mut a = sink_acc.lock().unwrap_or_else(|x| x.into_inner());
-                a.inputs.remove(&id).unwrap_or_default()
-            };
-            sink_acc
-                .lock()
-                .unwrap_or_else(|x| x.into_inner())
-                .parts
-                .push(tool_part(&id, &name, &input, &output, ok));
+            if let Some(t) = lock(&sink_live).as_mut() {
+                let (_, input) = t.rec.running.remove(&id).unwrap_or_default();
+                t.rec.parts.push(tool_part(&id, &name, &input, &output, ok));
+                if !t.rec.text.is_empty() && !t.rec.text.ends_with('\n') {
+                    t.rec.text.push_str("\n\n"); // the next step starts a paragraph
+                }
+                t.save();
+            }
             emit(
                 &ev2,
                 &rp2,
@@ -470,36 +568,30 @@ async fn run_send(
         let result = {
             let ev = ev.clone();
             let rp = Arc::clone(repaint);
+            let live = Arc::clone(&live);
             agent::run_turn(
                 &client,
                 &prepared,
                 &prompt,
                 cfg.effort,
                 &approval,
-                &mut |t: &str| emit(&ev, &rp, Ev::TextDelta(t.to_string())),
+                &mut |t: &str| {
+                    if let Some(turn) = lock(&live).as_mut() {
+                        turn.rec.text.push_str(t);
+                    }
+                    emit(&ev, &rp, Ev::TextDelta(t.to_string()));
+                },
             )
             .await
         };
 
         match result {
             Ok(turn) => {
-                let (usage, first_input, last, parts) = {
-                    let a = acc.lock().unwrap_or_else(|x| x.into_inner());
-                    (a.usage, a.first_input, a.last, a.parts.clone())
+                let (usage, first_input, last) = {
+                    let a = lock(&acc);
+                    (a.usage, a.first_input, a.last)
                 };
-                let mut msgs = chat.messages.clone().unwrap_or_default();
-                msgs.push(user_json.clone());
-                if !turn.text.is_empty() || !parts.is_empty() {
-                    msgs.push(assistant_value(&new_id(), &turn.text, &parts));
-                }
-                let _ = history::save_chat(&Chat {
-                    id: chat_id.clone(),
-                    title: chat.title.clone().or_else(|| Some(title_from(&prompt))),
-                    updated: Some(now_ms()),
-                    messages: Some(msgs),
-                    workspace: Some(cfg.workspace.clone()),
-                    ..Chat::default()
-                });
+                finish(Some(turn.text));
                 let _ = history::add_usage(&chat_id, usage.0, usage.1);
                 context::learn_overhead(Some(&chat_id), first_input, estimate_no_overhead);
 
@@ -532,16 +624,13 @@ async fn run_send(
                         continue;
                     }
                     OverflowAction::Fail(user_msg) => {
-                        persist_user(&cfg, vec![user_json]);
-                        emit(ev, repaint, Ev::Error(user_msg));
-                        emit(ev, repaint, Ev::TurnDone { stats: None });
+                        fail(ev, repaint, user_msg);
                         return;
                     }
                 }
             }
         }
     }
-    persist_user(&cfg, vec![user_json]);
     fail(ev, repaint, "Config could not be reloaded.".into());
 }
 

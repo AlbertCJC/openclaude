@@ -83,6 +83,11 @@ pub fn list_chats() -> Vec<Chat> {
     out
 }
 
+/// Whether the chat has a file, readable or not.
+pub fn chat_exists(id: &str) -> bool {
+    file(id).is_ok_and(|f| f.exists())
+}
+
 pub fn load_chat(id: &str) -> Result<Chat, String> {
     let f = file(id)?;
     let text = std::fs::read_to_string(&f).map_err(|e| e.to_string())?;

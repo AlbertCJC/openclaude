@@ -199,6 +199,13 @@ impl App {
                     self.meter = Some(stats);
                     self.refresh_chats();
                 }
+                Ev::Saved { chat_id } => {
+                    self.refresh_chats();
+                    // Reopened before the stopped turn was written: show it.
+                    if chat_id == self.chat_id && !self.busy {
+                        self.reload_messages();
+                    }
+                }
                 Ev::Models(groups) => self.models = Some(groups),
                 Ev::McpStatus(status) => self.st.mcp_status = Some(status),
             }
@@ -648,6 +655,14 @@ impl App {
         self.turn_seq += 1; // invalidate the dying turn's late events
         self.busy = false;
         self.pending = None; // dropped reply = denied
+        for b in self.msgs.iter_mut().flat_map(|m| m.blocks.iter_mut()) {
+            if let Block::Tool { state, output, .. } = b {
+                if *state == ToolUi::Running {
+                    *state = ToolUi::Denied;
+                    *output = logic::STOPPED_TOOL.to_string();
+                }
+            }
+        }
         self.live_used = None;
     }
 
@@ -681,13 +696,7 @@ impl App {
         self.chat_id = c.id.clone();
         self.view = View::Chat;
         self.title = c.title.clone().unwrap_or_default();
-        self.msgs = c
-            .messages
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .filter_map(ui_from_value)
-            .collect();
+        self.msgs = ui_msgs(&c);
         self.meter = None;
         self.error = None;
         self.note = None;
@@ -698,12 +707,22 @@ impl App {
         self.md_caches.clear();
     }
 
+    fn reload_messages(&mut self) {
+        if let Ok(c) = history::load_chat(&self.chat_id) {
+            self.msgs = ui_msgs(&c);
+            self.md_caches.clear();
+        }
+    }
+
     pub fn delete_chat(&mut self, id: &str) {
-        let _ = history::delete_chat(id);
+        // The engine deletes the file, after any running turn has let go of it.
+        self.engine.send(Cmd::Delete {
+            chat_id: id.to_string(),
+        });
+        self.chats.retain(|c| c.id != id);
+        self.confirm_del = None;
         if id == self.chat_id {
             self.new_chat();
-        } else {
-            self.refresh_chats();
         }
     }
 
@@ -872,6 +891,15 @@ impl App {
             })
             .unwrap_or_else(|| "New chat".into())
     }
+}
+
+fn ui_msgs(c: &Chat) -> Vec<UiMsg> {
+    c.messages
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(ui_from_value)
+        .collect()
 }
 
 pub fn now_ms() -> i64 {

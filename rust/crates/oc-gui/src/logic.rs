@@ -7,7 +7,7 @@ use oc_core::commands::Command;
 use oc_core::context::{self, Entry};
 use oc_core::provider::{Msg, ToolCall};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 /// #68: queued messages kept while a turn is busy; the oldest drops first.
 pub const QUEUE_CAP: usize = 5;
@@ -244,6 +244,38 @@ pub fn tool_part(call_id: &str, name: &str, input: &str, output: &str, ok: bool)
         "input": parsed,
         "output": output,
     })
+}
+
+/// What a tool call that was cut off mid-run reports: it may have changed
+/// something, and the model must know that on the next turn.
+pub const STOPPED_TOOL: &str = "Stopped before it finished; it may have partly run.";
+
+/// What a turn produced so far, kept so that a failed or stopped turn is
+/// saved like a finished one.
+#[derive(Default)]
+pub struct TurnRec {
+    pub text: String,
+    /// Finished tool calls, as transcript parts.
+    pub parts: Vec<Value>,
+    /// Calls still running: id -> (tool name, input).
+    pub running: BTreeMap<String, (String, String)>,
+}
+
+/// The chat file's messages for a turn at any point of its life: everything
+/// saved before it, its prompt, then whatever it produced.
+pub fn transcript(base: &[Value], user: &Value, rec: &TurnRec) -> Vec<Value> {
+    let mut parts = rec.parts.clone();
+    parts.extend(
+        rec.running
+            .iter()
+            .map(|(id, (name, input))| tool_part(id, name, input, STOPPED_TOOL, false)),
+    );
+    let mut out = base.to_vec();
+    out.push(user.clone());
+    if !rec.text.is_empty() || !parts.is_empty() {
+        out.push(assistant_value(&new_id(), &rec.text, &parts));
+    }
+    out
 }
 
 /// `convertToModelMessages` port: UIMessage values → the OpenAI wire
@@ -777,5 +809,40 @@ mod tests {
         assert_eq!(title_from("  hello world  "), "hello world");
         let long: String = "x".repeat(80);
         assert_eq!(title_from(&long).chars().count(), 60);
+    }
+
+    #[test]
+    fn failed_turn_keeps_history() {
+        let base = [user_value("a", "one"), assistant_value("b", "two", &[])];
+        let user = user_value("c", "three");
+        let out = transcript(&base, &user, &TurnRec::default());
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[..2], base);
+        assert_eq!(out[2], user);
+    }
+
+    #[test]
+    fn partial_turn_keeps_tools_and_text() {
+        let part = tool_part("t", "bash", "{}", "out", true);
+        let rec = TurnRec {
+            text: "working".into(),
+            parts: vec![part.clone()],
+            ..TurnRec::default()
+        };
+        let out = transcript(&[], &user_value("u", "go"), &rec);
+        assert_eq!(out[1]["parts"][0]["text"], "working");
+        assert_eq!(out[1]["parts"][1], part);
+    }
+
+    #[test]
+    fn running_tool_is_marked_stopped() {
+        let mut rec = TurnRec::default();
+        rec.running
+            .insert("t".into(), ("bash".into(), r#"{"command":"x"}"#.into()));
+        let out = transcript(&[], &user_value("u", "go"), &rec);
+        let p = &out[1]["parts"][0];
+        assert_eq!(p["state"], "output-denied");
+        assert_eq!(p["output"], STOPPED_TOOL);
+        assert_eq!(p["input"]["command"], "x");
     }
 }

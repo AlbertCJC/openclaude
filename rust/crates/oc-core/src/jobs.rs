@@ -171,27 +171,29 @@ pub fn read_job(id: &str, filter: Option<&str>) -> Result<String, String> {
     Ok(format!("[{status}]\n{}", tail(&text, 20_000)))
 }
 
+/// End a shell command and everything it started. Killing only `cmd` would
+/// leave its children running (and holding the output pipes open).
+pub(crate) fn kill_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .status();
+    }
+    let _ = child.kill(); // already gone after a successful taskkill
+}
+
 /// Stop a background job.
 pub fn kill_job(id: &str) -> Result<String, String> {
     let map = lock(jobs());
     let job = map.get(id).ok_or_else(|| format!("No job {id}"))?;
     if lock(&job.exit).is_none() {
         if let Some(child) = &job.child {
-            let child = child.lock().unwrap_or_else(|e| e.into_inner());
-            #[cfg(windows)]
-            {
-                let pid = child.id();
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            #[cfg(not(windows))]
-            {
-                let mut child = child;
-                let _ = child.kill();
-            }
+            kill_tree(&mut lock(child));
         }
     }
     Ok(format!("Killed {id}"))
