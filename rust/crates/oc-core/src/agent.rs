@@ -23,7 +23,9 @@ use crate::memory::{self, Embed};
 use crate::plugins;
 use crate::policy::{approval_policy, Decision, PolicyCtx};
 use crate::prompt::build_system;
-use crate::provider::{ChatClient, Completion, Msg, ProviderError, ToolCall, ToolDef};
+use crate::provider::{
+    fresh_call_id, ChatClient, Completion, Msg, ProviderError, ToolCall, ToolDef,
+};
 use crate::schedule;
 use crate::skills::{self, By};
 use crate::tools::{self, WRITE_TOOLS};
@@ -718,12 +720,16 @@ pub async fn run_turn(
         content: prompt.to_string(),
     });
     let mut used: HashSet<String> = HashSet::new();
+    // Provider ids are only unique within one response on some servers: a blank or reused id across
+    // steps would collide in `used` and refuse a genuine second approval. Explicit duplicates within
+    // the same response stay intact so replay protection still catches them.
+    let mut seen_ids: HashSet<String> = HashSet::new();
     let mut text = String::new();
     let mut steps = 0;
 
     for _ in 0..MAX_STEPS {
         steps += 1;
-        let completion = client
+        let mut completion = client
             .chat(&prepared.system, &messages, &tool_defs, effort, on_text)
             .await?;
         if let Some(u) = &completion.usage {
@@ -740,6 +746,14 @@ pub async fn run_turn(
             fire_stop(prepared);
             return Ok(TurnResult { text, steps });
         }
+        let mut step_ids = HashSet::new();
+        for call in &mut completion.tool_calls {
+            if seen_ids.contains(&call.id) {
+                call.id = fresh_call_id();
+            }
+            step_ids.insert(call.id.clone());
+        }
+        seen_ids.extend(step_ids);
         messages.push(assistant_msg(&completion));
         for call in &completion.tool_calls {
             let content = run_call(call, prepared, approval, &mut used).await;
@@ -1261,6 +1275,63 @@ mod tests {
             tool_msgs[1]["content"],
             "This tool approval was already used."
         );
+    }
+
+    /// Blank or reused tool-call ids across consecutive steps must not collide in
+    /// USED_APPROVALS: each genuine approval runs with a fresh id.
+    #[tokio::test]
+    async fn blank_and_reused_ids_across_steps_still_approve() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ws = workspace();
+        let script = Script::new(vec![Decision::Run, Decision::Run, Decision::Run]);
+        let turn = Arc::new(AtomicUsize::new(0));
+
+        let mock = spawn_mock(Arc::new(move |_: &crate::test_support::Record| {
+            let i = turn.fetch_add(1, Ordering::Relaxed);
+            let body = match i {
+                0 => tool_turn(&[("", "write_file", json!({ "path": "a.txt", "content": "a" }))]),
+                1 => tool_turn(&[(
+                    "call_same",
+                    "write_file",
+                    json!({ "path": "b.txt", "content": "b" }),
+                )]),
+                2 => tool_turn(&[(
+                    "call_same",
+                    "write_file",
+                    json!({ "path": "c.txt", "content": "c" }),
+                )]),
+                _ => text_turn("done"),
+            };
+            (200, "text/event-stream".into(), body)
+        }));
+
+        let cfg = config(&ws);
+        let prepared = prepare(&cfg, "write three", PrepareOpts::default())
+            .await
+            .expect("prepare");
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        let result = run_turn(
+            &client,
+            &prepared,
+            "write three",
+            Effort::Medium,
+            &script.cb(),
+            &mut |_| {},
+        )
+        .await
+        .expect("turn");
+
+        assert_eq!(result.text, "done");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            assert!(
+                ws.path().join(name).exists(),
+                "{name} should have been written after approval"
+            );
+        }
+        let asked = script.asked.lock().unwrap();
+        assert_eq!(asked.len(), 3);
+        let unique: HashSet<&String> = asked.iter().collect();
+        assert_eq!(unique.len(), 3, "approval ids must be distinct: {asked:?}");
     }
 
     /// A callback answer that is not yes/no (the in-process analogue of a

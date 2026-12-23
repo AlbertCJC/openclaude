@@ -15,6 +15,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A parsed tool call: id, function name and the accumulated argument string.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -22,6 +23,12 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: String,
+}
+
+/// Unique id for providers that omit tool-call ids (or reuse one across steps).
+pub(crate) fn fresh_call_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("call_auto_{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 /// One chat message in OpenAI wire shape.
@@ -329,9 +336,15 @@ async fn parse_stream(
         }
     }
 
+    let mut calls: Vec<ToolCall> = calls.into_values().collect();
+    for call in &mut calls {
+        if call.id.trim().is_empty() {
+            call.id = fresh_call_id();
+        }
+    }
     Ok(Completion {
         content,
-        tool_calls: calls.into_values().collect(),
+        tool_calls: calls,
         usage,
     })
 }
@@ -404,6 +417,27 @@ mod tests {
             Some(9005),
             "usage chunk captured"
         );
+    }
+
+    /// Provider omits tool-call ids: the parser synthesizes distinct non-empty ids.
+    #[tokio::test]
+    async fn sse_synthesizes_missing_tool_call_ids() {
+        let script = sse(&[
+            json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[
+                {"index":0,"type":"function","function":{"name":"write_file","arguments":"{\"path\":\"a\"}"}},
+                {"index":1,"id":"","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"b\"}"}}
+            ]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ]);
+        let mock = spawn_mock(Arc::new(move |_: &crate::test_support::Record| {
+            (200, "text/event-stream".into(), script.clone())
+        }));
+        let (out, _) = run(&client(&mock.base_url, &["k"], false), Effort::Medium).await;
+        let calls = out.expect("stream parses").tool_calls;
+        assert_eq!(calls.len(), 2);
+        assert!(!calls[0].id.is_empty(), "missing id synthesized");
+        assert!(!calls[1].id.is_empty(), "blank id synthesized");
+        assert_ne!(calls[0].id, calls[1].id, "ids must be distinct");
     }
 
     /// keyFallbackFetch: 401 rotates to the next key (second key succeeds);

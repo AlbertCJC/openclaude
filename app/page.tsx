@@ -18,6 +18,7 @@ import { ContextMeter } from './ContextMeter';
 import type { CtxStats } from '@/lib/context';
 import type { ModelGroup } from './api/models/route';
 import { COMMANDS, parseCommand, type Command } from '@/lib/commands';
+import { normalizeMessages, stripApprovalResponses } from '@/lib/messages';
 
 declare global { interface Window { desktop?: { pickFolder: () => Promise<string | null>; confirmConfig: (p: Partial<Cfg>) => Promise<Cfg | null>; enablePlugin?: (id: string) => Promise<boolean> } } }
 // Changing these needs the desktop app's native confirm (see rust/crates/oc-gui/src/settings.rs); keep in sync with lib/config.ts PROTECTED.
@@ -28,7 +29,7 @@ const TOOL_ICON: Record<string, typeof Wrench> = {
   bash: Terminal, bash_output: Terminal, kill_job: Terminal, notebook_edit: FileText, diagnostics: Search, skill: Wrench, web_fetch: Globe, web_search: Search, create_artifact: AppWindow, todo_write: ListTodo, task: Bot,
 };
 const MODES = {
-  auto: { label: 'Auto', desc: 'Claude handles permission decisions' },
+  auto: { label: 'Auto', desc: 'Edits run without asking; bash and protected paths still ask' },
   ask: { label: 'Manual', desc: 'Always ask before making changes' },
   plan: { label: 'Plan', desc: 'Create a plan before making changes' },
 } as const;
@@ -96,20 +97,26 @@ export default function Page() {
   const [modelGroups, setModelGroups] = useState<ModelGroup[] | null>(null); // models from providers with a key (or a running local server)
   useEffect(() => { fetch('/api/config').then(r => r.json()).then(setCfg); }, []);
   /** Saves a config patch; false when cancelled or rejected (the reason is shown). */
-  const save = async (p: Partial<Cfg>): Promise<boolean> => {
-    try {
-      if (Object.keys(p).some(k => PROTECTED.includes(k))) {
-        if (!window.desktop?.confirmConfig) throw new Error('This setting can only be changed in the OpenClaude desktop app.');
-        const c = await window.desktop.confirmConfig(p);
-        if (c) setCfg(c);
-        return !!c;
-      }
-      const r = await fetch('/api/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(p) });
-      const body = await r.json();
-      if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
-      setCfg(body);
-      return true;
-    } catch (e) { alert(`Settings not saved: ${(e as Error).message}`); return false; }
+  const saveChain = useRef<Promise<boolean>>(Promise.resolve(true));
+  const save = (p: Partial<Cfg>): Promise<boolean> => {
+    const run = async (): Promise<boolean> => {
+      try {
+        if (Object.keys(p).some(k => PROTECTED.includes(k))) {
+          if (!window.desktop?.confirmConfig) throw new Error('This setting can only be changed in the OpenClaude desktop app.');
+          const c = await window.desktop.confirmConfig(p);
+          if (c) setCfg(c);
+          return !!c;
+        }
+        const r = await fetch('/api/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(p) });
+        const body = await r.json();
+        if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
+        setCfg(body);
+        return true;
+      } catch (e) { alert(`Settings not saved: ${(e as Error).message}`); return false; }
+    };
+    const next = saveChain.current.then(run, run);
+    saveChain.current = next;
+    return next;
   };
   const pickModel = (m: string) => {
     const next = [m, ...recent.filter(x => x !== m)].slice(0, 4);
@@ -184,17 +191,18 @@ export default function Page() {
 
   const busy = status === 'submitted' || status === 'streaming';
   useEffect(() => {
-    // Persist after every finished turn.
+    // Persist after every finished turn; a failed approval must not leave a stale approval-responded part on disk.
     if (busy || !messages.length) return;
     const t = title || ((messages.find(m => m.role === 'user')?.parts.find(p => p.type === 'text') as any)?.text ?? 'Chat').slice(0, 60);
-    fetch('/api/chats', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: chatId, title: t, updated: Date.now(), messages, workspace: cfg?.workspace }) })
+    const saved = status === 'error' ? stripApprovalResponses(messages) : normalizeMessages(messages);
+    fetch('/api/chats', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: chatId, title: t, updated: Date.now(), messages: saved, workspace: cfg?.workspace }) })
       .then(refreshChats);
-  }, [busy, messages, chatId, title]); // eslint-disable-line react-hooks/exhaustive-deps -- workspace captured at save time
+  }, [busy, status, messages, chatId, title]); // eslint-disable-line react-hooks/exhaustive-deps -- workspace captured at save time
   const newChat = () => { stop(); setMessages([]); setQueue([]); setShownId(null); setTitle(''); setChatId(newId()); setView('chat'); hist.current = { i: -1, draft: '' }; };
   const openChat = async (id: string) => {
     const c = await fetch(`/api/chats?id=${encodeURIComponent(id)}`).then(r => (r.ok ? r.json() : null));
     if (!c) return setNote('Conversation not found.');
-    stop(); setQueue([]); setChatId(c.id); setTitle(c.title); setMessages(c.messages); setShownId(null); setNote(''); setView('chat');
+    stop(); setQueue([]); setChatId(c.id); setTitle(c.title); setMessages(normalizeMessages(c.messages) as any); setShownId(null); setNote(''); setView('chat');
     hist.current = { i: -1, draft: '' }; // recall index points into the previous chat's message list
   };
   const [resumeOpen, setResumeOpen] = useState(false);
@@ -265,6 +273,7 @@ export default function Page() {
     .then(async r => {
       if (!r.ok) return setNote(await r.text());
       const { text: skillText } = await r.json();
+      await saveChain.current;
       return sendMessage({ text: `/${name}${arg ? ' ' + arg : ''}`, metadata: { skill: name, skillText } });
     });
 
@@ -275,7 +284,9 @@ export default function Page() {
     if (cmd?.skill) { runSkill(cmd.name, cmd.arg); return true; }
     if (cmd) { runCommand(cmd.name, cmd.arg); return false; }
     const refs = sent.filter(f => !f.url.startsWith('data:')).map(f => `@${f.url}`).join(' ');
-    sendMessage({ text: refs ? `${text}${text && !text.endsWith(' ') ? ' ' : ''}${refs}` : text, files: sent.filter(f => f.url.startsWith('data:')) });
+    const payload = { text: refs ? `${text}${text && !text.endsWith(' ') ? ' ' : ''}${refs}` : text, files: sent.filter(f => f.url.startsWith('data:')) };
+    // Wait for any queued mode/config save so the turn sees the mode the user just picked.
+    void saveChain.current.then(() => sendMessage(payload));
     return true;
   };
   const QUEUE_CAP = 5;
@@ -284,14 +295,18 @@ export default function Page() {
     if (!input.trim() && !files.length) return;
     const text = input;
     const sent = files;
-    if (busy) {
+    const cmd = parseCommand(text, allCommands);
+    if (cmd && !cmd.skill) {
+      // Local commands run even while busy (e.g. /plan during a pending approval).
+      deliver(text, sent);
+    } else if (busy) {
       // #68: buffer instead of dropping; drop the oldest when full.
       const full = queue.length >= QUEUE_CAP;
       setQueue(full ? [...queue.slice(1), { text, files: sent }] : [...queue, { text, files: sent }]);
       if (full) setNote(`Queue full (${QUEUE_CAP}): dropped the oldest queued message.`);
       setFiles([]); // consume attachments now so they aren't sent twice later
     } else {
-      if (!parseCommand(text, allCommands)) setFiles([]); // text send consumes attachments; commands leave them for the next message
+      if (!cmd) setFiles([]); // text send consumes attachments; commands leave them for the next message
       deliver(text, sent);
     }
     if (text.trim()) { // files-only sends have no text to recall
@@ -550,7 +565,7 @@ export default function Page() {
                         : <div className="md"><ReactMarkdown remarkPlugins={[remarkGfm]}>{p.input?.plan ?? ''}</ReactMarkdown></div>}
                       <div className="row">
                         {opts.map((o, j) => <button key={o} className={j === 0 ? 'primary' : ''} onClick={async () => {
-                          if (name === 'exit_plan_mode' && j === 0) await save({ mode: 'auto' });
+                          if (name === 'exit_plan_mode' && j === 0 && !(await save({ mode: 'auto' }))) return;
                           answer(p.toolCallId, name, name === 'ask_user' ? o
                             : j === 0 ? 'User approved the plan. Mode is now Auto-edit: implement it.' : 'User wants to keep planning. Ask what to change.');
                         }}>{o}</button>)}

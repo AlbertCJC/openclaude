@@ -388,7 +388,10 @@ impl App {
         }
         let text = std::mem::take(&mut self.composer);
         let files = std::mem::take(&mut self.attachments);
-        if self.busy {
+        let cmds = commands::slash_commands(&self.cfg);
+        let local = commands::parse_command(&text, &cmds)
+            .is_some_and(|(name, _)| commands::builtin_commands().iter().any(|c| c.name == name));
+        if self.busy && !local {
             let dropped = self.queue.push(QueueItem {
                 text: text.clone(),
                 files,

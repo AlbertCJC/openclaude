@@ -248,7 +248,7 @@ fn unknown_provider(spec: &str) -> String {
 /// #48: what a model accepts (max input tokens) — the provider's reported
 /// `context_length`, then a table for models that don't report one, then a
 /// conservative floor so unknown models compact early instead of overflowing.
-pub const FALLBACK_WINDOW: u64 = 8000;
+pub const FALLBACK_WINDOW: u64 = 32000;
 
 const KNOWN_WINDOWS: [(&str, u64); 11] = [
     ("gpt-4o", 128_000),

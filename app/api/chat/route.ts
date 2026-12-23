@@ -1,9 +1,11 @@
 import { randomBytes } from 'crypto';
 import { createUIMessageStream, createUIMessageStreamResponse, isStepCount, streamText, toUIMessageStream, type LanguageModelUsage, type UIMessage, type UIMessageChunk } from 'ai';
+import { verifyToolApprovalSignature } from 'ai/internal';
 import { loadConfig, saveConfig, windowFor, type Config } from '@/lib/config';
 import { prepareAgent } from '@/lib/agent';
 import { runWithWorkspace } from '@/lib/tools';
 import { addUsage, loadChat } from '@/lib/history';
+import { normalizeMessages } from '@/lib/messages';
 import { fitContext, learnOverhead, OVERFLOW, trimStep, type CtxStats } from '@/lib/context';
 import { runHooks, type Hooks } from '@/lib/hooks';
 
@@ -39,9 +41,29 @@ async function shrinkWindow(c: Config) {
 }
 
 export async function POST(req: Request) {
-  const { messages, chatId: id }: { messages: UIMessage[]; chatId?: string } = await req.json();
-  for (const m of messages) for (const p of m.parts as { state?: string; approval?: { id?: string; approved?: boolean } }[]) {
-    if (p.state !== 'approval-responded' || !p.approval?.approved || !p.approval.id) continue;
+  const { messages: raw, chatId: id }: { messages: UIMessage[]; chatId?: string } = await req.json();
+  const isApproved = (p: unknown) => {
+    const x = p as { state?: string; approval?: { approved?: boolean } };
+    return x.state === 'approval-responded' && x.approval?.approved === true;
+  };
+  // The client replays history, and older messages can keep stale approval parts or duplicate assistant
+  // messages from old saves. Normalize before validation and model input.
+  const messages = normalizeMessages(raw) as unknown as UIMessage[];
+  type ApprovalPart = { type?: string; toolName?: string; state?: string; toolCallId?: string; input?: unknown; approval?: { id?: string; approved?: boolean; signature?: string } };
+  const parts = messages.flatMap(m => m.parts) as ApprovalPart[];
+  const resolved = new Set(parts.filter(p => p.state?.startsWith('output-')).map(p => p.toolCallId));
+  for (const p of parts) {
+    if (!isApproved(p) || !p.approval?.id || resolved.has(p.toolCallId)) continue;
+    // Validate before consuming the id: a forged or edited request must not burn a genuine pending approval.
+    const valid = await verifyToolApprovalSignature({
+      secret: APPROVAL_SECRET,
+      signature: p.approval.signature ?? '',
+      approvalId: p.approval.id,
+      toolCallId: p.toolCallId ?? '',
+      toolName: p.toolName ?? (p.type ?? '').replace(/^tool-/, ''),
+      input: p.input,
+    });
+    if (!valid) continue; // streamText rejects the signature without the id entering USED_APPROVALS
     if (USED_APPROVALS.has(p.approval.id)) return new Response('This tool approval was already used.', { status: 400 });
     USED_APPROVALS.add(p.approval.id);
   }
@@ -80,7 +102,7 @@ export async function POST(req: Request) {
     });
     // The context meter: an estimate when the reply starts, the provider's real count for the last step when it ends.
     const meta = (s: CtxStats) => ({ context: s });
-    return toUIMessageStream({ stream: result.stream, onError: errText, messageMetadata: ({ part }) => {
+    return toUIMessageStream({ stream: result.stream, originalMessages: messages, onError: errText, messageMetadata: ({ part }) => {
       if (part.type === 'start') return meta(ctx.stats);
       if (part.type === 'finish' && lastStep?.inputTokens) {
         const out = lastStep.outputTokens ?? 0; // the reply itself is context for the next turn

@@ -160,7 +160,7 @@ export function resolveModel(c: Config, model: string) {
 
 // #48: what a model accepts (max input tokens): the provider's reported context_length, then a table for models that
 // don't report one (OpenAI, local servers), then a conservative floor so unknown models compact early instead of overflowing.
-export const FALLBACK_WINDOW = 8000;
+export const FALLBACK_WINDOW = 32000;
 const KNOWN_WINDOWS: Record<string, number> = {
   'gpt-4o': 128_000, 'gpt-4.1': 1_047_576, 'gpt-4-turbo': 128_000, 'gpt-5': 400_000, 'o3': 200_000, 'o4-mini': 200_000,
   claude: 200_000, 'gemini-2.5': 1_048_576, 'llama-3.3': 128_000, deepseek: 65_536, 'qwen2.5': 32_768,

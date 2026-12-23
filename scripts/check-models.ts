@@ -36,7 +36,7 @@ async function main() {
   let g = await get();
   assert.deepStrictEqual(g.map(x => x.id), ['good', 'bad', 'lan'], JSON.stringify(g));
   assert.deepStrictEqual(g[0].models, [
-    { id: 'good/alpha', contextWindow: 8000 },     // not reported, not in the table -> conservative default (#48)
+    { id: 'good/alpha', contextWindow: 32000 },    // not reported, not in the table -> conservative default (#48)
     { id: 'good/beta', contextWindow: 64000 },     // the provider's context_length
     { id: 'good/gpt-4o', contextWindow: 128000 },  // built-in table when the provider doesn't report one
     { id: 'good/zeta', contextWindow: 50000 },     // per-model override in config
