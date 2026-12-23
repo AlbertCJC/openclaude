@@ -13,6 +13,7 @@ Invoke-WebRequest $asset.browser_download_url -OutFile $exe
 Write-Host 'Installing...'
 $p = Start-Process $exe -ArgumentList '/S' -Wait -PassThru
 Remove-Item $exe -ErrorAction SilentlyContinue
+if ($p.ExitCode -eq 2) { Write-Host 'OpenClaude is open. Close it (tray icon > Quit), then run this again.' -ForegroundColor Red; return }
 if ($p.ExitCode -ne 0) { Write-Host "Installer failed (exit $($p.ExitCode))." -ForegroundColor Red; return }
 
 Write-Host "`nOpenClaude $($release.tag_name) installed. Start it from the Start menu." -ForegroundColor Green

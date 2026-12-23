@@ -131,8 +131,11 @@ Next/npx path or is structurally impossible in-process), **cut** (not implemente
 | check-context: SSE `start`-chunk-doesn't-leak assert | web-only — streaming protocol detail of the Next chat route |
 | check-memory: FTS search, workspace isolation, FTS-syntax safety, supersede, RRF fusion, reconcile (NOOP/UPDATE/ADD/duplicate), recall cap, `forgetMemory` | ported-in-Rust-P3 (`memory_parity_port_of_check_memory`) |
 | check-memory: embedding fallback (no embedding model ⇒ keyword-only, embedder off) | ported-in-Rust-P3 (`embedder_is_off_without_an_embedding_model`) |
-| check-models: window precedence chain #48 (override > global > reported > table > 8k) | ported-in-Rust-P6 (`config::window_for_precedence_chain_48`) |
+| check-models: window precedence chain #48 (override > global > reported > table > 32k), and chats sized by the saved report | ported-in-Rust-P6 (`config::window_for_precedence_chain_48`) |
 | check-models: HTTP catalog fetch, 5-min TTL cache / `?refresh` / `?provider` | web-only — `GET /api/models`; the Rust GUI fetches on demand (`Cmd::FetchModels`) with the same per-request window resolution |
+| check-context: an overflow shrinks the window of that chat only | ported (`context::tests::shrink_is_per_chat`) |
+| selfcheck: `read_file` sections (`offset`, `limit`) | ported (`tools::tests::read_file_sections`) |
+| Update notice (`oc-core::update`, `checkUpdates`) | desktop-only: npm tells web users about new versions |
 | selfcheck: cron matrix + `missedTimes` (#15) | ported-in-Rust-P2 (`oc-core::schedule`) |
 | check-schedule: runs in the schedule's own folder, skipped when it is gone | ported (`schedule::tests::scheduled_run_uses_its_folder`) |
 | check-config: damaged `config.json` restores the backup, errors without one | ported (`config::tests::damaged_*`) |
@@ -151,8 +154,8 @@ Next/npx path or is structurally impossible in-process), **cut** (not implemente
 
 - **Live-provider smoke:** all engine tests drive mock SSE servers; one manual turn against a real
   OpenAI-compatible endpoint has not been run in CI.
-- **NSIS first-run verification:** the installer builds in CI (release.yml) but installing on a
-  fresh machine and launching it is a manual step.
+- **Installer:** CI installs, upgrades and uninstalls the Setup (`rust/installer/smoke.ps1`), but
+  launching the installed app and looking at it is a manual step.
 - **Visual polish:** the egui screens are functional ports, not a pixel match of the web UI.
 - **macOS/Linux:** untested — CI and the jail checks are Windows-only.
 - **Model catalog:** no TTL cache in `oc-gui` (the web route caches 5 min); it refetches on demand.

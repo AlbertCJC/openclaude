@@ -10,7 +10,7 @@
 
 **Spec:** The Decisions section below. This plan supersedes `docs/desktop-ui-improvement-plan.md`.
 
-**Status:** Phase 1 (Tasks 1-8) is implemented on `fix/desktop-safety`, 2026-12-23; its bugs were reproduced by failing tests first. Later phases are not started.
+**Status:** Phase 1 (Tasks 1-8) is implemented on `fix/desktop-safety`, 2026-12-23; its bugs were reproduced by failing tests first. Phases 2 and 3 (Tasks 9-15) are implemented together on `release/0.5.0`, 2026-12-24. Later phases are not started.
 
 ## Phases
 

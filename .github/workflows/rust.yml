@@ -6,10 +6,14 @@ on:
   push:
     paths:
       - 'rust/**'
+      - 'skills/**'
+      - 'package.json'
       - '.github/workflows/rust.yml'
   pull_request:
     paths:
       - 'rust/**'
+      - 'skills/**'
+      - 'package.json'
       - '.github/workflows/rust.yml'
 
 jobs:
@@ -32,3 +36,14 @@ jobs:
       - name: build (links oc-gui)
         working-directory: rust
         run: cargo build --workspace
+      # The same Setup a release ships, around the debug exe just built.
+      - name: Install NSIS
+        run: choco install nsis -y --no-progress
+      - name: Build and try the installer
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --manifest-path rust/Cargo.toml --format-version 1 --no-deps | ConvertFrom-Json
+          powershell -NoProfile -ExecutionPolicy Bypass -File rust/installer/build.ps1 -Exe "$($meta.target_directory)\debug\oc-gui.exe"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File rust/installer/smoke.ps1 -Setup rust/installer/OpenClaude-Setup.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

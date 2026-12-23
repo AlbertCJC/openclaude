@@ -32,9 +32,9 @@ disk (`~/.openclaude`), not code.
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm test` | Chain of `tsx scripts/check-*` + `selfcheck` |
 | `npm run desktop` | `cargo run --manifest-path rust/Cargo.toml -p oc-gui` |
-| `npm run dist` | Release exe + NSIS installer (`rust/installer/build.ps1`) |
+| `npm run dist` | Release exe + NSIS installer (`rust/installer/build.ps1`); `smoke.ps1` tests the result in CI |
 
-CI (`.github/workflows/ci.yml`) runs typecheck, lint, test and build on `windows-latest` with Node 22 — the jail checks assert Windows path rules. `.github/workflows/rust.yml` runs the Rust gates (`cargo fmt --check`, `clippy --workspace --all-targets -- -D warnings`, `test --workspace`, `build --workspace`) when `rust/**` changes.
+CI (`.github/workflows/ci.yml`) runs typecheck, lint, test and build on `windows-latest` with Node 22 — the jail checks assert Windows path rules. `.github/workflows/rust.yml` runs the Rust gates (`cargo fmt --check`, `clippy --workspace --all-targets -- -D warnings`, `test --workspace`, `build --workspace`, then a trial install of the Setup) when `rust/**`, `skills/**` or `package.json` changes. `release.yml` repeats all of them before it publishes `OpenClaude-Setup.exe`, the release's only file.
 
 ## Invariants
 
@@ -46,6 +46,7 @@ CI (`.github/workflows/ci.yml`) runs typecheck, lint, test and build on `windows
 - **Secrets never leave in plain text.** `GET /api/config` masks keys and MCP `env`/`headers` via `mask()`; `scripts/check-config.ts` asserts no plaintext in the response. `saveConfig` writes `config.json` with mode `0600`; API keys are `enc:` (OC_KEY/DPAPI) in the desktop app and `enc2:` (machine-bound scrypt key, see `lib/config.ts`) everywhere else — never plaintext at rest. `bin/openclaude.js` deletes `OC_TOKEN`/`OC_KEY` from the env the agent inherits. Never log or return raw keys.
 - **Per-request workspace.** Chat and scheduled runs execute inside `runWithWorkspace` (`AsyncLocalStorage` in `lib/tools.ts`), so parallel chats in different folders don't clobber each other. Tool implementations must resolve paths through `ws()` (the store), not the process-global `WORKSPACE`; `setWorkspace` is only the fallback for tests and the single-user CLI. The Rust engine does the same with `jail::with_workspace` (a tokio task-local): `prepare` and `run_turn` scope themselves, tools read `jail::workspace()`, and anything handed to `spawn_blocking`, `tokio::spawn` or a thread must be given the folder explicitly because it does not inherit the scope.
 - **Never overwrite what can't be read.** `config::load`/`loadConfig` return an error for a damaged `config.json` without a backup; don't turn that into defaults and save. Change settings with `config::update` (Rust), which applies the change to the file as it is now. The desktop engine saves a chat from `LiveTurn` on every exit, including failure and Stop, as history + prompt + partial reply.
+- **Window sizes.** A chat is sized by `chat_window` (`oc-core::context`) / `chatWindow` (`lib/context.ts`): Settings override, global default, the provider's report saved in `model-windows.json`, built-in table, 32k, and never more than the chat's own `windowCaps`. An overflow writes `windowCaps` in that chat; it never touches the user's settings.
 - **Tools never run twice.** Once a turn has run a tool it is not restarted; a mid-turn context overflow retries only the failed step with clipped tool output.
 
 ## Source of truth

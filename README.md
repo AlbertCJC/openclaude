@@ -6,52 +6,53 @@ A Claude-style assistant that works with any OpenAI-compatible model, including 
 
 ## 1. Install
 
-Run this in **PowerShell** (downloads and installs the Windows app from the latest release; no Node.js needed):
+**[Download OpenClaude for Windows](https://github.com/AlbertCJC/openclaude/releases/latest/download/OpenClaude-Setup.exe)** and run it. That one file is everything: the app, its built-in skills, a Start menu shortcut and an uninstaller. It needs no administrator rights and no Node.js.
+
+To update, run the newest Setup over the old one; your chats, keys and settings stay. If OpenClaude is open, Setup asks it to close first. Windows may warn that the publisher is unknown, because Setup isn't signed yet: choose **More info → Run anyway**.
+
+Rather use PowerShell? This downloads and installs the same file:
 
 ```powershell
 irm https://raw.githubusercontent.com/AlbertCJC/openclaude/main/install.ps1 | iex
 ```
 
-Prefer npm? With [Node.js 20+](https://nodejs.org): `npm install -g @albertcjc/openclaude`, or `npx @albertcjc/openclaude` to run without installing.
-
-## 2. Run the web server
-
-In **cmd**:
-
-```cmd
-openclaude
-```
-
-It opens in your browser and keeps running in the background, so you can close the terminal. An OpenClaude icon in the system tray (you may need to click ^ to see it) has **Open OpenClaude** and **Quit**. Running `openclaude` again reopens the same server. Add `--foreground` to keep it in the terminal instead (`Ctrl+C` stops it).
-Add `--no-open` to only print the link, or run `set PORT=4000` first to pick the port.
-
-## 3. Add an API key
+## 2. Add an API key
 
 1. Click **Add API key** in the top bar, or **Settings** in the sidebar → **Providers & keys**.
 2. Open a provider, click **Add key**, paste the key and save. Free keys: [OpenRouter](https://openrouter.ai/keys), [Groq](https://console.groq.com/keys), [Google AI Studio](https://aistudio.google.com/apikey), [NVIDIA NIM](https://build.nvidia.com/settings/api-keys).
 3. Pick a model at the bottom of the chat, for example `groq/llama-3.3-70b-versatile`.
 
-## 4. Pick a workspace
+## 3. Pick a workspace
 
 Click the folder name under the message box and choose a folder. The assistant can only touch files inside it. In the desktop app each chat keeps the folder it was started in: reopening a chat returns to its folder, and choosing another folder starts a new chat there.
 Optional: type `/init` to have it write a `CLAUDE.md` describing the project.
 
-## 5. Chat
+## 4. Chat
 
 - Describe a task and press Enter. It will read files, run commands and edit code step by step.
 - **Mode** (next to the model): *Auto* runs whatever the approval table below allows, *Manual* asks before every change, *Plan* stays read-only until it proposes a plan you approve.
 - Type `/` to see all commands, such as `/model`, `/clear`, `/resume`, `/compact`, `/schedule`, `/trust` and `/help`.
 - Send while it's working: messages queue (up to 5) and go out one at a time as replies finish. Press `↑` on the first line of the box (or `↓` on the last) to walk back through what you sent.
-- The counter next to the send button shows how full the context window is; click it for a breakdown by part. Older messages are summarized automatically at 75%, and `/compact` summarizes them on demand.
+- The counter next to the send button shows how full the context window is; click it for a breakdown by part. Older messages are summarized automatically at 75%, and `/compact` summarizes them on demand. The size comes from the provider's model list; when it reports none, set it in Settings → Model. If a model still says a chat is too long, only that chat gets a smaller window.
 - HTML pages it builds open in the **Artifacts** panel with Preview, Code, Copy and Download.
 
 Your settings, keys and chats are stored in `%USERPROFILE%\.openclaude` (override with `OPENCLAUDE_DATA`). The web, `npx`, dev and native desktop apps all use this folder. If `%USERPROFILE%\.openclaude` does not exist yet, legacy Tauri 0.3.0 data in `%APPDATA%\OpenClaude` is copied there once (config/keys, chats, memory, schedules, plugins and skills); existing data is never overwritten.
 
 Every save keeps the previous settings as `config.json.bak`. If `config.json` is ever damaged, the backup is restored and the damaged file is kept as `config.damaged-<time>.json`; without a usable backup the app says so and changes nothing.
 
+## Run in the browser instead
+
+The same assistant also runs as a local web page, on any system with [Node.js 22.13+](https://nodejs.org): `npm install -g @albertcjc/openclaude`, then in **cmd**:
+
+```cmd
+openclaude
+```
+
+It opens in your browser and keeps running in the background, so you can close the terminal. An OpenClaude icon in the system tray (you may need to click ^ to see it) has **Open OpenClaude** and **Quit**. Running `openclaude` again reopens the same server. Add `--foreground` to keep it in the terminal instead (`Ctrl+C` stops it), `--no-open` to only print the link, or run `set PORT=4000` first to pick the port. `npx @albertcjc/openclaude` runs it without installing.
+
 ## Desktop app (Rust)
 
-The Windows app installed above is written in Rust - a native UI (`rust/` workspace: `oc-core` engine, `oc-cli` headless runner, `oc-gui` egui app) with a tray icon, single-instance behaviour and native file/confirm dialogs. It needs no Node.js and no webview, and ships as an NSIS installer attached to every GitHub release (what `install.ps1` downloads). It shares the same data folder as the web server and `npx` (`%USERPROFILE%\.openclaude`, or `OPENCLAUDE_DATA`) and performs the same one-time legacy Tauri migration when that folder is absent. The installer shortcut sets `%USERPROFILE%` as its working directory explicitly. To work on it from source: `npm run desktop` runs the app via cargo, `npm run dist` builds the release exe + installer.
+The Windows app installed above is written in Rust - a native UI (`rust/` workspace: `oc-core` engine, `oc-cli` headless runner, `oc-gui` egui app) with a tray icon, single-instance behaviour and native file/confirm dialogs. It needs no Node.js and no webview. Every GitHub release has one download, `OpenClaude-Setup.exe`, which CI installs, upgrades and uninstalls before publishing. It shares the same data folder as the web server and `npx` (`%USERPROFILE%\.openclaude`, or `OPENCLAUDE_DATA`) and performs the same one-time legacy Tauri migration when that folder is absent. Once a day it asks GitHub whether a newer version is out and shows a link in the sidebar; turn that off in Settings → General. To work on it from source: `npm run desktop` runs the app via cargo, `npm run dist` builds the release exe + installer.
 
 ## Tools
 
