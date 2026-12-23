@@ -262,7 +262,13 @@ const readWindows = (): Record<string, number> => {
   try { const w = JSON.parse(readFileSync(WINDOWS, 'utf8')); return w && typeof w === 'object' && !Array.isArray(w) ? w : {}; } catch { return {}; }
 };
 /** Remember what a model list reported, next to the sizes already known. Implausibly small ones are placeholders, not sizes. */
-export async function saveReportedWindows(found: Record<string, number>) {
+let windowSaves: Promise<void> = Promise.resolve(); // one at a time, so none is lost
+export const saveReportedWindows = (found: Record<string, number>) => {
+  const saved = windowSaves.then(() => writeWindows(found));
+  windowSaves = saved.catch(() => {});
+  return saved;
+};
+async function writeWindows(found: Record<string, number>) {
   const old = readWindows();
   reportedWindows = { ...old, ...Object.fromEntries(Object.entries(found).filter(([, n]) => Number.isInteger(n) && n >= 1000)) };
   if (JSON.stringify(old) === JSON.stringify(reportedWindows)) return;

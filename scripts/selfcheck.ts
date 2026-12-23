@@ -87,6 +87,11 @@ async function main() {
   assert.strictEqual(await call(tools.read_file, { path: 'small.txt', offset: 3, limit: 2 }), 'c\nd\n…[lines 3-4 of 5; call read_file with offset=5 to continue]');
   assert.strictEqual(await call(tools.read_file, { path: 'small.txt', offset: 5 }), 'e');
   assert.strictEqual(await call(tools.read_file, { path: 'small.txt', offset: 9 }), 'File has 5 lines.');
+  // Models fill optional arguments with all sorts; the SDK validates against the schema before running the tool.
+  const args = (tools.read_file.inputSchema as unknown as { parse: (x: unknown) => object });
+  for (const odd of [{ offset: null, limit: null }, { offset: 0, limit: 0 }, { offset: -1, limit: '' }])
+    assert.strictEqual(await call(tools.read_file, args.parse({ path: 'small.txt', ...odd })), 'a\nb\nc\nd\ne\n', JSON.stringify(odd));
+  assert.strictEqual(await call(tools.read_file, args.parse({ path: 'small.txt', offset: '5' })), 'e');
   const lines = Array.from({ length: 3000 }, (_, i) => `line ${i + 1} é`);
   await fs.writeFile(path.join(ws, 'big.txt'), lines.join('\n'));
   const got: string[] = [];

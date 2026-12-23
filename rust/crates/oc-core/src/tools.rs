@@ -132,12 +132,12 @@ fn list_files(dir: &str, filter: Option<&str>) -> Result<String, String> {
     }
 }
 
-/// A whole number argument; some models send it as text.
+/// A count of at least 1. Models send it as text or `5.0`, and fill in null, 0
+/// or "" for one they mean to leave out.
 fn int(input: &Value, key: &str) -> Option<usize> {
     let v = input.get(key)?;
-    v.as_u64()
-        .map(|n| n as usize)
-        .or_else(|| v.as_str()?.trim().parse().ok())
+    let n: f64 = v.as_f64().or_else(|| v.as_str()?.trim().parse().ok())?;
+    (n >= 1.0).then_some(n as usize)
 }
 
 /// A whole file when it fits, else as many whole lines as do, ending with how
@@ -1353,6 +1353,19 @@ mod tests {
         assert_eq!(
             read(serde_json::json!({"path": "small.txt", "offset": 9})).await,
             "File has 5 lines."
+        );
+
+        // Models fill optional arguments with all sorts.
+        for whole in [
+            serde_json::json!({"path": "small.txt", "offset": null, "limit": null}),
+            serde_json::json!({"path": "small.txt", "offset": 0, "limit": 0}),
+            serde_json::json!({"path": "small.txt", "offset": -1, "limit": ""}),
+        ] {
+            assert_eq!(read(whole).await, "a\nb\nc\nd\ne\n");
+        }
+        assert_eq!(
+            read(serde_json::json!({"path": "small.txt", "offset": 5.0})).await,
+            "e"
         );
 
         // Following the offsets reaches every line once.

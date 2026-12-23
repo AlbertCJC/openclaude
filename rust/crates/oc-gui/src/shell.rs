@@ -32,12 +32,14 @@ pub fn focus_existing() {
 #[cfg(not(windows))]
 pub fn focus_existing() {}
 
-/// The main window, found by title (single-instance guarantees at most one).
+/// The main window, by winit's class and our title: the title alone also
+/// matches an Explorer window on a folder named OpenClaude.
 #[cfg(windows)]
 fn find_window() -> Option<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
     let title: Vec<u16> = "OpenClaude\0".encode_utf16().collect();
-    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    let class: Vec<u16> = "Window Class\0".encode_utf16().collect();
+    let hwnd = unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) };
     (!hwnd.is_null()).then_some(hwnd)
 }
 

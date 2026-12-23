@@ -980,7 +980,11 @@ impl App {
     pub fn reset_models(&mut self) {
         self.models = None;
         self.models_requested = false;
-        if self.cfg.keys.values().flatten().any(|k| !k.is_empty()) {
+        let pid = self.cfg.model.split('/').next().unwrap_or("");
+        let local = config::all_providers(&self.cfg)
+            .iter()
+            .any(|p| p.id == pid && p.local == Some(true));
+        if local || self.cfg.keys.values().flatten().any(|k| !k.is_empty()) {
             self.request_models();
         }
     }

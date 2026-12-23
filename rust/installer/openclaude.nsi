@@ -5,7 +5,8 @@
 ; OC_GUI_EXE (the built exe) and ROOT (the repo) as /D defines, and tested by
 ; smoke.ps1. NSIS locally: `choco install nsis`.
 ;
-; Silent installs (/S) exit with 0, or 2 when OpenClaude is open and won't close.
+; Silent installs (/S) exit with 0, 2 when OpenClaude is open and won't close,
+; or 3 when the folder can't be written to.
 
 !ifndef VERSION
   !define VERSION "0.0.0"
@@ -24,9 +25,9 @@
 !define EXE "OpenClaude.exe"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenClaude"
-; Marks a skills folder as ours to replace: people can install into any folder,
-; including one that already has a "skills" of their own.
-!define SKILLS_MARK "$INSTDIR\skills\.bundled"
+; Everything but the program goes in a folder only Setup uses, replaced and
+; removed as a whole: people can install into a folder that has files of theirs.
+!define RESOURCES "$INSTDIR\openclaude-resources"
 
 Name "OpenClaude"
 OutFile "OpenClaude-Setup.exe"
@@ -51,13 +52,14 @@ BrandingText "OpenClaude ${VERSION}"
 !insertmacro MUI_LANGUAGE "English"
 
 ; Ask a running OpenClaude to close and wait up to 10 seconds. It is never
-; forced: a reply may be editing files. oc-gui.exe is its name before 0.5.0.
+; killed, so what it has is saved; a reply in progress stops, as on closing it. oc-gui.exe is its name before 0.5.0.
 !macro CloseApp un
   Function ${un}IsRunning ; $0 = "0" when it is
-    nsExec::Exec `"$SYSDIR\cmd.exe" /c tasklist /NH /FI "IMAGENAME eq ${EXE}" /FI "USERNAME eq %USERNAME%" | find "${EXE}"`
+    ; Full paths: Setup usually runs from Downloads, where cmd would look first.
+    nsExec::Exec `"$SYSDIR\cmd.exe" /c $SYSDIR\tasklist.exe /NH /FI "IMAGENAME eq ${EXE}" /FI "USERNAME eq %USERNAME%" | $SYSDIR\find.exe "${EXE}"`
     Pop $0
     ${If} $0 != "0"
-      nsExec::Exec `"$SYSDIR\cmd.exe" /c tasklist /NH /FI "IMAGENAME eq oc-gui.exe" /FI "USERNAME eq %USERNAME%" | find "oc-gui.exe"`
+      nsExec::Exec `"$SYSDIR\cmd.exe" /c $SYSDIR\tasklist.exe /NH /FI "IMAGENAME eq oc-gui.exe" /FI "USERNAME eq %USERNAME%" | $SYSDIR\find.exe "oc-gui.exe"`
       Pop $0
     ${EndIf}
   FunctionEnd
@@ -68,7 +70,19 @@ BrandingText "OpenClaude ${VERSION}"
     ${If} $0 != "0"
       Return
     ${EndIf}
+    ${If} $3 != "asked"
+      StrCpy $3 "asked"
+      MessageBox MB_OKCANCEL|MB_ICONINFORMATION "OpenClaude is open and will be closed. If it is still replying, that reply stops." /SD IDOK IDOK close
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+    close:
     DetailPrint "Closing OpenClaude..."
+    ; Hidden to the tray, it has no window that taskkill would ask.
+    FindWindow $4 "Window Class" "OpenClaude"
+    ${If} $4 <> 0
+      SendMessage $4 ${WM_CLOSE} 0 0 /TIMEOUT=2000
+    ${EndIf}
     nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${EXE}'
     Pop $0
     nsExec::Exec '"$SYSDIR\taskkill.exe" /IM oc-gui.exe'
@@ -119,22 +133,16 @@ Section "Install"
   SetOverwrite on
   ${If} ${Errors}
     MessageBox MB_OK|MB_ICONSTOP "Can't write to $INSTDIR\${EXE}. Close OpenClaude or choose another folder, then run Setup again." /SD IDOK
-    SetErrorLevel 2
+    SetErrorLevel 3
     Quit
   ${EndIf}
-  File "${ROOT}\LICENSE"
-  File "${ROOT}\THIRD_PARTY_NOTICES.md"
   Delete "$INSTDIR\oc-gui.exe"
 
-  ${If} ${FileExists} "${SKILLS_MARK}"
-    RMDir /r "$INSTDIR\skills"
-  ${EndIf}
-  ${IfNot} ${FileExists} "$INSTDIR\skills\*.*"
-    CreateDirectory "$INSTDIR\skills"
-    FileOpen $0 "${SKILLS_MARK}" w
-    FileClose $0
-  ${EndIf}
-  SetOutPath "$INSTDIR\skills"
+  RMDir /r "${RESOURCES}"
+  SetOutPath "${RESOURCES}"
+  File "${ROOT}\LICENSE"
+  File "${ROOT}\THIRD_PARTY_NOTICES.md"
+  SetOutPath "${RESOURCES}\skills"
   File /r /x __pycache__ "${ROOT}\skills\*.*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -165,11 +173,7 @@ Section "Uninstall"
   Call un.CloseApp
 
   Delete "$INSTDIR\${EXE}"
-  Delete "$INSTDIR\LICENSE"
-  Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
-  ${If} ${FileExists} "${SKILLS_MARK}"
-    RMDir /r "$INSTDIR\skills"
-  ${EndIf}
+  RMDir /r "${RESOURCES}"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir $INSTDIR ; only when nothing else is in it
   Delete "$SMPROGRAMS\OpenClaude\OpenClaude.lnk"

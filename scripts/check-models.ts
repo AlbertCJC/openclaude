@@ -63,6 +63,12 @@ async function main() {
   const saved = JSON.parse(fs.readFileSync(path.join(dir, 'model-windows.json'), 'utf8'));
   assert.deepStrictEqual(saved, { 'good/beta': 64000, 'good/zeta': 200000, 'lan/beta': 64000, 'lan/zeta': 200000 });
 
+  // Two saves at once keep both.
+  const { saveReportedWindows } = await import('../lib/config');
+  await Promise.all([saveReportedWindows({ 'a/m': 10000 }), saveReportedWindows({ 'b/m': 20000 })]);
+  const both = JSON.parse(fs.readFileSync(path.join(dir, 'model-windows.json'), 'utf8'));
+  assert(both['a/m'] === 10000 && both['b/m'] === 20000 && both['good/beta'] === 64000, JSON.stringify(both));
+
   server.close();
   console.log('models ok');
 }

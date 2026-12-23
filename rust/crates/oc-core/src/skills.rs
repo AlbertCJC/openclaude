@@ -94,8 +94,12 @@ pub fn app_dir() -> PathBuf {
 }
 
 fn pick_app_dir(env: Option<PathBuf>, exe_dir: Option<PathBuf>, cwd: PathBuf) -> PathBuf {
-    env.or_else(|| exe_dir.filter(|d| d.join("skills").is_dir()))
-        .unwrap_or(cwd)
+    env.or_else(|| {
+        exe_dir
+            .map(|d| d.join("openclaude-resources"))
+            .filter(|d| d.join("skills").is_dir())
+    })
+    .unwrap_or(cwd)
 }
 
 fn re(pattern: &str) -> Regex {
@@ -776,8 +780,9 @@ mod tests {
         // A development build has no skills beside it.
         assert_eq!(pick_app_dir(None, exe_dir(), cwd.clone()), cwd);
         assert_eq!(pick_app_dir(None, None, cwd.clone()), cwd);
-        std::fs::create_dir(exe.path().join("skills")).unwrap();
-        assert_eq!(pick_app_dir(None, exe_dir(), cwd.clone()), exe.path());
+        let installed = exe.path().join("openclaude-resources");
+        std::fs::create_dir_all(installed.join("skills")).unwrap();
+        assert_eq!(pick_app_dir(None, exe_dir(), cwd.clone()), installed);
         let env = PathBuf::from("env");
         assert_eq!(pick_app_dir(Some(env.clone()), exe_dir(), cwd), env);
     }

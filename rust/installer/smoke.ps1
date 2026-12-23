@@ -6,7 +6,8 @@ param([Parameter(Mandatory)][string]$Setup)
 $ErrorActionPreference = 'Stop'
 
 $Setup = (Resolve-Path $Setup).Path
-$work = Join-Path ([IO.Path]::GetTempPath()) "oc-smoke-$PID"
+# LOCALAPPDATA, not TEMP: CI's TEMP is a short path (RUNNER~1), which shortcuts expand.
+$work = Join-Path $env:LOCALAPPDATA "oc-smoke-$PID"
 $dir = Join-Path $work "Open Claude's Test"
 $exe = Join-Path $dir 'OpenClaude.exe'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -59,20 +60,23 @@ try {
     Assert ($app.WaitForExit(1000)) 'the older app was closed'
     Assert (Test-Path $exe) 'OpenClaude.exe is there'
     Assert (-not (Test-Path $old)) 'oc-gui.exe is gone'
-    foreach ($f in 'skills\init\SKILL.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md') {
+    foreach ($f in 'openclaude-resources\skills\init\SKILL.md', 'openclaude-resources\LICENSE', 'openclaude-resources\THIRD_PARTY_NOTICES.md') {
         Assert (Test-Path (Join-Path $dir $f)) "$f is there"
     }
     Assert ((RunValue) -eq "`"$exe`"") 'the startup entry points at the new program'
     $s = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
-    Assert ($s.TargetPath -eq $exe) 'the shortcut opens it'
-    Assert ($s.WorkingDirectory -eq $env:USERPROFILE) 'the shortcut starts in the home folder'
+    Assert ($s.TargetPath -eq $exe) "the shortcut opens it ($($s.TargetPath))"
+    Assert ($s.WorkingDirectory -eq $env:USERPROFILE) "the shortcut starts in the home folder ($($s.WorkingDirectory))"
     Assert (-not (Get-Process OpenClaude -ErrorAction SilentlyContinue)) 'a silent install launches nothing'
 
+    # Files that aren't ours are never touched.
+    Set-Content (Join-Path $dir 'LICENSE') 'mine'
+
     # Skills are replaced, and startup stays off once it is off.
-    New-Item -ItemType Directory (Join-Path $dir 'skills\stale') | Out-Null
+    New-Item -ItemType Directory (Join-Path $dir 'openclaude-resources\skills\stale') | Out-Null
     Remove-ItemProperty $runKey -Name OpenClaude
     Assert ((Install) -eq 0) 'installs over itself'
-    Assert (-not (Test-Path (Join-Path $dir 'skills\stale'))) 'old skills are gone'
+    Assert (-not (Test-Path (Join-Path $dir 'openclaude-resources\skills\stale'))) 'old skills are gone'
     Assert ($null -eq (RunValue)) 'startup stays off'
 
     # An app that won't close is left alone, and Setup says so.
@@ -88,7 +92,9 @@ try {
 
     Start-Process (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S' -Wait
     # The uninstaller carries on from a copy of itself.
-    Assert (WaitFor 30 { -not (Test-Path $dir) }) 'uninstalling removes the program folder'
+    $left = { (Get-ChildItem $dir -Name) -join ',' }
+    Assert (WaitFor 30 { (& $left) -eq 'LICENSE' }) "uninstalling removes only its own files (left: $(& $left))"
+    Assert ((Get-Content (Join-Path $dir 'LICENSE')) -eq 'mine') 'a file of the same name was not replaced'
     Assert (WaitFor 10 { -not (Test-Path $link) }) 'uninstalling removes the shortcut'
     Assert (Test-Path (Join-Path $env:OPENCLAUDE_DATA 'marker')) 'chats and settings are kept'
     Write-Host 'installer ok'

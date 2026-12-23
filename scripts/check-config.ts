@@ -92,6 +92,8 @@ async function main() {
   const good = fs.readFileSync(file, 'utf8').replace('\uFEFF', '');
   fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(good), custom: [{ id: 'mine', name: 'mine', baseUrl: 'http://x/v1', keyName: 'K', example: 'mine/x' }] }));
   assert.deepStrictEqual((await loadConfig()).custom, [{ id: 'mine', name: 'mine', baseURL: 'http://x/v1', keyName: 'K', example: 'mine/x' }]);
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(good), custom: [{ id: 'mine', baseURL: 'http://x/v1', baseUrl: 'http://old' }] }));
+  assert.deepStrictEqual((await loadConfig()).custom, [{ id: 'mine', baseURL: 'http://x/v1' }]);
   fs.writeFileSync(file, good);
   // No backup either: an error, and the file stays as it is.
   fs.rmSync(file + '.bak');

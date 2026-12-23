@@ -150,6 +150,8 @@ export async function fetchPublic(url: string, init: RequestInit = {}): Promise<
 }
 
 const clip = (s: string, n = 20000) => (s.length > n ? s.slice(0, n) + `\n…[truncated ${s.length - n} chars]` : s);
+/** A count of at least 1. Models send it as text or 5.0, and fill in null, 0 or "" for one they mean to leave out. */
+const count = z.preprocess(v => (Number(v) >= 1 ? Math.floor(Number(v)) : undefined), z.number().int().optional());
 /** A whole file when it fits, else as many whole lines as do, ending with how to read on. `first` is the 1-based first line. */
 function section(text: string, first = 1, limit?: number, max = 20000) {
   if (first === 1 && limit === undefined && text.length <= max) return text;
@@ -236,8 +238,8 @@ export const tools = {
     description: 'Read a text file from the workspace. Large files are returned in sections; use offset and limit to read more.',
     inputSchema: z.object({
       path: z.string(),
-      offset: z.coerce.number().int().min(1).optional().describe('First line to read, starting at 1'),
-      limit: z.coerce.number().int().min(1).optional().describe('Number of lines to read'),
+      offset: count.describe('First line to read, starting at 1'),
+      limit: count.describe('Number of lines to read'),
     }),
     execute: async ({ path: p, offset, limit }) => {
       const text = await fs.readFile(jail(p), 'utf8');

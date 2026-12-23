@@ -34,9 +34,9 @@ const ENC2: &str = "enc2:";
 pub struct Provider {
     pub id: String,
     pub name: String,
-    /// `baseURL` is the web version's name; `baseUrl` is what this app wrote
-    /// up to 0.4.2.
-    #[serde(rename = "baseURL", alias = "baseUrl")]
+    /// The web version's name for it. `parse` accepts `baseUrl` too, which this
+    /// app wrote up to 0.4.2.
+    #[serde(rename = "baseURL")]
     pub base_url: String,
     pub key_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -318,14 +318,17 @@ fn with_reported<T>(f: impl FnOnce(&Path, &mut Reported) -> T) -> T {
     let file = data_dir().join("model-windows.json");
     let mut cache = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
     if cache.as_ref().is_none_or(|(p, _)| *p != file) {
-        let found = std::fs::read(&file)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        *cache = Some((file.clone(), found));
+        *cache = Some((file.clone(), read_reported(&file)));
     }
     let (_, map) = cache.as_mut().expect("filled above");
     f(&file, map)
+}
+
+fn read_reported(file: &Path) -> Reported {
+    std::fs::read(file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
 pub fn reported_window(model: &str) -> Option<u64> {
@@ -336,7 +339,9 @@ pub fn reported_window(model: &str) -> Option<u64> {
 /// Implausibly small ones are placeholders, not sizes.
 pub fn save_reported_windows(found: &Reported) -> std::io::Result<()> {
     with_reported(|file, map| {
-        let before = map.clone();
+        // The web version saves here too.
+        let before = read_reported(file);
+        *map = before.clone();
         map.extend(
             found
                 .iter()
@@ -878,6 +883,18 @@ fn parse(bytes: &[u8]) -> Result<(Config, bool), Bad> {
     for (k, v) in obj {
         if k != "keys" {
             merged.insert(k.clone(), v.clone());
+        }
+    }
+    for p in merged
+        .get_mut("custom")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(p) = p.as_object_mut() {
+            if let Some(url) = p.shift_remove("baseUrl") {
+                p.entry("baseURL").or_insert(url);
+            }
         }
     }
     // migrate: plaintext -> enc2: on save. No OC_KEY here, so an enc2: that fails
@@ -1575,5 +1592,29 @@ mod tests {
         // Versions up to 0.4.2 saved it under another name.
         std::fs::write(&file, web.to_string().replace("baseURL", "baseUrl")).unwrap();
         assert_eq!(load().unwrap().custom[0].base_url, "http://x/v1");
+        // Some people added both, so that both versions would open the file.
+        let both = web
+            .to_string()
+            .replace("\"keyName\"", "\"baseUrl\":\"http://old\",\"keyName\"");
+        std::fs::write(&file, both).unwrap();
+        assert_eq!(load().unwrap().custom[0].base_url, "http://x/v1");
+    }
+
+    /// Another program sharing the folder may have saved sizes meanwhile.
+    #[test]
+    fn reported_windows_keep_what_others_saved() {
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        save_reported_windows(&reported(&[("a/m", 10_000)])).unwrap();
+        let file = dir.path().join("model-windows.json");
+        std::fs::write(&file, r#"{"a/m":10000,"web/m":20000}"#).unwrap();
+        save_reported_windows(&reported(&[("b/m", 30_000)])).unwrap();
+        let saved: Reported = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            reported(&[("a/m", 10_000), ("web/m", 20_000), ("b/m", 30_000)])
+        );
+        assert_eq!(reported_window("web/m"), Some(20_000));
     }
 }
