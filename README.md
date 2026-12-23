@@ -49,7 +49,7 @@ Your settings, keys and chats are stored in `%USERPROFILE%\.openclaude`.
 
 ## Desktop app (Rust)
 
-The Windows app installed above is written in Rust — a native UI (`rust/` workspace: `oc-core` engine, `oc-cli` headless runner, `oc-gui` egui app) with a tray icon, single-instance behaviour and native file/confirm dialogs. It needs no Node.js and no webview, reads and writes the same `%USERPROFILE%\.openclaude` data as the web server, and ships as an NSIS installer attached to every GitHub release (what `install.ps1` downloads). The web and `npx` paths are unchanged. To work on it from source: `npm run desktop` runs the app via cargo, `npm run dist` builds the release exe + installer.
+The Windows app installed above is written in Rust - a native UI (`rust/` workspace: `oc-core` engine, `oc-cli` headless runner, `oc-gui` egui app) with a tray icon, single-instance behaviour and native file/confirm dialogs. It needs no Node.js and no webview, and ships as an NSIS installer attached to every GitHub release (what `install.ps1` downloads). Its data folder follows `OPENCLAUDE_DATA` (default: `data` under the working directory; unifying this with the web server's `%USERPROFILE%\.openclaude` is tracked in #118). The web and `npx` paths are unchanged. To work on it from source: `npm run desktop` runs the app via cargo, `npm run dist` builds the release exe + installer.
 
 ## Tools
 

@@ -1,6 +1,6 @@
 # Approval Follow-up Implementation Plan
 
-Status: implemented T1–T6, T9, T11, T12, T13; T10 serialized + awaited (not optimistic). Remaining: T7 (repoint/rebuild installed desktop app), T8 (unify data dirs), T15 (deprecated `nvidia_nim` providerOptions key), T16 (AI SDK UI/model error-text warning). Gates run: `npm test`, `npm run typecheck`, `npm run lint` (warnings only), `cargo +stable-x86_64-pc-windows-gnu test --workspace`, `cargo +stable-x86_64-pc-windows-gnu clippy --workspace --all-targets -- -D warnings`, `cargo +stable-x86_64-pc-windows-gnu fmt --check`.
+Status: released as v0.4.0. Implemented T1-T6, T9, T11, T12, T13; T10 serialized + awaited (not optimistic). Remaining work tracked in #117 (T7), #118 (T8), #119 (T10), #120 (T15), #121 (T16), #122 (L9/L17), #123 (L10), #124 (L14). Gates run: `npm test`, `npm run typecheck`, `npm run lint` (warnings only), `npm run build`, `cargo +stable-x86_64-pc-windows-gnu test --workspace`, `cargo +stable-x86_64-pc-windows-gnu clippy --workspace --all-targets -- -D warnings`, `cargo +stable-x86_64-pc-windows-gnu fmt --check`.
 
 Implemented:
 - T1: `scripts/check-models.ts` expects `32000`.
