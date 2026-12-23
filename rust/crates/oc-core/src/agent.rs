@@ -17,7 +17,7 @@
 use crate::agents::{self, AgentDef};
 use crate::config::{Config, Effort};
 use crate::hooks::{self, HookEvent, HookResult};
-use crate::jail::{set_workspace, unsafe_workspace};
+use crate::jail::{unsafe_workspace, with_workspace};
 use crate::mcp::{self, McpServer, McpStatus};
 use crate::memory::{self, Embed};
 use crate::plugins;
@@ -119,13 +119,16 @@ pub enum AgentError {
 /// build the system prompt with the skills sections, and assemble the policy
 /// context plus the dynamic tools.
 pub async fn prepare(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<Prepared, String> {
+    with_workspace(&c.workspace, prepare_scoped(c, prompt, opts)).await
+}
+
+async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<Prepared, String> {
     if c.workspace.is_empty() || unsafe_workspace(&c.workspace) {
         return Err(
             "Open a project folder first. Your home folder or a drive root is too broad to work in."
                 .to_string(),
         );
     }
-    set_workspace(&c.workspace);
     let ws_path = Path::new(&c.workspace);
     let hooks = hooks::load_hooks(c);
 
@@ -703,6 +706,18 @@ const MAX_STEPS: usize = 20;
 /// model answers with text only or the step cap hits. Stop (#76) fires when
 /// the turn finishes (fire and forget).
 pub async fn run_turn(
+    client: &ChatClient,
+    prepared: &Prepared,
+    prompt: &str,
+    effort: Effort,
+    approval: &ApprovalCb,
+    on_text: &mut (dyn FnMut(&str) + Send),
+) -> Result<TurnResult, AgentError> {
+    let turn = run_steps(client, prepared, prompt, effort, approval, on_text);
+    with_workspace(&prepared.workspace, turn).await
+}
+
+async fn run_steps(
     client: &ChatClient,
     prepared: &Prepared,
     prompt: &str,
@@ -2193,5 +2208,60 @@ mod tests {
         );
         assert!(again.system.contains("port 3000"), "{}", again.system);
         crate::memory::close();
+    }
+
+    /// Run one `write_file` for a turn prepared in one folder while the
+    /// thread's fallback folder is another; returns (its folder, the other,
+    /// approvals asked).
+    async fn write_from_elsewhere(
+        path: &str,
+        mode: crate::config::Mode,
+    ) -> (TempDir, TempDir, usize) {
+        let own = workspace();
+        let cfg = Config {
+            mode,
+            ..config(&own)
+        };
+        let path = path.to_string();
+        let mock = spawn_mock(Arc::new(move |r: &crate::test_support::Record| {
+            let body = if r.body.contains("tool_call_id") {
+                text_turn("done")
+            } else {
+                tool_turn(&[("w", "write_file", json!({ "path": path, "content": "x" }))])
+            };
+            (200, "text/event-stream".into(), body)
+        }));
+        let prepared = prepare(&cfg, "go", PrepareOpts::default()).await.unwrap();
+        let other = workspace(); // now the thread points somewhere else
+        let script = Script::new(vec![Decision::Run]);
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        run_turn(
+            &client,
+            &prepared,
+            "go",
+            Effort::Medium,
+            &script.cb(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        let asked = script.asked.lock().unwrap().len();
+        (own, other, asked)
+    }
+
+    #[tokio::test]
+    async fn turn_uses_prepared_workspace() {
+        let (own, other, _) = write_from_elsewhere("note.txt", crate::config::Mode::Ask).await;
+        assert!(own.path().join("note.txt").exists());
+        assert!(!other.path().join("note.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn protected_check_uses_prepared_workspace() {
+        let (own, other, asked) =
+            write_from_elsewhere(".git/config", crate::config::Mode::Auto).await;
+        assert_eq!(asked, 1, "protected write must ask in Auto");
+        assert!(own.path().join(".git/config").exists());
+        assert!(!other.path().join(".git").exists());
     }
 }

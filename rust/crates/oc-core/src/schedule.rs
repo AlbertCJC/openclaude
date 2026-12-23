@@ -388,7 +388,6 @@ pub async fn run_headless(s: &Schedule) {
     if c.workspace.is_empty() {
         return;
     }
-    crate::jail::set_workspace(&c.workspace);
     let opts = crate::agent::PrepareOpts {
         headless: true,
         chat_id: None,
