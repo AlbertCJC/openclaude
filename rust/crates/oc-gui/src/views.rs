@@ -434,7 +434,7 @@ impl App {
     }
 
     fn context_chip(&mut self, ui: &mut egui::Ui) {
-        let window = self.window();
+        let window = self.chat_window();
         let Some(used) = self.meter_used() else {
             ui.label(RichText::new(format!("/ {}", logic::tok(window))).weak());
             return;

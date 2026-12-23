@@ -81,6 +81,25 @@ async function main() {
   const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-'));
   setWorkspace(ws);
   await fs.writeFile(path.join(ws, 'n.ipynb'), JSON.stringify({ cells: [{ cell_type: 'code', source: ['print(1)\n'], metadata: {}, outputs: [{ text: ['1\n'] }] }], metadata: {}, nbformat: 4, nbformat_minor: 5 }));
+  // read_file returns large files in sections of whole lines; following the offsets reaches every line once.
+  await fs.writeFile(path.join(ws, 'small.txt'), 'a\nb\nc\nd\ne\n');
+  assert.strictEqual(await call(tools.read_file, { path: 'small.txt' }), 'a\nb\nc\nd\ne\n');
+  assert.strictEqual(await call(tools.read_file, { path: 'small.txt', offset: 3, limit: 2 }), 'c\nd\n…[lines 3-4 of 5; call read_file with offset=5 to continue]');
+  assert.strictEqual(await call(tools.read_file, { path: 'small.txt', offset: 5 }), 'e');
+  assert.strictEqual(await call(tools.read_file, { path: 'small.txt', offset: 9 }), 'File has 5 lines.');
+  const lines = Array.from({ length: 3000 }, (_, i) => `line ${i + 1} é`);
+  await fs.writeFile(path.join(ws, 'big.txt'), lines.join('\n'));
+  const got: string[] = [];
+  for (let offset = 1, calls = 0; offset; calls++) {
+    assert(calls < 20, 'read_file sections never end');
+    const [body, note] = (await call(tools.read_file, { path: 'big.txt', offset })).split('\n…[lines ');
+    got.push(...body.split('\n'));
+    offset = Number(note?.match(/offset=(\d+)/)?.[1] ?? 0);
+  }
+  assert.deepStrictEqual(got, lines);
+  await fs.writeFile(path.join(ws, 'min.js'), `${'x'.repeat(50000)}\nend`);
+  const min = await call(tools.read_file, { path: 'min.js' });
+  assert(min.includes('[line 1 is 50000 chars; only the first 20000 are shown]') && min.endsWith('offset=2 to continue]'));
   assert((await call(tools.read_file, { path: 'n.ipynb' })).includes('<output>\n1'));
   await call(tools.notebook_edit, { path: 'n.ipynb', cell_index: 1, new_source: '# Hi', mode: 'insert', cell_type: 'markdown' });
   await call(tools.notebook_edit, { path: 'n.ipynb', cell_index: 0, new_source: 'print(2)\nx=1', mode: 'replace' });

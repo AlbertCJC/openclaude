@@ -80,7 +80,12 @@ fn answer(
     };
     if head.starts_with("GET") {
         // The model catalog: not a chat request, never recorded.
-        send(&mut s, 200, "application/json", r#"{"data":[]}"#);
+        send(
+            &mut s,
+            200,
+            "application/json",
+            r#"{"data":[{"id":"x","context_length":131072},{"id":"y"},{"id":"z","context_length":0}]}"#,
+        );
         return;
     }
     let n = {
@@ -363,6 +368,36 @@ fn overflow_after_a_tool_does_not_restart_the_turn() {
     rig.turn_done();
     assert_eq!(server.seen.lock().unwrap().len(), 2, "turn was restarted");
     assert_eq!(saved().len(), 2);
+}
+
+/// An overflow shrinks the window for this chat and leaves the settings alone.
+#[test]
+fn overflow_retry_shrinks_only_this_chat() {
+    let server = serve(|n, _| match n {
+        1 => Reply::Status(400, r#"{"error":{"message":"maximum context length"}}"#),
+        _ => text("done"),
+    });
+    let rig = Rig::new(&server);
+    let before = config::load().unwrap();
+    rig.send("go");
+    rig.turn_done();
+    let chat = history::load_chat("c1").unwrap();
+    assert_eq!(chat.window_caps.unwrap()["mock/x"], 16_000);
+    assert_eq!(saved().len(), 2);
+    assert_eq!(config::load().unwrap(), before);
+}
+
+/// Listing models records the sizes the provider reports, for chats to use.
+#[test]
+fn model_list_saves_reported_windows() {
+    let server = serve(|_, _| text("hi"));
+    let rig = Rig::new(&server);
+    rig.engine.send(Cmd::FetchModels);
+    rig.run_until("Models", |e| matches!(e, Ev::Models(_)));
+    let window = |m: &str| config::effective_window(&config::load().unwrap(), m);
+    assert_eq!(window("mock/x"), 131_072);
+    assert_eq!(window("mock/y"), config::FALLBACK_WINDOW);
+    assert_eq!(window("mock/z"), config::FALLBACK_WINDOW);
 }
 
 /// Stop during a slow hook: the write it was guarding never happens.

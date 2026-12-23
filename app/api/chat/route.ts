@@ -1,12 +1,12 @@
 import { randomBytes } from 'crypto';
 import { createUIMessageStream, createUIMessageStreamResponse, isStepCount, streamText, toUIMessageStream, type LanguageModelUsage, type UIMessage, type UIMessageChunk } from 'ai';
 import { verifyToolApprovalSignature } from 'ai/internal';
-import { loadConfig, saveConfig, windowFor, type Config } from '@/lib/config';
+import { loadConfig } from '@/lib/config';
 import { prepareAgent } from '@/lib/agent';
 import { runWithWorkspace } from '@/lib/tools';
 import { addUsage, loadChat } from '@/lib/history';
 import { normalizeMessages } from '@/lib/messages';
-import { fitContext, learnOverhead, OVERFLOW, trimStep, type CtxStats } from '@/lib/context';
+import { fitContext, learnOverhead, OVERFLOW, shrinkWindow, trimStep, type CtxStats } from '@/lib/context';
 import { runHooks, type Hooks } from '@/lib/hooks';
 
 export const maxDuration = 300;
@@ -33,12 +33,6 @@ const OVERFLOW_MSG = 'This request exceeded the model\u2019s context window. Run
 /** Stop (#76): the turn is over, so stdout has nowhere to add and exit 2 is a no-op; fire and forget. */
 export const fireStop = (hooks: Hooks, cwd: string, chatId?: string) =>
   runHooks(hooks, 'Stop', { chat_id: chatId ?? null }, cwd).catch(() => {});
-
-/** The model said the prompt was too long: remember a smaller window for it so the next estimate compacts earlier. */
-async function shrinkWindow(c: Config) {
-  const fresh = await loadConfig();
-  await saveConfig({ ...fresh, contextWindows: { ...fresh.contextWindows, [c.model]: Math.max(2000, Math.floor(windowFor(c) / 2)) } });
-}
 
 export async function POST(req: Request) {
   const { messages: raw, chatId: id }: { messages: UIMessage[]; chatId?: string } = await req.json();
@@ -67,7 +61,7 @@ export async function POST(req: Request) {
     if (USED_APPROVALS.has(p.approval.id)) return new Response('This tool approval was already used.', { status: 400 });
     USED_APPROVALS.add(p.approval.id);
   }
-  let c = await loadConfig();
+  const c = await loadConfig();
   const last = messages.at(-1);
   const prompt = last?.role === 'user' ? last.parts.map(p => (p.type === 'text' ? p.text : '')).join('') : '';
   let a;
@@ -130,8 +124,7 @@ export async function POST(req: Request) {
         if (value.type !== 'start' && value.type !== 'start-step') { live = true; held.forEach(emit); held.length = 0; }
       }
       if (!retry) { held.forEach(emit); return; }
-      await shrinkWindow(c);
-      c = await loadConfig();
+      if (id) await shrinkWindow(c, id);
     }
   }) });
   return createUIMessageStreamResponse({ stream });

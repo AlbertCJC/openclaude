@@ -54,6 +54,15 @@ async function main() {
   g = await get('?provider=good');
   assert.deepStrictEqual(g.map(x => x.id), ['good']);
 
+  // Reported sizes are saved, so a chat (which never lists models) is sized by them; the user's own settings win.
+  const { effectiveWindow, loadConfig } = await import('../lib/config');
+  const c = await loadConfig();
+  assert.strictEqual(effectiveWindow(c, 'good/beta'), 64000);
+  assert.strictEqual(effectiveWindow(c, 'good/zeta'), 50000, 'override lost to the reported size');
+  assert.strictEqual(effectiveWindow({ ...c, contextWindow: 9000 }, 'good/beta'), 9000);
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, 'model-windows.json'), 'utf8'));
+  assert.deepStrictEqual(saved, { 'good/beta': 64000, 'good/zeta': 200000, 'lan/beta': 64000, 'lan/zeta': 200000 });
+
   server.close();
   console.log('models ok');
 }

@@ -130,12 +130,17 @@ async function main() {
   assert.strictEqual(summaries, n, 'summarized again although the rolling summary covered it');
 
   // 3. The model rejects the prompt as too long: the window is halved, the chat is force-compacted and the turn retried once.
+  const settings = fs.readFileSync(cfgFile, 'utf8');
   const short = history(3, 100).concat(text('u3', 'user', 'go'));
   overflowLeft = 1;
   const ev2 = await chat('ctx2', short);
   assert(ev2.some(e => e.type === 'text-delta' && e.delta === 'done') && !ev2.some(e => e.type === 'error'), JSON.stringify(ev2).slice(0, 400));
   assert.strictEqual(ev2.filter(e => e.type === 'start').length, 1, 'start chunk from the failed attempt leaked');
-  assert.strictEqual(JSON.parse(fs.readFileSync(cfgFile, 'utf8')).contextWindows['oc_test/x'], 10000);
+  assert.deepStrictEqual((await loadChat('ctx2')).windowCaps, { 'oc_test/x': 10000 }, 'the smaller window belongs to this chat');
+  assert.strictEqual(fs.readFileSync(cfgFile, 'utf8'), settings, 'an overflow must not change the settings');
+  const windowOf = (e: { type: string; messageMetadata?: { context?: { window: number } } }[]) => e.find(x => x.type === 'start')?.messageMetadata?.context?.window;
+  assert.strictEqual(windowOf(await chat('ctx2', short)), 10000);
+  assert.strictEqual(windowOf(await chat('ctx3', history(1, 10).concat(text('u1', 'user', 'go')))), 20000);
   assert((await loadChat('ctx2')).summary?.includes('SUMMARY-MARK'));
 
   // 4. Facts from the summary reach long-term memory (written in the background).

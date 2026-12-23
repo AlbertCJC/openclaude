@@ -3,7 +3,7 @@
 //! confirm, `mask()` display, the confirm diff, and the small per-field
 //! checks the forms run before anything is written to `config.json`.
 
-use oc_core::config::{Config, Effort, Mode, Provider, SearchProvider};
+use oc_core::config::{self, Config, Effort, Mode, Provider, SearchProvider};
 use oc_core::jail;
 use oc_core::mcp::McpServer;
 use serde_json::{Map, Value};
@@ -22,6 +22,21 @@ pub const PROTECTED: [&str; 7] = [
 
 fn bad(key: &str, msg: &str) -> String {
     format!("Invalid config: {key}: {msg}")
+}
+
+/// A model's window and which setting it comes from.
+pub fn window_source(c: &Config, model: &str, reported: Option<u64>) -> (u64, &'static str) {
+    let own = c.context_windows.as_ref().and_then(|m| m.get(model));
+    let source = if own.is_some() {
+        "override"
+    } else if c.context_window.is_some() {
+        "global default"
+    } else if reported.is_some() {
+        "reported by provider"
+    } else {
+        "built-in default"
+    };
+    (config::window_for(c, model, reported), source)
 }
 
 // ------------------------------------------------------------------ mask
@@ -511,6 +526,23 @@ mod tests {
 
     fn patch(p: Value) -> Map<String, Value> {
         p.as_object().cloned().expect("object patch")
+    }
+
+    #[test]
+    fn window_source_follows_the_sizing_order() {
+        let mut c = Config::default();
+        assert_eq!(window_source(&c, "p/x", None), (32_000, "built-in default"));
+        assert_eq!(
+            window_source(&c, "p/x", Some(64_000)),
+            (64_000, "reported by provider")
+        );
+        c.context_window = Some(9_000);
+        assert_eq!(
+            window_source(&c, "p/x", Some(64_000)),
+            (9_000, "global default")
+        );
+        c.context_windows = Some([("p/x".to_string(), 5_000)].into_iter().collect());
+        assert_eq!(window_source(&c, "p/x", Some(64_000)), (5_000, "override"));
     }
 
     #[test]

@@ -1117,7 +1117,7 @@ mod tests {
         );
     }
 
-    /// #48 / check-models.ts: override > global > reported > table > 8k.
+    /// #48 / check-models.ts: override > global > reported > table > 32k.
     #[test]
     fn window_for_precedence_chain_48() {
         let base = Config::default();

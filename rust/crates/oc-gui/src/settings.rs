@@ -639,21 +639,8 @@ impl App {
         ui.add_space(6.0);
         ui.strong("Context window (tokens)");
         let model = self.cfg.model.clone();
-        let (value, source) = if self
-            .cfg
-            .context_windows
-            .as_ref()
-            .is_some_and(|m| m.contains_key(&model))
-        {
-            (
-                self.cfg.context_windows.as_ref().unwrap()[&model],
-                "per-model override",
-            )
-        } else if let Some(g) = self.cfg.context_window {
-            (g, "global default")
-        } else {
-            (config::resolve_window(None, &model), "built-in default")
-        };
+        let (value, source) =
+            forms::window_source(&self.cfg, &model, config::reported_window(&model));
         ui.label(
             RichText::new(format!("Max input tokens for {model}: {value} ({source}).")).weak(),
         );
@@ -699,6 +686,39 @@ impl App {
                 );
                 self.save_patch(patch);
             }
+        }
+
+        // Earlier versions saved an override whenever a model ran out of room,
+        // so list them all: one for a model not in use is otherwise invisible.
+        let others: Vec<(String, u64)> = self
+            .cfg
+            .context_windows
+            .iter()
+            .flatten()
+            .filter(|(m, _)| **m != model)
+            .map(|(m, n)| (m.clone(), *n))
+            .collect();
+        let mut drop_win = None;
+        if !others.is_empty() {
+            ui.label("Overrides for other models");
+        }
+        for (m, n) in &others {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{m}: {n}")).weak());
+                if ui.button("Clear").clicked() {
+                    drop_win = Some(m.clone());
+                }
+            });
+        }
+        if let Some(m) = drop_win {
+            let mut map = self.cfg.context_windows.clone().unwrap_or_default();
+            map.shift_remove(&m);
+            let mut patch = serde_json::Map::new();
+            patch.insert(
+                "contextWindows".into(),
+                serde_json::to_value(&map).unwrap_or_default(),
+            );
+            self.save_patch(patch);
         }
 
         ui.add_space(4.0);

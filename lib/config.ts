@@ -47,7 +47,7 @@ export type Config = {
   plugins: Record<string, Installed>;  // "name@marketplace" -> install dir; enabled = trusted to run its hooks/MCP
   marketplaces: Record<string, { source: string }>; // owner/repo, https git URL or local folder
   contextWindow?: number;              // tokens; default for models not in contextWindows
-  contextWindows?: Record<string, number>; // per model; halved automatically when a model rejects a prompt as too long
+  contextWindows?: Record<string, number>; // per model, set by the user in Settings
   embeddingModel?: string;             // "<provider-id>/<model-id>"; enables vector memory search
   memory?: boolean;                    // long-term memory recall/extraction (default on)
 };
@@ -252,5 +252,25 @@ const knownWindow = (model: string) => {
 export const resolveWindow = (reported: number | undefined, model: string) => reported ?? knownWindow(model) ?? FALLBACK_WINDOW;
 /** Tokens a model accepts: per-model override, then the global default, then what's built in. */
 export const windowFor = (c: Config, model = c.model, reported?: number) => c.contextWindows?.[model] ?? c.contextWindow ?? resolveWindow(reported, model);
+
+// Sizes the providers reported, {"<provider>/<model>": tokens}, shared with the desktop app. Chats never list models, so they read them from here.
+const WINDOWS = path.join(DATA, 'model-windows.json');
+let reportedWindows: Record<string, number> | undefined;
+const readWindows = (): Record<string, number> => {
+  try { const w = JSON.parse(readFileSync(WINDOWS, 'utf8')); return w && typeof w === 'object' && !Array.isArray(w) ? w : {}; } catch { return {}; }
+};
+/** Remember what a model list reported, next to the sizes already known. Implausibly small ones are placeholders, not sizes. */
+export async function saveReportedWindows(found: Record<string, number>) {
+  const old = readWindows();
+  reportedWindows = { ...old, ...Object.fromEntries(Object.entries(found).filter(([, n]) => Number.isInteger(n) && n >= 1000)) };
+  if (JSON.stringify(old) === JSON.stringify(reportedWindows)) return;
+  await fs.mkdir(DATA, { recursive: true });
+  await writeAtomic(WINDOWS, JSON.stringify(reportedWindows, null, 2));
+}
+/** windowFor with the saved report for this model: what chats are sized by. */
+export const effectiveWindow = (c: Config, model = c.model) => {
+  const n = (reportedWindows ??= readWindows())[model];
+  return windowFor(c, model, Number.isInteger(n) ? n : undefined);
+};
 
 export const mask = (k: string) => (k.length > 8 ? `${k.slice(0, 4)}…${k.slice(-4)}` : '••••');

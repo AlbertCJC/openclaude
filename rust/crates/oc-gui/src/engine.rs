@@ -434,7 +434,7 @@ async fn run_send(
         emit(ev, repaint, Ev::TurnDone { stats: None });
     };
 
-    let (mut cfg, client) = match gate(&cfg0) {
+    let (cfg, client) = match gate(&cfg0) {
         Ok(x) => x,
         Err(e) => {
             fail(ev, repaint, e);
@@ -659,16 +659,8 @@ async fn run_send(
                             repaint,
                             Ev::Note("Context overflow: shrinking the window and compacting, then retrying once…".into()),
                         );
-                        let _ = context::shrink_window(&cfg);
-                        match config::load() {
-                            Ok(fresh) => {
-                                cfg = Config {
-                                    workspace: cfg.workspace,
-                                    ..fresh
-                                }
-                            }
-                            Err(_) => break,
-                        }
+                        // The forced compaction still helps if this can't be saved.
+                        let _ = context::shrink_window(&cfg, &chat_id);
                         continue;
                     }
                     OverflowAction::Fail(user_msg) => {
@@ -679,7 +671,6 @@ async fn run_send(
             }
         }
     }
-    fail(ev, repaint, "Config could not be reloaded.".into());
 }
 
 async fn run_compact(chat_id: String, workspace: String, ev: &Tagged, repaint: &Repaint) {
@@ -777,6 +768,7 @@ async fn fetch_models() -> Vec<ModelGroup> {
     };
     let http = reqwest::Client::new();
     let mut out = Vec::new();
+    let mut found = std::collections::BTreeMap::new();
     for p in config::all_providers(&cfg) {
         let keys: Vec<String> = cfg
             .keys
@@ -815,8 +807,12 @@ async fn fetch_models() -> Vec<ModelGroup> {
                                                 .and_then(|t| t.get("context_length"))
                                         })
                                         .and_then(Value::as_u64);
+                                    let reported = reported.filter(|n| *n >= 1000);
+                                    if let Some(n) = reported {
+                                        found.insert(id.clone(), n);
+                                    }
                                     Some(ModelInfo {
-                                        // #48: override > global > reported > table > 8k,
+                                        // #48: override > global > reported > table > 32k,
                                         // applied per request like the TS route.
                                         context_window: config::window_for(&cfg, &id, reported),
                                         id,
@@ -855,6 +851,8 @@ async fn fetch_models() -> Vec<ModelGroup> {
         }
         out.push(group);
     }
+    // The list is still useful when the sizes can't be saved.
+    let _ = config::save_reported_windows(&found);
     out
 }
 

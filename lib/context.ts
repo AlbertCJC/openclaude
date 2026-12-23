@@ -1,8 +1,8 @@
 // Keeps each request inside the model's context window. The client keeps the full transcript; this only shapes what the model sees:
 // [rolling summary of older turns] + [older turns with big tool outputs clipped] + [last KEEP_TURNS turns verbatim].
 import { convertToModelMessages, generateText, type LanguageModel, type ModelMessage, type UIMessage } from 'ai';
-import { loadChat, saveChat } from './history';
-import { windowFor, type Config } from './config';
+import { loadChat, saveChat, type Chat } from './history';
+import { effectiveWindow, type Config } from './config';
 import { PROMPTS } from './commands';
 import { embedderFor, KINDS, reconcile, type Fact } from './memory';
 import { loadHooks, runHooks } from './hooks';
@@ -80,10 +80,19 @@ export async function summarize(model: LanguageModel, prev: string | undefined, 
   return { summary, facts };
 }
 
+/** The window to fit this chat into: the model's, or less if this chat has overflowed it before. */
+const chatWindow = (c: Config, chat: Chat | null) => Math.min(effectiveWindow(c), chat?.windowCaps?.[c.model] ?? Infinity);
+/** The model rejected the prompt as too long: use a smaller window for it in this chat, so the next estimate compacts earlier. */
+export async function shrinkWindow(c: Config, chatId: string) {
+  const chat = await loadChat(chatId).catch(() => null);
+  const half = Math.max(2000, Math.floor(chatWindow(c, chat) / 2));
+  await saveChat({ id: chatId, windowCaps: { ...chat?.windowCaps, [c.model]: half } });
+}
+
 type FitOpts = { chatId?: string; messages: UIMessage[]; cfg: Config; model: LanguageModel; system: string; memories?: string; toolCount?: number; force?: boolean };
 export async function fitContext(o: FitOpts) {
   const chat = o.chatId ? await loadChat(o.chatId).catch(() => null) : null;
-  const window = windowFor(o.cfg);
+  const window = chatWindow(o.cfg, chat);
   const overhead = chat?.overhead ?? (o.toolCount ?? 0) * 120; // tool schemas etc., learned from real usage after the first reply
   const memories = o.memories ?? '';
   let { summary, summaryUpTo: upTo, summaryAt: at } = chat ?? {};

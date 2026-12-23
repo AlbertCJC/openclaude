@@ -88,6 +88,8 @@ pub struct App {
     pub live_used: Option<u64>,
     pub models: Option<Vec<ModelGroup>>,
     models_requested: bool,
+    /// Smaller windows this chat learned from overflows, by model.
+    window_caps: indexmap::IndexMap<String, u64>,
 
     pub pop: Pop,
     pub renaming: Option<(String, String)>,
@@ -119,7 +121,7 @@ impl App {
         // #15: record runs missed while the app was closed, then tick.
         oc_core::schedule::ensure_scheduler();
         let chat_workspace = cfg.workspace.clone();
-        App {
+        let mut app = App {
             engine,
             cfg,
             cfg_error,
@@ -147,6 +149,7 @@ impl App {
             live_used: None,
             models: None,
             models_requested: false,
+            window_caps: Default::default(),
             pop: Pop::None,
             renaming: None,
             confirm_del: None,
@@ -159,7 +162,9 @@ impl App {
             mem: Default::default(),
             bg_tx,
             bg_rx,
-        }
+        };
+        app.reset_models();
+        app
     }
 
     // ------------------------------------------------------------ engine I/O
@@ -201,6 +206,7 @@ impl App {
                     if let Some(s) = stats {
                         self.meter = Some(s);
                     }
+                    self.reload_window_caps();
                     self.live_used = None;
                     self.busy = false;
                     self.pending = None;
@@ -699,6 +705,7 @@ impl App {
     pub fn new_chat(&mut self) {
         self.stop();
         self.chat_id = new_id();
+        self.window_caps.clear();
         self.chat_workspace = self.cfg.workspace.clone();
         self.folder_problem = None;
         self.title.clear();
@@ -744,6 +751,7 @@ impl App {
         self.view = View::Chat;
         self.title = c.title.clone().unwrap_or_default();
         self.msgs = ui_msgs(&c);
+        self.window_caps = c.window_caps.unwrap_or_default();
         self.meter = None;
         self.error = None;
         self.note = None;
@@ -903,8 +911,7 @@ impl App {
         }
         self.key_input.clear();
         self.note = Some("Key saved.".into());
-        self.models_requested = false; // refetch the catalog now it's usable
-        self.models = None;
+        self.reset_models();
     }
 
     /// Choose the folder to work in. A chat belongs to one folder, so with
@@ -963,10 +970,14 @@ impl App {
         }
     }
 
-    /// Keys changed: the model catalog has to be fetched again.
+    /// The model catalog is out of date: at launch, and when keys change.
+    /// Fetched right away, because chats are sized by what it reports.
     pub fn reset_models(&mut self) {
         self.models = None;
         self.models_requested = false;
+        if self.cfg.keys.values().flatten().any(|k| !k.is_empty()) {
+            self.request_models();
+        }
     }
 
     pub fn workspace_label(&self) -> String {
@@ -988,7 +999,20 @@ impl App {
     }
 
     pub fn window(&self) -> u64 {
-        config::window_for(&self.cfg, &self.cfg.model, None)
+        config::effective_window(&self.cfg, &self.cfg.model)
+    }
+
+    /// The window this chat is fitted into (`context::chat_window`).
+    pub fn chat_window(&self) -> u64 {
+        let cap = self.window_caps.get(&self.cfg.model);
+        cap.map_or(self.window(), |cap| self.window().min(*cap))
+    }
+
+    fn reload_window_caps(&mut self) {
+        self.window_caps = history::load_chat(&self.chat_id)
+            .ok()
+            .and_then(|c| c.window_caps)
+            .unwrap_or_default();
     }
 
     /// TS `shortModel`-style title for the current chat before the engine
