@@ -588,7 +588,6 @@ pub fn read_marketplace(c: &Config, name: &str) -> Result<MarketplaceInfo, Strin
 /// `addMarketplace`: `owner/repo`, an https git URL, or a local folder.
 /// Returns the manifest's name (the config key).
 pub fn add_marketplace(source: &str) -> Result<String, String> {
-    let mut c = config::load().map_err(|e| e.to_string())?;
     let local = exists(Path::new(source));
     let tmp = if local {
         resolve_path(&std::env::current_dir().unwrap_or_default(), source)
@@ -621,14 +620,17 @@ pub fn add_marketplace(source: &str) -> Result<String, String> {
         std::fs::create_dir_all(mdir()).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, mdir().join(&name)).map_err(|e| e.to_string())?;
     }
-    c.marketplaces.insert(
-        name.clone(),
-        config::Marketplace {
-            source: source.to_string(),
-            extra: Map::new(),
-        },
-    );
-    config::save(&c).map_err(|e| e.to_string())?;
+    // Applied to the current file: the clone above may have taken minutes.
+    config::update(|c| {
+        c.marketplaces.insert(
+            name.clone(),
+            config::Marketplace {
+                source: source.to_string(),
+                extra: Map::new(),
+            },
+        );
+    })
+    .map_err(|e| e.to_string())?;
     Ok(name)
 }
 
@@ -657,7 +659,7 @@ pub fn source_supported(e: &Value) -> bool {
 /// Install one marketplace plugin into `plugins/<marketplace>/<name>` and
 /// record it disabled. Component paths are validated before the record lands.
 pub fn install_plugin(mkt: &str, name: &str) -> Result<String, String> {
-    let mut c = config::load().map_err(|e| e.to_string())?;
+    let c = config::load().map_err(|e| e.to_string())?;
     let m = read_marketplace(&c, mkt)?;
     let e = m
         .plugins
@@ -711,11 +713,13 @@ pub fn install_plugin(mkt: &str, name: &str) -> Result<String, String> {
     }
     let id = format!("{name}@{mkt}");
     read_plugin(&dest, Some(&e), &id)?; // validates component paths before it is recorded
-    c.plugins.insert(
+    config::update(|c| {
+        c.plugins.insert(
         id.clone(),
         json!({ "enabled": false, "path": dest.to_string_lossy(), "marketplace": mkt, "entry": e }),
     );
-    config::save(&c).map_err(|e| e.to_string())?;
+    })
+    .map_err(|e| e.to_string())?;
     Ok(id)
 }
 
@@ -727,20 +731,21 @@ pub fn install_local(dir: &Path) -> Result<String, String> {
     }
     let dest = pdir().join("local").join(&info.name);
     copy_dir(dir, &dest)?;
-    let mut c = config::load().map_err(|e| e.to_string())?;
     let id = format!("{}@local", info.name);
-    c.plugins.insert(
-        id.clone(),
-        json!({ "enabled": false, "path": dest.to_string_lossy(), "marketplace": "local" }),
-    );
-    config::save(&c).map_err(|e| e.to_string())?;
+    config::update(|c| {
+        c.plugins.insert(
+            id.clone(),
+            json!({ "enabled": false, "path": dest.to_string_lossy(), "marketplace": "local" }),
+        );
+    })
+    .map_err(|e| e.to_string())?;
     Ok(id)
 }
 
 /// Enable/disable an installed plugin (a config write; the admin-confirm UI
 /// comes with the GUI). Enabling refuses a plugin with nothing to run.
 pub fn set_plugin_enabled(id: &str, enabled: bool) -> Result<(), String> {
-    let mut c = config::load().map_err(|e| e.to_string())?;
+    let c = config::load().map_err(|e| e.to_string())?;
     let p = c
         .plugins
         .get(id)
@@ -756,19 +761,19 @@ pub fn set_plugin_enabled(id: &str, enabled: bool) -> Result<(), String> {
             return Err(format!("{id} has nothing OpenClaude can run"));
         }
     }
-    c.plugins
-        .get_mut(id)
-        .expect("checked above")
-        .as_object_mut()
-        .expect("plugin record is an object")
-        .insert("enabled".into(), Value::Bool(enabled));
-    config::save(&c).map_err(|e| e.to_string())
+    config::update(|c| {
+        if let Some(p) = c.plugins.get_mut(id).and_then(Value::as_object_mut) {
+            p.insert("enabled".into(), Value::Bool(enabled));
+        }
+    })
+    .map(drop)
+    .map_err(|e| e.to_string())
 }
 
 /// Remove an installed plugin's folder (only inside `plugins/`) and its
 /// config record; plugin data under `plugins/data/<id>` is kept unless asked.
 pub fn uninstall_plugin(id: &str, keep_data: bool) -> Result<(), String> {
-    let mut c = config::load().map_err(|e| e.to_string())?;
+    let c = config::load().map_err(|e| e.to_string())?;
     let Some(p) = c.plugins.get(id).cloned() else {
         return Ok(());
     };
@@ -781,8 +786,11 @@ pub fn uninstall_plugin(id: &str, keep_data: bool) -> Result<(), String> {
             let _ = std::fs::remove_dir_all(pdir().join("data").join(id));
         }
     }
-    c.plugins.shift_remove(id);
-    config::save(&c).map_err(|e| e.to_string())
+    config::update(|c| {
+        c.plugins.shift_remove(id);
+    })
+    .map(drop)
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

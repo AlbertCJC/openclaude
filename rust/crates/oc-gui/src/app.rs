@@ -55,6 +55,8 @@ pub enum Bg {
 pub struct App {
     pub engine: Engine,
     pub cfg: Config,
+    /// The settings file can't be read; nothing may be saved over it.
+    pub cfg_error: Option<String>,
     /// Startup: inline single-field key entry (P4b owns the full forms).
     pub key_input: String,
 
@@ -107,7 +109,10 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let cfg = config::load().unwrap_or_default();
+        let (cfg, cfg_error) = match config::load() {
+            Ok(c) => (c, None),
+            Err(e) => (Config::default(), Some(e.to_string())),
+        };
         let ctx = cc.egui_ctx.clone();
         let engine = Engine::new(Arc::new(move || ctx.request_repaint()));
         let (bg_tx, bg_rx) = std::sync::mpsc::channel();
@@ -117,6 +122,7 @@ impl App {
         App {
             engine,
             cfg,
+            cfg_error,
             key_input: String::new(),
             chat_id: new_id(),
             title: String::new(),
@@ -376,6 +382,7 @@ impl App {
     }
 
     fn start_turn(&mut self, text: String, skill: Option<(String, String)>, files: Vec<String>) {
+        self.refresh_cfg();
         let display = with_refs(&text, &files);
         self.msgs.push(UiMsg {
             id: new_id(),
@@ -498,12 +505,12 @@ impl App {
     fn run_builtin(&mut self, name: &str, arg: &str) {
         match name {
             "plan" | "auto" | "ask" => {
-                self.cfg.mode = match name {
+                let mode = match name {
                     "plan" => Mode::Plan,
                     "auto" => Mode::Auto,
                     _ => Mode::Ask,
                 };
-                self.save_cfg();
+                self.update_cfg(|c| c.mode = mode);
             }
             "model" => {
                 if arg.is_empty() {
@@ -512,20 +519,19 @@ impl App {
                         self.cfg.model
                     ));
                 } else {
-                    self.cfg.model = arg.to_string();
-                    self.save_cfg();
+                    self.set_model(arg.to_string());
                 }
             }
             "effort" => match arg {
                 "low" | "medium" | "high" | "xhigh" | "max" => {
-                    self.cfg.effort = match arg {
+                    let effort = match arg {
                         "low" => Effort::Low,
                         "medium" => Effort::Medium,
                         "high" => Effort::High,
                         "xhigh" => Effort::Xhigh,
                         _ => Effort::Max,
                     };
-                    self.save_cfg();
+                    self.update_cfg(|c| c.effort = effort);
                 }
                 _ => self.note = Some("Usage: /effort low|medium|high|xhigh|max".into()),
             },
@@ -775,10 +781,41 @@ impl App {
 
     // ------------------------------------------------------------ config
 
-    pub fn save_cfg(&mut self) {
-        if let Err(e) = config::save(&self.cfg) {
-            self.note = Some(format!("Settings not saved: {e}"));
+    /// Change settings: `f` runs on what is on disk now, so changes made by
+    /// the web version or the engine since we last looked survive.
+    pub fn update_cfg(&mut self, f: impl FnOnce(&mut Config)) -> bool {
+        match config::update(f) {
+            Ok(c) => {
+                self.cfg = c;
+                true
+            }
+            Err(e) => {
+                self.note = Some(format!("Settings not saved: {e}"));
+                false
+            }
         }
+    }
+
+    /// Show what is on disk, which is what the engine will act on.
+    pub fn refresh_cfg(&mut self) {
+        match config::load() {
+            Ok(c) => {
+                self.cfg = c;
+                self.cfg_error = None;
+            }
+            Err(e) => self.cfg_error = Some(e.to_string()),
+        }
+    }
+
+    /// The settings file is damaged beyond recovery and the user chose to
+    /// start over; the damaged file is kept beside the new one.
+    pub fn start_with_new_settings(&mut self) {
+        if let Err(e) = config::reset_damaged() {
+            self.cfg_error = Some(e.to_string());
+            return;
+        }
+        self.refresh_cfg();
+        self.new_chat();
     }
 
     /// `/trust`: allow this folder's `.claude/settings.json` hooks to run.
@@ -845,12 +882,11 @@ impl App {
             ));
             return;
         }
-        self.cfg.keys.entry(pid).or_default().push(key);
-        self.save_cfg();
-        self.key_input.clear();
-        if self.error.is_none() {
-            self.note = Some("Key saved.".into());
+        if !self.update_cfg(|c| c.keys.entry(pid).or_default().push(key)) {
+            return; // the note says why; the key stays in the box
         }
+        self.key_input.clear();
+        self.note = Some("Key saved.".into());
         self.models_requested = false; // refetch the catalog now it's usable
         self.models = None;
     }
@@ -880,8 +916,9 @@ impl App {
             self.folder_problem = None;
             return;
         }
-        self.cfg.workspace = dir;
-        self.save_cfg();
+        if !self.update_cfg(|c| c.workspace = dir) {
+            return;
+        }
         if self.msgs.is_empty() {
             self.chat_workspace = self.cfg.workspace.clone();
         } else {
@@ -898,8 +935,7 @@ impl App {
     }
 
     pub fn set_model(&mut self, id: String) {
-        self.cfg.model = id;
-        self.save_cfg();
+        self.update_cfg(|c| c.model = id);
         self.pop = Pop::None;
         self.meter = None; // window belongs to the old model
     }

@@ -619,12 +619,15 @@ pub fn is_overflow(msg: &str) -> bool {
 /// The model rejected the prompt as too long: remember a smaller window for
 /// it so the next estimate compacts earlier (halving, floor 2000).
 pub fn shrink_window(c: &Config) -> Result<(), String> {
-    let mut fresh = crate::config::load().map_err(|e| e.to_string())?;
     let half = (window_for(c, &c.model, None) / 2).max(2000);
-    let mut cw = fresh.context_windows.clone().unwrap_or_default();
-    cw.insert(c.model.clone(), half);
-    fresh.context_windows = Some(cw);
-    crate::config::save(&fresh).map_err(|e| e.to_string())
+    crate::config::update(|fresh| {
+        fresh
+            .context_windows
+            .get_or_insert_default()
+            .insert(c.model.clone(), half);
+    })
+    .map(drop)
+    .map_err(|e| e.to_string())
 }
 
 /// A summarizer backed by a real (mock) provider: non-tools streaming call,

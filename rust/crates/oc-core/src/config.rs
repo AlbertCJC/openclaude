@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 // IndexMap (not serde_json::Map) so `keys: Record<string, string[]>` keeps TS
 // insertion order AND supports index/eq/debug like a normal map.
@@ -406,6 +407,10 @@ pub enum ConfigError {
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    /// `config.json` is damaged and there is no usable backup. Nothing was
+    /// written: saving now would replace the user's keys with defaults.
+    #[error("the settings file can't be read: {0}")]
+    Unreadable(String),
 }
 
 /// User home (`%USERPROFILE%` on Windows, then `HOME`), matching Node `os.homedir()`.
@@ -532,7 +537,7 @@ fn salt_file() -> PathBuf {
     data_dir().join(".key")
 }
 
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -647,7 +652,6 @@ pub fn dec2_with(key: &[u8; 32], b64: &str) -> Result<String, aes_gcm::Error> {
 /// Per-install salt (random, in data/.key) + machine identity -> derived key,
 /// cached per salt value (TS caches the same way).
 fn derived_key() -> [u8; 32] {
-    use std::sync::Mutex;
     static CACHE: Mutex<Option<(String, [u8; 32])>> = Mutex::new(None);
 
     let salt = match std::fs::read_to_string(salt_file()) {
@@ -701,96 +705,183 @@ fn encrypt_key(k: &str) -> String {
     }
 }
 
+/// Serializes this process's reads and writes of `config.json`: the GUI, the
+/// engine and the scheduler all touch it.
+static FILE_LOCK: Mutex<()> = Mutex::new(());
+
+fn file_lock() -> std::sync::MutexGuard<'static, ()> {
+    FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn backup_file() -> PathBuf {
+    data_dir().join("config.json.bak")
+}
+
 /// TS `loadConfig`: decrypt on load; migrate plaintext keys on save; an `enc2:`
 /// that fails to decrypt (foreign machine) is NOT stale, so that config is never
-/// rewritten. Errors from a failed migration save propagate (TS rejects too);
-/// a missing/unparsable file yields DEFAULTS without touching disk.
+/// rewritten. Errors from a failed migration save propagate (TS rejects too).
+/// A missing file yields DEFAULTS without touching disk; a damaged one is put
+/// aside and replaced by the last good save, or is an error without one.
 pub fn load() -> Result<Config, ConfigError> {
-    let text = match std::fs::read_to_string(config_file()) {
-        Ok(t) => t,
-        Err(_) => return Ok(Config::default()),
+    let _guard = file_lock();
+    load_locked()
+}
+
+/// Change one thing: apply `f` to what is on disk now, not to a copy that may
+/// be older than another writer's save.
+pub fn update(f: impl FnOnce(&mut Config)) -> Result<Config, ConfigError> {
+    let _guard = file_lock();
+    let mut c = load_locked()?;
+    f(&mut c);
+    save_locked(&c)?;
+    Ok(c)
+}
+
+/// The user chose to start over after `Unreadable`: put the damaged file
+/// aside so the next load yields defaults.
+pub fn reset_damaged() -> Result<(), ConfigError> {
+    let _guard = file_lock();
+    std::fs::rename(config_file(), damaged_file())?;
+    Ok(())
+}
+
+fn damaged_file() -> PathBuf {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    data_dir().join(format!("config.damaged-{ms}.json"))
+}
+
+fn load_locked() -> Result<Config, ConfigError> {
+    let file = config_file();
+    let bytes = match std::fs::read(&file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) => return Err(ConfigError::Unreadable(e.to_string())),
     };
-    let raw: Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(_) => return Ok(Config::default()),
+    let (c, stale) = match parse(&bytes) {
+        Ok(x) => x,
+        Err(why) => {
+            let good = std::fs::read(backup_file()).unwrap_or_default();
+            let restored = parse(&good).map_err(|_| ConfigError::Unreadable(why))?;
+            write_private(&damaged_file(), &bytes)?;
+            write_atomic(&file, &good)?;
+            restored
+        }
     };
-    let Some(obj) = raw.as_object() else {
-        return Ok(Config::default());
-    };
+    if stale {
+        save_locked(&c)?;
+    }
+    Ok(c)
+}
+
+/// File bytes to config, plus whether a plaintext key still needs migrating.
+/// `Err` means damaged: not JSON, or keys that can't be carried over.
+fn parse(bytes: &[u8]) -> Result<(Config, bool), String> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes); // Notepad's BOM
+    let raw: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let obj = raw.as_object().ok_or("not a JSON object")?;
 
     // { ...DEFAULTS, ...raw, keys: mapKeys(raw.keys, decrypt) }
-    let mut merged = serde_json::to_value(Config::default())
+    let defaults = serde_json::to_value(Config::default())
         .expect("default config serializes")
         .as_object()
         .cloned()
         .expect("default config is an object");
+    let mut merged = defaults.clone();
     for (k, v) in obj {
         if k != "keys" {
             merged.insert(k.clone(), v.clone());
         }
     }
-    let raw_keys: Map<String, Value> = obj
-        .get("keys")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    // migrate: plaintext -> enc2: on save. No OC_KEY here, so an enc2: that fails
+    // to decrypt is never stale (foreign machine config stays untouched).
+    let mut stale = false;
     let mut keys: Map<String, Value> = Map::new();
+    let raw_keys = match obj.get("keys") {
+        None | Some(Value::Null) => Map::new(),
+        Some(v) => v.as_object().cloned().ok_or("keys is not an object")?,
+    };
     for (provider, ks) in &raw_keys {
-        let Some(list) = ks.as_array() else {
-            return Ok(Config::default()); // corrupt shape: keep the file untouched (TS would throw)
-        };
-        let mut decrypted = Vec::with_capacity(list.len());
-        for v in list {
-            let Some(s) = v.as_str() else {
-                return Ok(Config::default()); // non-string key: never rewrite over it
-            };
-            decrypted.push(Value::String(decrypt(s)));
+        let mut decrypted = Vec::new();
+        for v in ks.as_array().ok_or("a key list is not a list")? {
+            let k = v.as_str().ok_or("a key is not text")?;
+            stale |= !k.starts_with(ENC) && !k.starts_with(ENC2);
+            decrypted.push(Value::String(decrypt(k)));
         }
         keys.insert(provider.clone(), Value::Array(decrypted));
     }
     merged.insert("keys".into(), Value::Object(keys));
 
-    // shortcut: a known field with an unexpected type falls back to DEFAULTS and
-    // the file is left untouched (TS keeps it — it never validates on load);
-    // upgrade to lenient field-by-field parsing if a real config hits this.
-    let c: Config = match serde_json::from_value(Value::Object(merged)) {
-        Ok(c) => c,
-        Err(_) => return Ok(Config::default()),
-    };
-
-    // migrate: plaintext -> enc2: on save. No OC_KEY here, so an enc2: that fails
-    // to decrypt is never stale (foreign machine config stays untouched).
-    let stale = raw_keys.values().any(|ks| {
-        ks.as_array()
-            .map(|arr| {
-                arr.iter().any(|v| {
-                    v.as_str()
-                        .map(|s| !s.starts_with(ENC) && !s.starts_with(ENC2))
-                        .unwrap_or(false)
-                })
-            })
-            .unwrap_or(false)
-    });
-    if stale {
-        save(&c)?;
+    if let Ok(c) = serde_json::from_value(Value::Object(merged.clone())) {
+        return Ok((c, stale));
     }
-    Ok(c)
+    // A known field holds something this version can't use (hand-edited, or
+    // written by a newer one): only that field falls back to its default.
+    for k in obj.keys().filter(|k| *k != "keys") {
+        let mut probe = defaults.clone();
+        probe.insert(k.clone(), merged[k].clone());
+        if serde_json::from_value::<Config>(Value::Object(probe)).is_err() {
+            match defaults.get(k) {
+                Some(d) => merged.insert(k.clone(), d.clone()),
+                None => merged.shift_remove(k),
+            };
+        }
+    }
+    let c = serde_json::from_value(Value::Object(merged)).map_err(|e| e.to_string())?;
+    Ok((c, stale))
 }
 
 /// TS `saveConfig`: keys already in `enc:`/`enc2:` form are kept verbatim,
 /// plaintext migrates to `enc2:`; never double-prefixed. 0600 on unix.
 pub fn save(c: &Config) -> Result<(), ConfigError> {
+    let _guard = file_lock();
+    save_locked(c)
+}
+
+fn save_locked(c: &Config) -> Result<(), ConfigError> {
     let mut out = c.clone();
     out.keys = c
         .keys
         .iter()
         .map(|(p, ks)| (p.clone(), ks.iter().map(|k| encrypt_key(k)).collect()))
         .collect();
-    let dir = data_dir();
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(data_dir())?;
     let json = serde_json::to_string_pretty(&out)?;
-    write_private(&config_file(), json.as_bytes())?;
+    // The version being replaced becomes the backup, if it is a good one.
+    if let Ok(old) = std::fs::read(config_file()) {
+        if parse(&old).is_ok() {
+            write_atomic(&backup_file(), &old)?;
+        }
+    }
+    write_atomic(&config_file(), json.as_bytes())?;
     Ok(())
+}
+
+/// Write a private file so that a crash or a full disk leaves either the old
+/// content or the new, never half of it.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    write_private(&tmp, bytes)?;
+    // Windows refuses while another program (the web version, a virus scanner)
+    // has the file open; that lasts milliseconds.
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(&tmp, path) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            Ok(()) => return Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1180,5 +1271,100 @@ mod tests {
             Some(v) => std::env::set_var("APPDATA", v),
             None => std::env::remove_var("APPDATA"),
         }
+    }
+
+    /// A data dir holding one saved config with a key, saved twice so that a
+    /// backup exists.
+    fn saved_twice() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        let mut c = Config::default();
+        c.keys.insert("groq".into(), vec!["gsk_test".into()]);
+        save(&c).unwrap();
+        save(&c).unwrap();
+        dir
+    }
+
+    fn damaged_copies(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("config.damaged-")
+            })
+            .count()
+    }
+
+    #[test]
+    fn damaged_config_restores_backup() {
+        let _guard = env_lock();
+        for broken in ["{\"keys\":", "", "[]", r#"{"keys":{"groq":"oops"}}"#] {
+            let dir = saved_twice();
+            std::fs::write(dir.path().join("config.json"), broken).unwrap();
+            assert_eq!(load().unwrap().keys["groq"], vec!["gsk_test"], "{broken}");
+            assert_eq!(damaged_copies(dir.path()), 1, "the damaged file is kept");
+            load().unwrap();
+            assert_eq!(damaged_copies(dir.path()), 1, "restored once, not per load");
+        }
+    }
+
+    #[test]
+    fn damaged_without_backup_errors_and_keeps_file() {
+        let _guard = env_lock();
+        let dir = saved_twice();
+        let file = dir.path().join("config.json");
+        std::fs::remove_file(dir.path().join("config.json.bak")).unwrap();
+        std::fs::write(&file, "{\"keys\":").unwrap();
+        assert!(matches!(load(), Err(ConfigError::Unreadable(_))));
+        assert!(update(|c| c.mode = Mode::Auto).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"keys\":");
+        // The way out: put it aside and start over.
+        reset_damaged().unwrap();
+        assert!(load().unwrap().keys.is_empty());
+        assert_eq!(damaged_copies(dir.path()), 1);
+    }
+
+    /// Hand-edited in Notepad (BOM), or written by a version that knows more
+    /// values: the rest of the settings still loads.
+    #[test]
+    fn odd_but_readable_config_keeps_its_keys() {
+        let _guard = env_lock();
+        let dir = saved_twice();
+        let file = dir.path().join("config.json");
+        let good = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("\u{feff}{good}")).unwrap();
+        assert_eq!(load().unwrap().keys["groq"], vec!["gsk_test"]);
+        std::fs::write(&file, good.replace("\"medium\"", "\"ultra\"")).unwrap();
+        let c = load().unwrap();
+        assert_eq!(c.keys["groq"], vec!["gsk_test"]);
+        assert_eq!(c.effort, Effort::Medium);
+        assert_eq!(damaged_copies(dir.path()), 0);
+    }
+
+    #[test]
+    fn failed_save_keeps_old_config() {
+        let _guard = env_lock();
+        let dir = saved_twice();
+        let tmp = dir
+            .path()
+            .join(format!("config.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(tmp).unwrap();
+        assert!(save(&Config::default()).is_err());
+        assert_eq!(load().unwrap().keys["groq"], vec!["gsk_test"]);
+    }
+
+    /// Two writers (this app, the web version) each change one setting.
+    #[test]
+    fn update_keeps_other_writers_changes() {
+        let _guard = env_lock();
+        let _dir = saved_twice();
+        update(|c| c.model = "groq/other".into()).unwrap();
+        let after = update(|c| c.mode = Mode::Plan).unwrap();
+        assert_eq!(after.model, "groq/other");
+        let disk = load().unwrap();
+        assert_eq!((disk.model.as_str(), disk.mode), ("groq/other", Mode::Plan));
+        assert_eq!(disk.keys["groq"], vec!["gsk_test"]);
     }
 }

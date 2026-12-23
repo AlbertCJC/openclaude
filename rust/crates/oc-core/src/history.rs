@@ -123,7 +123,7 @@ pub fn save_chat(patch: &Chat) -> Result<(), String> {
         overhead,
     );
     let text = serde_json::to_string(&c).map_err(|e| e.to_string())?;
-    std::fs::write(&f, text).map_err(|e| e.to_string())
+    crate::config::write_atomic(&f, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// Accumulate token usage onto an existing chat (no-op when it is gone).
@@ -133,7 +133,7 @@ pub fn add_usage(id: &str, input: u64, output: u64) -> Result<(), String> {
     u.input += input;
     u.output += output;
     let text = serde_json::to_string(&c).map_err(|e| e.to_string())?;
-    std::fs::write(file(id)?, text).map_err(|e| e.to_string())
+    crate::config::write_atomic(&file(id)?, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 pub fn delete_chat(id: &str) -> Result<(), String> {

@@ -255,9 +255,9 @@ impl App {
         self.mem.busy = true;
         self.mem.err = None;
         let ws = self.chat_workspace.clone();
+        let cfg = self.cfg.clone();
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
-            let cfg = oc_core::config::load().unwrap_or_default();
             let embed = memory::embedder(&cfg);
             let r = memory::search_memory(&q, &ws, embed.as_deref(), Some(20))
                 .map_err(|e| format!("Memory error: {e}"));
