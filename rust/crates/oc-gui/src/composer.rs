@@ -4,6 +4,7 @@
 use crate::app::App;
 use crate::engine::Cmd;
 use crate::logic::{self, MeterLevel};
+use crate::shortcuts::Action;
 use crate::theme::{self, pal, Icon};
 use eframe::egui::{self, pos2, vec2, Align, Id, Key, Layout, Modifiers, Popup, RichText, Stroke};
 use egui::PopupCloseBehavior::CloseOnClickOutside;
@@ -154,6 +155,18 @@ impl App {
 
     // --------------------------------------------------------------- menus
 
+    /// Whether this menu's shortcut was pressed; if so it opens or closes.
+    fn menu_shortcut(&mut self, chip: &egui::Response, menu: Action) -> bool {
+        if self.menu_key != Some(menu) {
+            return false;
+        }
+        self.menu_key = None;
+        Popup::toggle_id(&chip.ctx, Popup::default_response_id(chip));
+        // Or Enter would send the draft while the menu is up.
+        chip.ctx.memory_mut(|m| m.stop_text_input());
+        true
+    }
+
     fn mode_menu(&mut self, ui: &mut egui::Ui) {
         use oc_core::config::Mode;
         const MODES: [(Mode, &str, &str); 3] = [
@@ -163,7 +176,8 @@ impl App {
         ];
         let now = self.cfg.mode;
         let label = MODES.iter().find(|m| m.0 == now).map_or("", |m| m.1);
-        let r = theme::chip(ui, None, label, true);
+        let r = theme::chip(ui, None, label, true).on_hover_text("Mode (Ctrl+Shift+M)");
+        self.menu_shortcut(&r, Action::ModeMenu);
         let mut pick = None;
         Popup::menu(&r).width(270.0).show(|ui| {
             for (mode, title, note) in MODES {
@@ -188,7 +202,8 @@ impl App {
         ];
         let now = self.cfg.effort;
         let label = EFFORTS.iter().find(|e| e.0 == now).map_or("", |e| e.1);
-        let r = theme::chip(ui, None, label, true).on_hover_text("Reasoning effort");
+        let r = theme::chip(ui, None, label, true).on_hover_text("Reasoning effort (Ctrl+Shift+E)");
+        self.menu_shortcut(&r, Action::EffortMenu);
         let mut pick = None;
         Popup::menu(&r).width(170.0).show(|ui| {
             ui.small(RichText::new("Reasoning effort").weak());
@@ -205,8 +220,10 @@ impl App {
 
     fn model_menu(&mut self, ui: &mut egui::Ui) {
         let label = logic::short_model(&self.cfg.model).to_string();
-        let r = theme::chip(ui, None, &label, true).on_hover_text(self.cfg.model.clone());
-        if r.clicked() {
+        let tip = format!("{} (Ctrl+Shift+I)", self.cfg.model);
+        let r = theme::chip(ui, None, &label, true).on_hover_text(tip);
+        let opening = self.menu_shortcut(&r, Action::ModelMenu) || r.clicked();
+        if opening {
             self.model_q.clear();
             self.request_models();
         }
@@ -226,7 +243,7 @@ impl App {
                                 .margin(egui::Margin::symmetric(8, 5))
                                 .desired_width(f32::INFINITY),
                         );
-                        if r.clicked() {
+                        if opening {
                             search.request_focus();
                         }
                     });

@@ -106,6 +106,9 @@ pub struct App {
     pub heights: Heights,
     /// The guided first start, while it is on screen.
     pub setup: Option<crate::onboarding::Setup>,
+    /// A menu asked for by its shortcut, until the message box opens it.
+    pub menu_key: Option<crate::shortcuts::Action>,
+    pub show_shortcuts: bool,
     /// Wakes the window when a background thread has a result.
     pub ctx: egui::Context,
     /// P4b: which panel owns the main area.
@@ -178,6 +181,8 @@ impl App {
             md_caches: HashMap::new(),
             heights: Default::default(),
             setup: None,
+            menu_key: None,
+            show_shortcuts: false,
             ctx: cc.egui_ctx.clone(),
             last_programmatic: None,
             turn_seq: 0,

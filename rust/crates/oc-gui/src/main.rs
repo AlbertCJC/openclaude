@@ -19,6 +19,7 @@ mod onboarding;
 mod panels;
 mod settings;
 mod shell;
+mod shortcuts;
 mod sidebar;
 mod theme;
 mod transcript;

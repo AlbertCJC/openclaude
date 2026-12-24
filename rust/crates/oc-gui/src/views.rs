@@ -1,11 +1,11 @@
-//! `eframe::App` and the main screen: startup gates, keyboard shortcuts, the
+//! `eframe::App` and the main screen: startup gates, the
 //! title bar and the conversation (messages, tool cards, approvals).
 
 use crate::app::{App, View};
 use crate::logic::{self, Block, Role, ToolUi};
 use crate::theme::{self, pal, Icon, COLUMN};
 use crate::transcript;
-use eframe::egui::{self, vec2, Key, Modifiers, RichText, Stroke};
+use eframe::egui::{self, vec2, RichText, Stroke};
 use egui::collapsing_header::CollapsingState;
 use egui_commonmark::CommonMarkViewer;
 
@@ -43,35 +43,7 @@ impl App {
             View::Schedules => self.schedules_panel(ui),
             View::Memory => self.memory_panel(ui),
         }
-    }
-
-    /// Runs before the widgets, so a menu that is open keeps its Escape.
-    fn shortcuts(&mut self, ctx: &egui::Context) {
-        let menu = egui::Popup::is_any_open(ctx)
-            || self.renaming.is_some()
-            || (self.view == View::Chat && !self.slash_menu().is_empty());
-        let press = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
-        if press(Modifiers::COMMAND, Key::N) {
-            self.new_chat();
-        }
-        if press(Modifiers::COMMAND, Key::K) {
-            self.sidebar_open = true;
-            ctx.memory_mut(|m| m.request_focus(crate::sidebar::search_id()));
-        }
-        if press(Modifiers::COMMAND, Key::B) {
-            self.sidebar_open = !self.sidebar_open;
-        }
-        if press(Modifiers::COMMAND, Key::Comma) {
-            self.toggle_settings();
-        }
-        if !menu && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.view != View::Chat {
-                self.view = View::Chat;
-                self.focus_composer = true;
-            } else if self.busy {
-                self.stop();
-            }
-        }
+        self.shortcut_list(ui.ctx());
     }
 
     pub fn toggle_settings(&mut self) {
