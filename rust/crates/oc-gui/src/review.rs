@@ -125,7 +125,10 @@ pub fn question_card(
         Question::Plan { markdown } => {
             ui.label(RichText::new("Plan").font(theme::bold(14.0)));
             ui.add_space(4.0);
-            CommonMarkViewer::new().show(ui, cache, markdown);
+            ui.scope(|ui| {
+                crate::views::reading_style(ui);
+                CommonMarkViewer::new().show(ui, cache, markdown);
+            });
             ui.add_space(8.0);
             let mut answer = None;
             ui.horizontal_wrapped(|ui| {

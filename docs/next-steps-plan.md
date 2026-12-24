@@ -10,7 +10,7 @@
 
 **Spec:** Tasks 22-27 of `docs/desktop-overhaul-plan.md` hold the full steps, signatures and tests for Releases 0.7.0 and 0.8.0; this file orders them and lists what changed since they were written. New tasks are written out here and numbered from 30.
 
-**Status:** Not started, 2026-12-24.
+**Status:** Tasks 22-27 and 31-37 are implemented and ship together as 0.5.0 (owner's decision, 2026-12-24), as are the repository parts of Task 38 that need no approval: the README sections and the version details on the program and Setup. Still open: Task 30 (a person trying the app on Windows), and in Task 38 the SignPath application and the workflow change that follows it.
 
 ## Releases
 

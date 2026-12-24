@@ -390,7 +390,7 @@ impl App {
 }
 
 /// Replies read like a page: serif, larger than the controls around them.
-fn reading_style(ui: &mut egui::Ui) {
+pub fn reading_style(ui: &mut egui::Ui) {
     use egui::TextStyle::{Body, Heading, Monospace, Small};
     let s = ui.style_mut();
     s.text_styles.insert(Body, theme::serif(16.0));

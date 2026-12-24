@@ -491,12 +491,16 @@ pub fn banner(ui: &mut Ui, text: &str, color: Color32) -> bool {
         .corner_radius(10)
         .inner_margin(egui::Margin::symmetric(12, 4))
         .show(ui, |ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let closed = icon_button(ui, Icon::Close, "Dismiss").clicked();
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            // Top-down inside: a centered layout would take all the height left.
+            ui.horizontal_top(|ui| {
+                let width = ui.available_width() - 38.0;
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    ui.add_space(6.0);
                     ui.add(egui::Label::new(text).wrap());
+                    ui.add_space(6.0);
                 });
-                closed
+                icon_button(ui, Icon::Close, "Dismiss").clicked()
             })
             .inner
         })
@@ -565,5 +569,25 @@ mod tests {
                 assert!(ratio(p.muted, bg) >= 4.0);
             }
         }
+    }
+
+    /// It once filled the window: as tall as its text, whatever room there is.
+    #[test]
+    fn banner_is_as_tall_as_its_text() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let mut heights = Vec::new();
+        for text in ["HTTP 501".to_string(), "two lines ".repeat(30)] {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                ui.set_width(400.0);
+                let top = ui.cursor().top();
+                banner(ui, &text, Color32::RED);
+                heights.push(ui.cursor().top() - top);
+            });
+            out.textures_delta.clear(); // nothing is painted here
+        }
+        let (short, long) = (heights[0], heights[heights.len() - 1]);
+        assert!(short < 60.0, "{short}");
+        assert!(long > short + 20.0 && long < 200.0, "{long}");
     }
 }
