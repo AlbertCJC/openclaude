@@ -392,10 +392,7 @@ fn tool_card(
                 ToolUi::Done => theme::paint_icon(ui.painter(), at, Icon::Check, p.ok),
                 ToolUi::Denied => theme::paint_icon(ui.painter(), at, Icon::Close, p.err),
             }
-            let note = match state {
-                ToolUi::Denied => "Not run",
-                _ => "",
-            };
+            let note = logic::tool_note(state);
             let right = rect.right() - 18.0;
             theme::paint_icon(
                 ui.painter(),
@@ -405,11 +402,11 @@ fn tool_card(
             );
             let font = egui::FontId::proportional(13.0);
             let left = rect.left() + 34.0;
-            let end = right - if note.is_empty() { 16.0 } else { 74.0 };
+            let end = right - if note.is_empty() { 16.0 } else { 110.0 };
             let pos = egui::pos2(left, y);
             theme::paint_text(ui, pos, end - left, &title, font.clone(), p.muted);
             if !note.is_empty() {
-                theme::paint_text(ui, egui::pos2(end + 8.0, y), 60.0, note, font, p.err);
+                theme::paint_text(ui, egui::pos2(end + 8.0, y), 92.0, note, font, p.err);
             }
             if r.clicked() {
                 fold.toggle(ui);

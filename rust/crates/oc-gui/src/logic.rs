@@ -635,6 +635,15 @@ pub fn tool_title(name: &str, input: &str, done: bool) -> String {
     })
 }
 
+/// The label on a card whose tool didn't succeed. It may have been refused,
+/// failed, or stopped halfway, so it must not claim that nothing ran.
+pub fn tool_note(state: &ToolUi) -> &'static str {
+    match state {
+        ToolUi::Denied => "Not completed",
+        ToolUi::Running | ToolUi::Done => "",
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MeterLevel {
     Normal,
@@ -1103,6 +1112,12 @@ mod tests {
         ] {
             assert_eq!(tool_title(name, input, false), want);
         }
+    }
+
+    #[test]
+    fn an_unfinished_tool_does_not_claim_it_never_ran() {
+        assert_eq!(tool_note(&ToolUi::Denied), "Not completed");
+        assert_eq!(tool_note(&ToolUi::Done), "");
     }
 
     #[test]

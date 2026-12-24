@@ -151,7 +151,7 @@ Follow Tasks 22-25 of the overhaul plan, in order, with these changes:
 
 - **Task 22, diffs in approvals.** The card is `App::approval_card` in `views.rs`, and colours come from `theme::pal`. Add test `changed_since_approval`: if the file changed after the diff was shown, the write is refused and the model is told to read it again, so nobody approves one thing and gets another.
 - **Task 23, changes panel.** The `+12 -1` chip goes at the right of the title row. At widths under 1,000 px the panel covers the chat instead of squeezing it.
-- **Task 24, readable activity.** `logic::tool_title` already gives `Read x`, `Ran x`, `Edited x`, and Copy exists on the last reply. What remains is grouping reads, opening failures by default, the full-detail switch and Retry. A failed tool looks the same as a finished one today, because `ToolUi` has only `Running`, `Done` and `Denied`: add `Failed`.
+- **Task 24, readable activity.** `logic::tool_title` already gives `Read x`, `Ran x`, `Edited x`, and Copy exists on the last reply. What remains is grouping reads, opening failures by default, the full-detail switch and Retry. Refused, failed and stopped tools all say `Not completed` today, because `ToolUi` has only `Running`, `Done` and `Denied`: tell them apart, in the saved chat too, without breaking chats already saved.
 - **Task 25, plan approval (#133).** Unchanged, and the most valuable part: until it lands, Plan mode on desktop can only look, not hand over a plan.
 
 ## Release 0.8.0: Parallel chats
