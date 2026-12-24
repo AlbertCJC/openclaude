@@ -19,7 +19,7 @@ use crate::config::{effective_window, Config, Effort, Mode};
 use crate::context::{is_overflow, message_tokens, tokens, trim_all_tools, trim_step};
 use crate::diff::{shown_path, MAX_DIFF_BYTES};
 use crate::hooks::{self, HookEvent, HookResult};
-use crate::jail::{jail, unsafe_workspace, with_workspace};
+use crate::jail::{self, jail, unsafe_workspace, with_workspace};
 use crate::mcp::{self, McpServer, McpStatus};
 use crate::memory::{self, Embed};
 use crate::plugins;
@@ -181,19 +181,17 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
         None => !prompt.is_empty(),
     };
     let session_ctx = if first_turn {
-        hooks::run_hooks(&hooks, HookEvent::SessionStart, &json!({}), ws_path).context
+        off_thread_hooks(&hooks, &c.workspace, HookEvent::SessionStart, json!({}))
+            .await
+            .context
     } else {
         String::new()
     };
     let prompt_hook = if prompt.is_empty() {
         HookResult::default()
     } else {
-        hooks::run_hooks(
-            &hooks,
-            HookEvent::UserPromptSubmit,
-            &json!({ "prompt": prompt }),
-            ws_path,
-        )
+        let payload = json!({ "prompt": prompt });
+        off_thread_hooks(&hooks, &c.workspace, HookEvent::UserPromptSubmit, payload).await
     };
 
     let ask = opts.ask.filter(|_| !opts.headless);
@@ -209,16 +207,30 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
         }
     }
     // Always-on skills capped at 4 KB total so small free models keep room;
-    // make one lazy if it grows.
-    let mut budget = 4000usize;
-    for s in listed_skills.iter().filter(|s| s.always && s.model) {
-        let loaded = skills::load_skill(c, &s.name, "", By::Model);
-        if let Ok(l) = loaded {
-            if !l.text.is_empty() && l.text.len() <= budget {
-                system.push_str(&format!("\n\n# Default skill: {}\n{}", s.name, l.text));
-                budget -= l.text.len();
+    // make one lazy if it grows. Loading one can run shell commands.
+    let always: Vec<String> = listed_skills
+        .iter()
+        .filter(|s| s.always && s.model)
+        .map(|s| s.name.clone())
+        .collect();
+    if !always.is_empty() {
+        let c = c.clone();
+        let text = jail::blocking(move || {
+            let mut budget = 4000usize;
+            let mut out = String::new();
+            for name in always {
+                if let Ok(l) = skills::load_skill(&c, &name, "", By::Model) {
+                    if !l.text.is_empty() && l.text.len() <= budget {
+                        out.push_str(&format!("\n\n# Default skill: {name}\n{}", l.text));
+                        budget -= l.text.len();
+                    }
+                }
             }
-        }
+            out
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        system.push_str(&text);
     }
     let listed: Vec<&skills::Skill> = listed_skills
         .iter()
@@ -250,13 +262,11 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
     let memories = if c.memory == Some(false) {
         String::new()
     } else {
-        memory::recall(
-            prompt,
-            &c.workspace,
-            embed.as_ref().map(|a| a.as_ref()),
-            None,
-        )
-        .unwrap_or_default()
+        let (prompt, ws, embed) = (prompt.to_string(), c.workspace.clone(), embed.clone());
+        jail::blocking(move || memory::recall(&prompt, &ws, embed.as_deref(), None))
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default()
     };
     if !memories.is_empty() {
         system.push_str(&format!(
@@ -391,7 +401,6 @@ fn skill_tool(c: &Config, grants: Arc<Mutex<Vec<String>>>) -> (ToolDef, DynTool)
             ),
         },
         Arc::new(move |input: Value| {
-            let c = c.clone();
             let grants = Arc::clone(&grants);
             let name = input
                 .get("name")
@@ -403,8 +412,12 @@ fn skill_tool(c: &Config, grants: Arc<Mutex<Vec<String>>>) -> (ToolDef, DynTool)
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            let c = c.clone();
             Box::pin(async move {
-                let loaded = skills::load_skill(&c, &name, &args, By::Model)?;
+                // A skill body can run shell commands while it loads.
+                let loaded = jail::blocking(move || skills::load_skill(&c, &name, &args, By::Model))
+                    .await
+                    .map_err(|e| e.to_string())??;
                 grants
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -656,14 +669,19 @@ fn memory_save_tool(c: &Config, embed: Option<Arc<Embed>>) -> (ToolDef, DynTool)
             let embed = embed.clone();
             let embed_model = embed_model.clone();
             Box::pin(async move {
-                let id = memory::add_memory(
-                    &text,
-                    &kind,
-                    &workspace,
-                    None,
-                    embed.as_deref(),
-                    embed_model.as_deref(),
-                )
+                // Embedding is a blocking request.
+                let id = jail::blocking(move || {
+                    memory::add_memory(
+                        &text,
+                        &kind,
+                        &workspace,
+                        None,
+                        embed.as_deref(),
+                        embed_model.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
                 Ok(format!("Saved memory #{id}"))
             })
@@ -690,8 +708,12 @@ fn memory_search_tool(c: &Config, embed: Option<Arc<Embed>>) -> (ToolDef, DynToo
             let workspace = workspace.clone();
             let embed = embed.clone();
             Box::pin(async move {
-                let rows = memory::search_memory(&query, &workspace, embed.as_deref(), Some(10))
-                    .map_err(|e| e.to_string())?;
+                let rows = jail::blocking(move || {
+                    memory::search_memory(&query, &workspace, embed.as_deref(), Some(10))
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
                 let out = rows
                     .iter()
                     .map(|m| format!("#{} [{}] {}", m.id, m.kind, m.text))
@@ -927,8 +949,9 @@ async fn run_call_inner(
     tokio::task::yield_now().await;
 
     // PreToolUse runs before approval: a blocked call is denied, never asked.
-    let pre = tool_hooks(
-        prepared,
+    let pre = off_thread_hooks(
+        &prepared.hooks,
+        &prepared.workspace,
         HookEvent::PreToolUse,
         json!({ "tool_name": call.name, "tool_input": input }),
     )
@@ -999,8 +1022,9 @@ async fn run_call_inner(
     };
 
     // PostToolUse: hook stdout is appended to the tool result.
-    let post = tool_hooks(
-        prepared,
+    let post = off_thread_hooks(
+        &prepared.hooks,
+        &prepared.workspace,
         HookEvent::PostToolUse,
         json!({ "tool_name": call.name, "tool_input": input, "tool_response": out }),
     )
@@ -1056,14 +1080,19 @@ fn report_change(prepared: &Prepared, path: &Path, before: Option<Option<Vec<u8>
     );
 }
 
-/// Hooks around a tool call, off the async thread: they can take 30 seconds,
-/// and Stop must not have to wait for them.
-async fn tool_hooks(prepared: &Prepared, event: HookEvent, payload: Value) -> HookResult {
-    if prepared.hooks.get(event).is_empty() {
+/// Hooks off the async threads: they can take 30 seconds, and neither Stop
+/// nor other chats' turns should have to wait for them.
+async fn off_thread_hooks(
+    hooks: &hooks::Hooks,
+    ws: &str,
+    event: HookEvent,
+    payload: Value,
+) -> HookResult {
+    if hooks.get(event).is_empty() {
         return HookResult::default();
     }
-    let hooks = prepared.hooks.clone();
-    let ws = prepared.workspace.clone();
+    let hooks = hooks.clone();
+    let ws = ws.to_string();
     tokio::task::spawn_blocking(move || hooks::run_hooks(&hooks, event, &payload, Path::new(&ws)))
         .await
         .unwrap_or_else(|e| HookResult {
@@ -1130,6 +1159,7 @@ mod tests {
     use crate::test_support::{env_lock, spawn_mock, text_turn, tool_turn};
     use serde_json::json;
     use std::sync::Mutex;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     /// Scripted approvals: record every question, answer from the queue
@@ -2455,6 +2485,56 @@ mod tests {
         let (own, other, _) = write_from_elsewhere("note.txt", crate::config::Mode::Ask).await;
         assert!(own.path().join("note.txt").exists());
         assert!(!other.path().join("note.txt").exists());
+    }
+
+    /// How late a 50 ms timer fires beside `work` on this one thread.
+    async fn timer_beside<T>(work: impl std::future::Future<Output = T>) -> (T, Duration) {
+        let started = std::time::Instant::now();
+        tokio::join!(work, async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            started.elapsed()
+        })
+    }
+
+    /// A shell command that takes about a second.
+    fn slow_command() -> &'static str {
+        if cfg!(windows) {
+            "ping -n 2 127.0.0.1 >NUL"
+        } else {
+            "sleep 1"
+        }
+    }
+
+    /// Other chats share the runtime: a slow hook must not hold its thread.
+    #[tokio::test]
+    async fn slow_prompt_hook_does_not_stall_the_runtime() {
+        let ws = workspace();
+        let mut c = config(&ws);
+        c.hooks.insert(
+            "UserPromptSubmit".into(),
+            vec![json!({"hooks":[{"type":"command","command":slow_command()}]})],
+        );
+        let (p, late) = timer_beside(prepare(&c, "x", PrepareOpts::default())).await;
+        p.expect("prepare");
+        assert!(late < Duration::from_millis(700), "stalled for {late:?}");
+    }
+
+    #[tokio::test]
+    async fn slow_skill_does_not_stall_the_runtime() {
+        let ws = workspace();
+        let dir = ws.path().join(".claude/skills/slow");
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = format!("---\ndescription: slow\n---\n!`{}`\ndone\n", slow_command());
+        std::fs::write(dir.join("SKILL.md"), body).unwrap();
+        let mut c = config(&ws);
+        c.trusted_workspaces = vec![c.workspace.clone()];
+        let p = prepare(&c, "x", PrepareOpts::default())
+            .await
+            .expect("prepare");
+        let skill = p.dynamic.iter().find(|(d, _)| d.name == "skill").unwrap();
+        let (out, late) = timer_beside((skill.1)(json!({"name":"slow"}))).await;
+        assert!(out.expect("skill").contains("done"));
+        assert!(late < Duration::from_millis(700), "stalled for {late:?}");
     }
 
     #[tokio::test]

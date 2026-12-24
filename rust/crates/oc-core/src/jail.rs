@@ -44,6 +44,25 @@ pub async fn with_workspace<F: std::future::Future>(ws: &str, fut: F) -> F::Outp
     SCOPE.scope(resolve(ws), fut).await
 }
 
+/// Run blocking work away from the async threads, which every chat's turn
+/// shares. The task's workspace goes with it.
+pub async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let ws = workspace();
+    tokio::task::spawn_blocking(move || SCOPE.sync_scope(ws, f)).await
+}
+
+/// The same for work that holds borrows: it stays on this thread, and the
+/// runtime moves its other tasks elsewhere (which only a multi-thread one can).
+pub(crate) fn block_here<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
 pub fn workspace() -> PathBuf {
     SCOPE
         .try_with(PathBuf::clone)

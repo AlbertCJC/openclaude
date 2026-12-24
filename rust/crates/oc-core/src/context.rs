@@ -12,6 +12,7 @@ use crate::commands::COMPACT_PROMPT;
 use crate::config::{effective_window, Config};
 use crate::history::{save_chat, Chat};
 use crate::hooks::{load_hooks, run_hooks, HookEvent};
+use crate::jail;
 use crate::provider::Msg;
 use regex::Regex;
 use serde_json::Value;
@@ -467,12 +468,14 @@ pub async fn fit_context(o: FitOpts<'_>, sum: &Summarizer, sink: &mut dyn Memory
         // a hook failure never blocks compaction (sync equivalent of the TS
         // `.catch(() => ({context: ''}))`).
         let hooks = load_hooks(o.cfg);
-        let hook_ctx = run_hooks(
-            &hooks,
-            HookEvent::PreCompact,
-            &serde_json::json!({ "trigger": if o.force { "manual" } else { "auto" } }),
-            Path::new(&o.cfg.workspace),
-        )
+        let hook_ctx = jail::block_here(|| {
+            run_hooks(
+                &hooks,
+                HookEvent::PreCompact,
+                &serde_json::json!({ "trigger": if o.force { "manual" } else { "auto" } }),
+                Path::new(&o.cfg.workspace),
+            )
+        })
         .context;
         for keep in if o.force {
             vec![1]
@@ -511,7 +514,10 @@ pub async fn fit_context(o: FitOpts<'_>, sum: &Summarizer, sink: &mut dyn Memory
                         });
                     }
                     if o.cfg.memory != Some(false) && !facts.is_empty() {
-                        sink.reconcile(&facts, o.cfg.workspace.as_str(), o.chat_id);
+                        // Embedding and the vote are blocking model calls.
+                        jail::block_here(|| {
+                            sink.reconcile(&facts, o.cfg.workspace.as_str(), o.chat_id)
+                        });
                     }
                 }
                 // A failed summary sends the turn uncompacted; if that
@@ -868,6 +874,52 @@ mod tests {
             Box::pin(async move { Ok(reply) })
         });
         (sum, st)
+    }
+
+    /// Compaction runs hooks and the memory write on a runtime thread, which
+    /// other chats' tasks share.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn slow_compact_hook_does_not_stall_the_runtime() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        let ws = tempfile::tempdir().expect("ws");
+        let slow = if cfg!(windows) {
+            "ping -n 2 127.0.0.1 >NUL"
+        } else {
+            "sleep 1"
+        };
+        let cfg = Config {
+            workspace: ws.path().to_string_lossy().into_owned(),
+            memory: Some(false),
+            hooks: [("PreCompact".to_string(), vec![json!({"command": slow})])]
+                .into_iter()
+                .collect(),
+            ..Config::default()
+        };
+        let started = std::time::Instant::now();
+        let compact = tokio::spawn(async move {
+            let (sum, _) = scripted("summary");
+            let mut sink = RecordingSink { seen: Vec::new() };
+            let opts = FitOpts {
+                chat_id: None,
+                messages: long_chat(3, 10),
+                cfg: &cfg,
+                system: "",
+                memories: "",
+                tool_count: 0,
+                force: true,
+            };
+            fit_context(opts, &sum, &mut sink).await.stats.compacted_now
+        });
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            started.elapsed()
+        });
+        let late = timer.await.unwrap();
+        assert!(compact.await.unwrap() > 0);
+        assert!(late.as_millis() < 700, "stalled for {late:?}");
     }
 
     // The env lock is held across the compaction awaits on purpose: it must    // serialize whole tests, not single statements.
