@@ -45,6 +45,28 @@ export function missedTimes(cron: string, from: number, to: number): number[] {
   return out;
 }
 
+const CLAIMS = path.join(DATA, 'schedule-claims');
+/** A claim file's name: the id with anything but letters, digits, `-` and `_` turned into `_`, then the minute. Rust names it the same way. */
+const claimName = (id: string, minute: number) => `${id.replace(/[^A-Za-z0-9_-]/gu, '_')}-${minute}`;
+
+/** Delete claims from more than a day before `minute`. */
+async function expireClaims(minute: number) {
+  for (const name of await fs.readdir(CLAIMS)) {
+    if (Number(name.slice(name.lastIndexOf('-') + 1)) < minute - 1440) await fs.rm(path.join(CLAIMS, name), { force: true });
+  }
+}
+
+/** Claim the run of `id` in the minute `at` falls in. The file is created "fail if it exists", so of two runners only one gets it (#139). Any filesystem error other than "exists" still runs the schedule. */
+export async function claimRun(id: string, at: number): Promise<boolean> {
+  const minute = Math.floor(at / 60_000);
+  try {
+    await fs.mkdir(CLAIMS, { recursive: true });
+    await expireClaims(minute).catch(() => {});
+    await fs.writeFile(path.join(CLAIMS, claimName(id, minute)), '', { flag: 'wx' });
+    return true;
+  } catch (e) { return (e as NodeJS.ErrnoException).code !== 'EEXIST'; }
+}
+
 /** Record runs missed while the app was closed — once per launch; the next successful run moves lastRun and drops them off. */
 async function recordMissed() {
   const list = await listSchedules();
@@ -107,6 +129,7 @@ export function ensureScheduler() {
     for (const s of list) {
       if (!s.enabled || (s.lastRun && now.getTime() - s.lastRun < 55_000)) continue;
       try { if (!cronMatches(s.cron, now)) continue; } catch { continue; }
+      if (!await claimRun(s.id, now.getTime())) continue; // the desktop app got this minute first
       s.lastRun = now.getTime(); changed = true;
       runHeadless(s).catch(() => {});
     }

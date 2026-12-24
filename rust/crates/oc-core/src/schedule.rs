@@ -476,6 +476,62 @@ fn save_run(s: &Schedule, text: &str, workspace: &str) {
     });
 }
 
+// ---- one run per minute ---------------------------------------------------
+
+/// The claim file's name: the id with anything but letters, digits, `-` and
+/// `_` turned into `_`, then the minute. lib/schedule.ts names it the same way.
+fn claim_name(id: &str, minute: i64) -> String {
+    let safe: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{safe}-{minute}")
+}
+
+/// Claim the run of `id` in the minute `at_ms` falls in. The file is created
+/// "fail if it exists", so of two runners only one gets it (#139). A filesystem
+/// error other than "exists" still runs the schedule: a broken claims folder
+/// must not stop schedules from running.
+pub fn claim_run(id: &str, at_ms: i64) -> bool {
+    let dir = data_dir().join("schedule-claims");
+    let minute = at_ms.div_euclid(60_000);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return true;
+    }
+    expire_claims(&dir, minute);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(claim_name(id, minute)))
+    {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::AlreadyExists,
+    }
+}
+
+/// Delete claims from more than a day before `minute`.
+fn expire_claims(dir: &std::path::Path, minute: i64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let old = name
+            .rsplit_once('-')
+            .and_then(|(_, m)| m.parse::<i64>().ok())
+            .is_some_and(|m| m < minute - 1440);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 // ---- scheduler ------------------------------------------------------------
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -499,7 +555,8 @@ pub fn tick() -> Vec<Schedule> {
     let mut list = list_schedules();
     let mut due_list = Vec::new();
     for s in list.iter_mut() {
-        if due(s, now) {
+        // Two runners (desktop app and web) can both see this minute due: the first claim wins.
+        if due(s, now) && claim_run(&s.id, now) {
             s.last_run = Some(now);
             due_list.push(s.clone());
         }
@@ -523,6 +580,44 @@ pub fn tick() -> Vec<Schedule> {
 mod tests {
     use super::*;
     use crate::test_support::env_lock;
+
+    /// Minute 30000000 since the epoch; both engines name its claim the same way.
+    const MINUTE: i64 = 30_000_000;
+
+    #[test]
+    fn two_runners_claim_once() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        let at = MINUTE * 60_000 + 5_000;
+        assert!(claim_run("sched-beef0001", at));
+        assert!(
+            !claim_run("sched-beef0001", at + 1_000),
+            "the second runner skips"
+        );
+        assert!(
+            claim_run("sched-beef0001", at + 60_000),
+            "the next minute is a new run"
+        );
+        let claims = dir.path().join("schedule-claims");
+        assert!(claims.join("sched-beef0001-30000000").exists());
+        // Ids are sanitized into file names.
+        assert!(claim_run("a b/c", at));
+        assert!(claims.join("a_b_c-30000000").exists());
+    }
+
+    #[test]
+    fn stale_claim_expires() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        let claims = dir.path().join("schedule-claims");
+        std::fs::create_dir_all(&claims).unwrap();
+        let old = claims.join(format!("sched-beef0001-{}", MINUTE - 1441));
+        std::fs::write(&old, "").unwrap();
+        assert!(claim_run("sched-beef0002", MINUTE * 60_000));
+        assert!(!old.exists(), "a claim from over a day ago is deleted");
+    }
 
     /// `new Date(2026, 10, 27, 9, 30)` — a Friday in local time.
     fn fri() -> i64 {
