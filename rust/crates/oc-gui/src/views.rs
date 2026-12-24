@@ -11,15 +11,27 @@ use egui_commonmark::CommonMarkViewer;
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_engine();
-        self.poll_bg();
-        self.drain_queue();
         self.handle_dropped(ui.ctx());
         self.render(ui);
-        if self.busy {
+        if self.running() > 0 {
             // Long tool runs emit nothing; keep the spinner alive.
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Runs even while the window is hidden in the tray, where chats must go
+    /// on and a close still has to be answered.
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.poll_engine();
+        self.poll_bg();
+        self.drain_queue();
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if let Some(question) = logic::quit_question(self.running()) {
+                if !crate::shell::setup_is_closing() && !crate::shell::confirm(frame, &question) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+            }
         }
     }
 
@@ -85,8 +97,8 @@ impl App {
                 ui.add_space(16.0);
                 if theme::primary_button(ui, "Try again").clicked() {
                     self.refresh_cfg();
-                    if self.msgs.is_empty() {
-                        self.chat_workspace = self.cfg.workspace.clone();
+                    if self.cur().msgs.is_empty() {
+                        self.cur_mut().workspace = self.cfg.workspace.clone();
                     }
                     if self.cfg_error.is_none() {
                         self.begin_setup();
@@ -111,7 +123,7 @@ impl App {
     fn chat_view(&mut self, ui: &mut egui::Ui) {
         let bg = pal(ui).bg;
         let frame = egui::Frame::NONE.fill(bg);
-        if self.msgs.is_empty() {
+        if self.cur().msgs.is_empty() {
             egui::CentralPanel::default().frame(frame).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
@@ -149,7 +161,7 @@ impl App {
             });
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             egui::ScrollArea::vertical()
-                .id_salt(&self.chat_id)
+                .id_salt(&self.cur().id)
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -160,7 +172,7 @@ impl App {
 
     fn conversation(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
-        let msgs = std::mem::take(&mut self.msgs);
+        let msgs = std::mem::take(&mut self.cur_mut().msgs);
         let last = msgs.len() - 1;
         let width = ui.available_width();
         let versions: Vec<u64> = msgs.iter().map(transcript::version).collect();
@@ -169,7 +181,7 @@ impl App {
         let known: Vec<Option<f32>> = msgs[..last]
             .iter()
             .zip(&versions)
-            .map(|(m, v)| self.heights.get(&m.id, *v, width))
+            .map(|(m, v)| self.cur_mut().heights.get(&m.id, *v, width))
             .collect();
         let top = ui.cursor().top();
         let clip = ui.clip_rect();
@@ -188,21 +200,27 @@ impl App {
             }
             let y = ui.cursor().top();
             // Ids that don't depend on which other messages were drawn.
-            let id = egui::Id::unique(("message", &self.chat_id, i));
+            let id = egui::Id::unique(("message", &self.cur().id, i));
             ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| match m.role {
                 Role::User => user_bubble(ui, m),
                 Role::Assistant => self.reply(ui, m, i == last),
             });
             ui.add_space(12.0);
-            self.heights.set(&m.id, versions[i], ui.cursor().top() - y);
+            self.cur_mut()
+                .heights
+                .set(&m.id, versions[i], ui.cursor().top() - y);
         }
-        self.msgs = msgs;
-        if self.pending.is_some() {
+        self.cur_mut().msgs = msgs;
+        if self.cur().pending.is_some() {
             self.approval_card(ui);
-        } else if self.busy {
+        } else if self.cur().busy {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(15.0).color(pal(ui).accent));
-                ui.weak("Working\u{2026}");
+                ui.weak(if self.cur().waiting {
+                    "Waiting for another chat to finish"
+                } else {
+                    "Working\u{2026}"
+                });
             });
         }
         ui.add_space(20.0);
@@ -214,7 +232,7 @@ impl App {
                 Block::Text(t) => {
                     ui.scope(|ui| {
                         reading_style(ui);
-                        let cache = self.md_caches.entry(m.id.clone()).or_default();
+                        let cache = self.cur_mut().md_caches.entry(m.id.clone()).or_default();
                         CommonMarkViewer::new().show(ui, cache, t);
                     });
                     ui.add_space(4.0);
@@ -228,7 +246,7 @@ impl App {
                 } => tool_card(ui, call_id, name, input, state, output),
             }
         }
-        if last && !self.busy {
+        if last && !self.cur().busy {
             let text: Vec<&str> = m
                 .blocks
                 .iter()
@@ -244,7 +262,7 @@ impl App {
     }
 
     fn approval_card(&mut self, ui: &mut egui::Ui) {
-        let Some(ask) = self.pending.take() else {
+        let Some(ask) = self.cur_mut().pending.take() else {
             return;
         };
         let p = pal(ui);
@@ -280,7 +298,7 @@ impl App {
             Some(d) => {
                 let _ = ask.reply.send(d);
             }
-            None => self.pending = Some(ask),
+            None => self.cur_mut().pending = Some(ask),
         }
     }
 }

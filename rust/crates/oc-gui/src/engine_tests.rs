@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// `OPENCLAUDE_DATA` is process-global: one engine test at a time.
-fn env_lock() -> MutexGuard<'static, ()> {
+pub fn env_lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }

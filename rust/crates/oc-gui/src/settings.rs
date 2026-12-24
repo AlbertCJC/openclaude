@@ -214,9 +214,9 @@ impl App {
         match saved {
             Ok(c) => {
                 self.cfg = c;
-                if self.msgs.is_empty() {
-                    self.chat_workspace = self.cfg.workspace.clone();
-                    self.folder_problem = self.missing_folder();
+                if self.cur().msgs.is_empty() {
+                    self.cur_mut().workspace = self.cfg.workspace.clone();
+                    self.cur_mut().folder_problem = self.missing_folder();
                 }
                 self.st.err = None;
                 if patch.contains_key("keys") {
@@ -1015,7 +1015,7 @@ impl App {
             });
         }
         if import {
-            let found = forms::import_claude_mcp(&self.chat_workspace);
+            let found = forms::import_claude_mcp(&self.cur().workspace);
             if found.is_empty() {
                 self.st.err = Some("Nothing to import.".into());
             } else {

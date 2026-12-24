@@ -8,7 +8,7 @@ use oc_core::context::{self, Entry};
 use oc_core::history::ChatSummary;
 use oc_core::provider::{Msg, ToolCall};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 /// #68: queued messages kept while a turn is busy; the oldest drops first.
 pub const QUEUE_CAP: usize = 5;
@@ -586,9 +586,37 @@ pub struct ChatGroup {
     pub rows: Vec<usize>,
 }
 
+/// Whether two paths name one folder; Windows ignores case and either slash.
+pub fn same_folder(a: &str, b: &str, windows: bool) -> bool {
+    let key = |p: &str| {
+        let p = p.trim_end_matches(['/', '\\']);
+        if windows {
+            p.replace('\\', "/").to_lowercase()
+        } else {
+            p.to_string()
+        }
+    };
+    !a.is_empty() && key(a) == key(b)
+}
+
+/// What to ask before closing with `running` replies under way.
+pub fn quit_question(running: usize) -> Option<String> {
+    match running {
+        0 => None,
+        1 => Some("1 chat is still working. Stop it and quit?".into()),
+        n => Some(format!("{n} chats are still working. Stop them and quit?")),
+    }
+}
+
 /// Newest-first chats under Pinned and date headings, filtered by the words in
-/// `query`. `midnight` is the start of today in local time.
-pub fn group_chats(chats: &[ChatSummary], query: &str, midnight: i64) -> Vec<ChatGroup> {
+/// `query`. `midnight` is the start of today in local time. The chats in `keep`
+/// wait for the user, so no search hides them.
+pub fn group_chats(
+    chats: &[ChatSummary],
+    query: &str,
+    midnight: i64,
+    keep: &BTreeSet<String>,
+) -> Vec<ChatGroup> {
     const DAY: i64 = 86_400_000;
     let query = query.to_lowercase();
     let mut groups = [
@@ -605,7 +633,7 @@ pub fn group_chats(chats: &[ChatSummary], query: &str, midnight: i64) -> Vec<Cha
     });
     for (i, c) in chats.iter().enumerate() {
         let title = c.title.as_deref().unwrap_or("Untitled").to_lowercase();
-        if !query.split_whitespace().all(|w| title.contains(w)) {
+        if !keep.contains(&c.id) && !query.split_whitespace().all(|w| title.contains(w)) {
             continue;
         }
         let at = c.updated.unwrap_or(0);
@@ -1146,7 +1174,7 @@ mod tests {
             chat("old", midnight - 40 * day, false),
         ];
         let shape = |q: &str| -> Vec<(&str, Vec<usize>)> {
-            group_chats(&chats, q, midnight)
+            group_chats(&chats, q, midnight, &BTreeSet::new())
                 .into_iter()
                 .map(|g| (g.label, g.rows))
                 .collect()
@@ -1163,6 +1191,35 @@ mod tests {
         );
         assert_eq!(shape(" TITLE old "), vec![("Older", vec![4])]);
         assert!(shape("nothing").is_empty());
+        // One that waits for an answer is shown whatever is searched for.
+        let keep = BTreeSet::from(["eve".to_string()]);
+        let rows: Vec<_> = group_chats(&chats, "nothing", midnight, &keep)
+            .into_iter()
+            .flat_map(|g| g.rows)
+            .collect();
+        assert_eq!(rows, [1]);
+    }
+
+    #[test]
+    fn same_folder_matrix() {
+        assert!(same_folder("/a/b", "/a/b/", false));
+        assert!(same_folder(r"C:\Work\App", "c:/work/app", true));
+        assert!(!same_folder("/a/B", "/a/b", false));
+        assert!(!same_folder("/a/b", "/a/bc", true));
+        assert!(!same_folder("", "", true), "no folder is shared by none");
+    }
+
+    #[test]
+    fn quit_question_counts_the_chats() {
+        assert_eq!(quit_question(0), None);
+        assert_eq!(
+            quit_question(1).as_deref(),
+            Some("1 chat is still working. Stop it and quit?")
+        );
+        assert_eq!(
+            quit_question(2).as_deref(),
+            Some("2 chats are still working. Stop them and quit?")
+        );
     }
 
     #[test]

@@ -156,9 +156,9 @@ impl App {
         );
         if step == SetupStep::Done {
             self.setup = None;
-            self.note = None;
-            self.chat_workspace = self.cfg.workspace.clone();
-            self.folder_problem = self.missing_folder();
+            self.cur_mut().note = None;
+            self.cur_mut().workspace = self.cfg.workspace.clone();
+            self.cur_mut().folder_problem = self.missing_folder();
             self.focus_composer = true;
             return false;
         }
@@ -196,7 +196,7 @@ impl App {
                     self.cfg.workspace
                 ));
             }
-            if let Some(n) = &self.note {
+            if let Some(n) = &self.cur().note {
                 ui.colored_label(pal(ui).warn, n);
             }
             if theme::primary_button(ui, "Choose folder\u{2026}").clicked() {
@@ -207,7 +207,7 @@ impl App {
         });
         if let (true, Some(s)) = (skip, &mut self.setup) {
             s.skipped_folder = true;
-            self.note = None;
+            self.cur_mut().note = None;
         }
     }
 
@@ -354,7 +354,7 @@ impl App {
             }
         });
         if !saved {
-            let why = self.note.take();
+            let why = self.cur_mut().note.take();
             if let Some(s) = &mut self.setup {
                 s.error = why;
             }

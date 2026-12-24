@@ -34,7 +34,7 @@ impl App {
     pub fn open_memory(&mut self) {
         self.view = View::Memory;
         self.mem.err = None;
-        match memory::list_memories(&self.chat_workspace, 50) {
+        match memory::list_memories(&self.cur().workspace, 50) {
             Ok(list) => self.mem.results = Some(list),
             Err(e) => {
                 self.mem.err = Some(format!("Memory error: {e}"));
@@ -119,7 +119,7 @@ impl App {
             self.sched.err = Some(e);
             return;
         }
-        match schedule::add_schedule(&cron, &prompt, &self.chat_workspace) {
+        match schedule::add_schedule(&cron, &prompt, &self.cur().workspace) {
             Ok(_) => {
                 schedule::ensure_scheduler();
                 self.sched.cron.clear();
@@ -274,7 +274,7 @@ impl App {
         }
         self.mem.busy = true;
         self.mem.err = None;
-        let ws = self.chat_workspace.clone();
+        let ws = self.cur().workspace.clone();
         let cfg = self.cfg.clone();
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {

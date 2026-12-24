@@ -2,6 +2,7 @@
 
 use crate::app::{App, View};
 use crate::logic;
+use crate::session::SessionStatus;
 use crate::theme::{self, pal, Icon};
 use eframe::egui::{self, pos2, vec2, Align, Color32, FontId, Id, Key, Layout, Popup, RichText};
 
@@ -103,7 +104,8 @@ impl App {
             }
         }
         let midnight = oc_core::schedule::local_midnight(crate::app::now_ms());
-        if midnight != self.grouped_at {
+        // A search never hides a chat that is waiting for an answer.
+        if midnight != self.grouped_at || self.needing_answer() != self.grouped_need {
             self.regroup();
         }
         if self.chats.is_empty() && !self.chat_loads.loaded {
@@ -209,7 +211,12 @@ impl App {
         }
 
         let title = c.title.as_deref().unwrap_or("Untitled");
-        let current = self.view == View::Chat && c.id == self.chat_id;
+        let current = self.view == View::Chat && c.id == self.active;
+        let session = self.sessions.get(&c.id);
+        let (status, status_text) = session.map_or((SessionStatus::Idle, ""), |s| {
+            let active = c.id == self.active;
+            (s.status(active), s.status_text(active))
+        });
         let size = vec2(ui.available_width(), 32.0);
         let (rect, row) = ui.allocate_exact_size(size, egui::Sense::click());
         if !ui.is_rect_visible(rect) {
@@ -225,14 +232,32 @@ impl App {
             egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Options for {title}"))
         });
         let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&menu));
-        let hot = row.hovered() || menu.hovered() || row.has_focus() || menu.has_focus() || open;
+        // At the right edge, or beside the menu button while that shows.
+        let mut mark = dots;
+        let state = (status != SessionStatus::Idle).then(|| {
+            let was_hot = ui.rect_contains_pointer(rect) || row.has_focus() || menu.has_focus();
+            if was_hot || open {
+                mark = dots.translate(vec2(-26.0, 0.0));
+            }
+            let state = ui.interact(mark, row.id.with("status"), egui::Sense::hover());
+            state.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, status_text));
+            state
+        });
+        let on_mark = state.as_ref().is_some_and(|s| s.hovered());
+        let hot = row.hovered()
+            || menu.hovered()
+            || on_mark
+            || row.has_focus()
+            || menu.has_focus()
+            || open;
         let fill = match (current, hot) {
             (true, _) => p.border,
             (_, true) => p.border.gamma_multiply(0.6),
             _ => Color32::TRANSPARENT,
         };
         ui.painter().rect_filled(rect, 8, fill);
-        let w = rect.width() - if hot { 44.0 } else { 18.0 };
+        let marked = if state.is_some() { 22.0 } else { 0.0 };
+        let w = rect.width() - if hot { 44.0 } else { 18.0 } - marked;
         let left = pos2(rect.left() + 9.0, rect.center().y);
         theme::paint_text(ui, left, w, title, FontId::proportional(14.0), p.text);
         if hot {
@@ -242,6 +267,22 @@ impl App {
                 p.muted
             };
             theme::paint_icon(ui.painter(), dots.center(), Icon::Dots, color);
+        }
+        match status {
+            SessionStatus::Idle => {}
+            SessionStatus::Working => {
+                let area = egui::Rect::from_center_size(mark.center(), vec2(12.0, 12.0));
+                egui::Spinner::new().color(p.accent).paint_at(ui, area);
+            }
+            SessionStatus::NeedsYou => {
+                ui.painter().circle_filled(mark.center(), 4.5, p.accent);
+            }
+            SessionStatus::Finished => {
+                ui.painter().circle_filled(mark.center(), 3.5, p.muted);
+            }
+        }
+        if let Some(state) = state {
+            state.on_hover_text(status_text);
         }
 
         let mut act = None;
@@ -262,7 +303,7 @@ impl App {
         if act.is_none() && row.clicked() {
             act = Some(Act::Open(id()));
         }
-        if !open {
+        if !open && !on_mark {
             let folder = logic::folder_name(c.workspace.as_deref().unwrap_or(""));
             let when = logic::rel_time(c.updated);
             row.on_hover_text(if folder.is_empty() {

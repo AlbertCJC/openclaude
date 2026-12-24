@@ -60,6 +60,39 @@ pub fn stop_tray() {
 #[cfg(not(windows))]
 pub fn stop_tray() {}
 
+/// Whether Setup is closing the app. It waits only ten seconds, and has
+/// already said that a reply stops, so nothing may be asked then.
+#[cfg(windows)]
+pub fn setup_is_closing() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    // Held by `rust/installer/openclaude.nsi` while it closes the app.
+    let name: Vec<u16> = "OpenClaudeClosing\0".encode_utf16().collect();
+    let mutex = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+    if mutex.is_null() {
+        return false;
+    }
+    unsafe { CloseHandle(mutex) };
+    true
+}
+
+#[cfg(not(windows))]
+pub fn setup_is_closing() -> bool {
+    false
+}
+
+/// A native yes-or-no question over the window.
+pub fn confirm(window: &eframe::Frame, question: &str) -> bool {
+    rfd::MessageDialog::new()
+        .set_parent(window)
+        .set_title("OpenClaude")
+        .set_description(question)
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        == rfd::MessageDialogResult::Yes
+}
+
 // ------------------------------------------------------------------ tray
 
 #[cfg(windows)]
