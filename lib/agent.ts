@@ -3,13 +3,15 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { z } from 'zod';
 import { bashAutoAllowed, setWorkspace, unsafeWorkspace, tools as baseTools, touchesProtected, WRITE_TOOLS } from './tools';
 import { resolveModel, type Config } from './config';
-import { buildSystem } from './systemPrompt';
+import { buildSystem, DOC_CUT, PROMPT_SIZES } from './systemPrompt';
 import { getMcp } from './mcp';
 import { listSkills, loadSkill } from './skills';
 import { listAgents, type AgentDef } from './agents';
 import { CC_NAMES, loadHooks, runHooks } from './hooks';
 import { pluginLayers } from './plugins';
 import { addSchedule, deleteSchedule, listSchedules } from './schedule';
+import { chatWindow, firstNotice, readOutput } from './context';
+import { loadChat } from './history';
 import { addMemory, embedderFor, KINDS, recall, searchMemory } from './memory';
 
 // Multi-key fallback like free-claude-code: try key 1, then key 2… on auth/rate-limit errors.
@@ -152,6 +154,11 @@ export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?
       inputSchema: z.object({ query: z.string() }),
       execute: async ({ query }) => (await searchMemory(query, { workspace: c.workspace, embed: await embed(), k: 10 })).map(m => `#${m.id} [${m.kind}] ${m.text}`).join('\n') || 'No matching memories.',
     }),
+    read_output: tool({
+      description: 'Read the full version of a text that was trimmed to save context. The id is in the trim note; long texts come in sections, so use offset to read on.',
+      inputSchema: z.object({ id: z.string(), offset: z.number().int().min(0).optional() }),
+      execute: async ({ id, offset }) => readOutput(id, offset),
+    }),
     schedule_create: tool({
       description: 'Schedule a prompt to run automatically on a 5-field cron (local time). Runs only while OpenClaude is open; each run saves a new chat.',
       inputSchema: z.object({ cron: z.string(), prompt: z.string() }),
@@ -199,20 +206,31 @@ export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?
   };
 
   const promptHook = userPrompt ? await runHooks(hooks, 'UserPromptSubmit', { prompt: userPrompt }, c.workspace) : { blocked: null, context: '' };
-  let system = await buildSystem(c);
+  let always = '';
   // ponytail: always-on skills capped at 4 KB total so small free models keep room; make one lazy if it grows.
   let budget = 4000;
-  for (const s of skills.filter(x => x.always && x.model)) {
+  // idea-first waits for the user's yes, which a scheduled run never gets.
+  for (const s of skills.filter(x => x.always && x.model && !(opts.headless && x.name === 'idea-first'))) {
     const { text } = await loadSkill(c, s.name).catch(() => ({ text: '' }));
-    if (text && text.length <= budget) { system += `\n\n# Default skill: ${s.name}\n${text}`; budget -= text.length; }
+    if (text && text.length <= budget) { always += `\n\n# Default skill: ${s.name}\n${text}`; budget -= text.length; }
   }
   const listed = skills.filter(s => s.model && !s.always);
-  if (listed.length) system += `\n\n# Skills\nWhen a task matches one of these, call the skill tool with its name (and args) before acting:\n${listed.map(s => `- ${s.name}: ${s.description}`).join('\n')}`;
+  const skillList = (n: number) => (listed.length ? `\n\n# Skills\nWhen a task matches one of these, call the skill tool with its name (and args) before acting:\n${listed
+    .map(s => `- ${s.name}${n ? `: ${s.description.length > n ? `${s.description.slice(0, n)}…` : s.description}` : ''}`).join('\n')}` : '');
+  // Compaction can't shrink any of this, so it gets a quarter of the window: window / 4 tokens is about `window` chars.
+  const window = chatWindow(c, opts.chatId ? await loadChat(opts.chatId).catch(() => null) : null);
+  let system = '';
+  for (const [desc, docs] of PROMPT_SIZES) {
+    system = await buildSystem(c, docs) + always + skillList(desc);
+    if (system.length <= window) break;
+  }
+  const notice = userPrompt && system.includes(DOC_CUT)
+    ? firstNotice(opts.chatId, `This model's context window is small (${window.toLocaleString('en-US')} tokens), so your CLAUDE.md or memory files were shortened to fit. A model with a larger window gets them in full.`) : undefined;
   const hookCtx = [sessionCtx, promptHook.context].filter(Boolean).join('\n');
   if (hookCtx) system += `\n\n# Hook context\n${hookCtx}`;
 
   const memories = c.memory === false ? '' : await recall(userPrompt, { workspace: c.workspace, embed: await embed() }).catch(() => '');
   if (memories) system += `\n\n# Relevant memories (from earlier chats; may be outdated)\n${memories}`;
 
-  return { model, providerOptions, tools: all, toolApproval, system, memories, blocked: promptHook.blocked, mcpStatus: mcp.status, hooks };
+  return { model, providerOptions, tools: all, toolApproval, system, notice, memories, blocked: promptHook.blocked, mcpStatus: mcp.status, hooks };
 }

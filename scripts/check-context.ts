@@ -18,6 +18,7 @@ const sse = (chunks: object[]) => chunks.map(c => `data: ${JSON.stringify({ id: 
 const turns: { messages: { role: string; content: unknown }[] }[] = [];
 const sumBodies: string[] = []; // non-streaming requests: the summarizer, memory reconcile
 let summaries = 0, overflowLeft = 0; // streaming calls left that the model rejects as too long
+let play: ((n: number) => [string, object] | null) | null = null, played = 0; // tool call for the n-th streaming request; null = plain text
 const model = http.createServer((req, res) => {
   let body = '';
   req.on('data', d => (body += d));
@@ -41,6 +42,9 @@ const model = http.createServer((req, res) => {
     }
     turns.push(b);
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    const call = play?.(++played);
+    if (call) return res.end(sse([{ choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: `call_${played}`, type: 'function', function: { name: call[0], arguments: JSON.stringify(call[1]) } }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }]));
     res.end(sse([{ choices: [{ index: 0, delta: { role: 'assistant', content: 'done' }, finish_reason: null }] },
       { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 9000, completion_tokens: 5, total_tokens: 9005 } }]));
   });
@@ -72,6 +76,42 @@ async function units() {
   assert.strictEqual(c.trimStep(100000)({ messages: big }), undefined);
   const trimmed = c.trimStep(5000)({ messages: big })!.messages[0].content[0] as { output: { value: string } };
   assert(trimmed.output.value.length < 1700, 'prepareStep did not clip');
+  // read_output: the trim note's id gives back the original, in sections, and trimming a trimmed text again keeps that id.
+  const idOf = (s: string) => /read_output id=([0-9a-f]{16})\]$/.exec(s)![1];
+  const orig = Array.from({ length: 9000 }, (_, i) => i % 10).join('');
+  const long = (t: string): ModelMessage[] => [{ role: 'tool', content: [{ type: 'tool-result', toolCallId: 'a', toolName: 'bash', output: { type: 'text', value: t } }] }, ...big.slice(1)];
+  const once = (c.trimStep(100)({ messages: long(orig) })!.messages[0].content[0] as typeof trimmed).output.value;
+  const twice = (c.trimStep(100)({ messages: long(once) })!.messages[0].content[0] as typeof trimmed).output.value;
+  assert.strictEqual(twice, once, 'a trimmed text was trimmed again');
+  assert(c.readOutput(idOf(once)).startsWith(`${orig.slice(0, 6000)}\n…[chars 0-6000 of 9000; use offset 6000`));
+  assert.strictEqual(c.readOutput(idOf(once), 6000), orig.slice(6000));
+  assert(/Nothing at offset/.test(c.readOutput(idOf(once), 9000)) && /No saved output/.test(c.readOutput('nope')));
+  assert.strictEqual(c.readOutput(idOf(s1.output)), 'o'.repeat(5000), 'an earlier turn is readable too');
+
+  // Long tool inputs go only when shortening outputs was not enough.
+  const wrote: ModelMessage[] = [{ role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'w', toolName: 'write_file', input: { path: 'a.txt', content: orig } }] }, ...big.slice(1)];
+  const slim = (c.trimStep(100)({ messages: wrote })!.messages[0].content[0] as unknown as { input: { path: string; content: string } }).input;
+  assert(slim.path === 'a.txt' && slim.content.length < 1700 && c.readOutput(idOf(slim.content), 6000) === orig.slice(6000));
+
+  // Rounds: 20 steps, more only while tasks are open and the last round completed one, 100 at most.
+  const todo = (...done: boolean[]) => done.map((d, i) => ({ content: `t${i}`, status: d ? 'completed' : 'pending' }));
+  const steps = (n: number, at: Record<number, unknown>) => ({ steps: Array.from({ length: n }, (_, i) => ({ toolCalls: [at[i + 1] ? { toolName: 'todo_write', input: { todos: at[i + 1] } } : { toolName: 'grep' }] })) });
+  const stop = c.roundsDone();
+  assert.strictEqual(stop(steps(19, {})), false);
+  assert.strictEqual(stop(steps(20, {})), true, 'no task list');
+  assert.strictEqual(stop(steps(20, { 5: todo(false, false) })), true, 'nothing completed');
+  assert.strictEqual(stop(steps(20, { 5: todo(true, false) })), false);
+  assert.strictEqual(stop(steps(20, { 5: todo(true, true) })), true, 'nothing left to do');
+  assert.strictEqual(stop(steps(20, { 5: 'junk' })), true);
+  assert.strictEqual(stop(steps(40, { 5: todo(true, false), 30: todo(true, false) })), true, 'repeating the list is not progress');
+  assert.strictEqual(stop(steps(100, { 5: todo(true, false, false), 90: todo(true, true, false) })), true, 'the hard limit');
+  assert.strictEqual(c.roundsDone(todo(true, false))(steps(20, { 5: todo(true, false) })), true, 'completed before this request');
+
+  // The page resumes a finished step only when the user answered something in it.
+  const { lastStepAsksUser } = await import('../lib/messages');
+  const parts = (...types: string[]) => ({ messages: [{ parts: types.map(type => ({ type })) }] });
+  assert(lastStepAsksUser(parts('step-start', 'tool-grep', 'step-start', 'tool-ask_user')) && lastStepAsksUser(parts('tool-exit_plan_mode')));
+  assert(!lastStepAsksUser(parts('step-start', 'tool-ask_user', 'step-start', 'tool-grep')) && !lastStepAsksUser({ messages: [] }));
   console.log('context units ok');
 }
 
@@ -101,8 +141,8 @@ async function main() {
   assert(listed.some((c: { id: string }) => c.id === 'persist1'), 'sidebar list includes the saved chat');
   const back = await (await getChats(new Request('http://127.0.0.1/api/chats?id=persist1'))).json();
   assert.strictEqual(back.title, 'Persisted', 'reload after restart reads the same file');
-  const chat = async (chatId: string, messages: UIMessage[]) => {
-    const r = await POST(new Request('http://127.0.0.1/api/chat', { method: 'POST', body: JSON.stringify({ chatId, messages }) }));
+  const chat = async (chatId: string, messages: UIMessage[], signal?: AbortSignal) => {
+    const r = await POST(new Request('http://127.0.0.1/api/chat', { method: 'POST', signal, body: JSON.stringify({ chatId, messages }) }));
     return (await r.text()).split('\n').filter(l => l.startsWith('data: {')).map(l => JSON.parse(l.slice(6)));
   };
 
@@ -154,6 +194,60 @@ async function main() {
   const ev3 = await chat('ctx3', short);
   const bad = ev3.find(e => e.type === 'error');
   assert(bad && /\/compact/.test(bad.errorText) && !/maximum context length/i.test(bad.errorText), JSON.stringify(ev3).slice(0, 400));
+
+  // 6. Open tasks from the summarized part reach the model word for word.
+  const planned = history(30, 3000);
+  (planned[1].parts as unknown[]).push({ type: 'tool-todo_write', toolCallId: 'td', state: 'output-available', output: 'ok',
+    input: { todos: [{ content: 'Ship the quokka page', status: 'in_progress' }, { content: 'Old step', status: 'completed' }] } });
+  await chat('ctx4', [...planned, text('u30', 'user', 'go on')]);
+  const pinned = String(turns.at(-1)!.messages[0].content);
+  assert(pinned.includes('- [in_progress] Ship the quokka page') && !pinned.includes('Old step'), 'open tasks lost in the summary');
+
+  // 7. A turn runs on past 20 steps while it completes tasks, and says so when a limit ends it.
+  const turn = async (id: string, script: typeof play, signal?: AbortSignal) => {
+    play = script; played = 0;
+    const out = await chat(id, [text('u0', 'user', 'go')], signal);
+    play = null;
+    return { calls: played, said: out.filter(e => e.type === 'text-delta').map(e => e.delta).join(''), errors: out.filter(e => e.type === 'error') };
+  };
+  const list = (done: number) => ['todo_write', { todos: Array.from({ length: 9 }, (_, i) => ({ content: `t${i}`, status: i < done ? 'completed' : 'pending' })) }] as [string, object];
+  const look = ['list_files', {}] as [string, object];
+  const finished = await turn('r1', n => (n > 45 ? null : n % 20 === 10 ? list(Math.ceil(n / 20)) : look));
+  assert(finished.calls === 46 && finished.said === 'done' && !finished.errors.length, `${JSON.stringify(finished)}`);
+  const stuck = await turn('r2', n => (n === 1 ? list(0) : look));
+  assert(stuck.calls === 20 && /Stopped after 20 steps/.test(stuck.said), JSON.stringify(stuck));
+  const endless = await turn('r3', n => (n % 20 === 10 ? list(Math.ceil(n / 20)) : look));
+  assert(endless.calls === 100 && /Stopped after 100 steps/.test(endless.said), JSON.stringify(endless));
+
+  // 8. Stop in the browser ends the steps still to come.
+  const ac = new AbortController();
+  await turn('r4', n => { if (n === 3) ac.abort(); return n % 20 === 10 ? list(Math.ceil(n / 20)) : look; }, ac.signal).catch(() => {});
+  const after = played;
+  await new Promise(r => setTimeout(r, 500));
+  assert(after <= 4 && played === after, `${played} model calls after Stop`);
+
+  // 9. The fixed prompt is sized to the window: a small one gets short files and bare skill names, and the chat is told once.
+  const { prepareAgent } = await import('../lib/agent');
+  const { loadConfig } = await import('../lib/config');
+  const { fitContext } = await import('../lib/context');
+  fs.writeFileSync(path.join(ws, 'CLAUDE.md'), 'R'.repeat(15000));
+  const cfg = await loadConfig();
+  const wide = await prepareAgent({ ...cfg, contextWindow: 400000 }, 'hi', { chatId: 'cap' });
+  assert(wide.system.includes('R'.repeat(15000)) && /^- pdf: .{130}/m.test(wide.system) && !wide.notice, 'a large window gets everything');
+  const tiny = await prepareAgent({ ...cfg, contextWindow: 4000 }, 'hi', { chatId: 'cap' });
+  assert(!tiny.system.includes('R'.repeat(1001)) && tiny.system.includes('read_file CLAUDE.md has the rest') && /^- pdf$/m.test(tiny.system), 'a small window gets the short prompt');
+  assert(tiny.system.includes('# Default skill: working-rules') && tiny.system.includes('# Instruction boundary'), 'rules are never cut');
+  assert(/4,000 tokens/.test(tiny.notice ?? '') && !(await prepareAgent({ ...cfg, contextWindow: 4000 }, 'hi', { chatId: 'cap' })).notice, 'told once');
+
+  // 10. Compaction runs on the room messages have, not on what it can't shrink.
+  const fit = (systemTokens: number, size: number) => fitContext({ chatId: `fit${systemTokens}`, messages: history(6, size), cfg: { ...cfg, contextWindow: 8000, memory: false }, model: tiny.model, system: 's'.repeat(systemTokens * 4) });
+  const before = summaries;
+  assert(/7,000 of this model's 8,000/.test((await fit(7000, 10)).stats.notice ?? ''), 'little room is reported');
+  assert.strictEqual((await fit(8000, 1000)).stats.compactedNow, 0, 'no room: summarizing cannot help');
+  assert.strictEqual(summaries, before);
+  const roomy = await fit(1000, 2500);
+  assert(roomy.stats.compactedNow > 0 && !roomy.stats.notice, 'the 75% rule still holds');
+  assert((await fit(6500, 400)).stats.compactedNow > 0, 'more than half of a small room used');
 
   model.close();
   console.log('context ok');

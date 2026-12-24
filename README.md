@@ -34,6 +34,8 @@ Optional: type `/init` to have it write a `CLAUDE.md` describing the project.
 - Type `/` to see all commands, such as `/model`, `/clear`, `/resume`, `/compact`, `/schedule`, `/trust` and `/help`.
 - Send while it's working: messages queue (up to 5) and go out one at a time as replies finish. Press `↑` on the first line of the box (or `↓` on the last) to walk back through what you sent.
 - The counter next to the send button shows how full the context window is; click it for a breakdown by part. Older messages are summarized automatically at 75%, and `/compact` summarizes them on demand. The size comes from the provider's model list; when it reports none, set it in Settings → Model. If a model still says a chat is too long, only that chat gets a smaller window.
+- Instructions the model always gets (its rules, your `CLAUDE.md` files, memory file and skill list) are kept to about a quarter of the window. On small models skill descriptions are shortened first, then those files, and the chat tells you when files were cut.
+- Long jobs keep going on their own: a reply gets 20 steps, then 20 more as long as its task list has open items and it completed at least one in the last round, up to 100. Approvals and questions still wait for you, and Stop ends it. When a limit ends a reply it says so; send "continue" to go on. Scheduled and command-line runs stop at 20.
 - HTML pages it builds open in the **Artifacts** panel with Preview, Code, Copy and Download.
 
 Your settings, keys and chats are stored in `%USERPROFILE%\.openclaude` (override with `OPENCLAUDE_DATA`). The web, `npx`, dev and native desktop apps all use this folder. If `%USERPROFILE%\.openclaude` does not exist yet, legacy Tauri 0.3.0 data in `%APPDATA%\OpenClaude` is copied there once (config/keys, chats, memory, schedules, plugins and skills); existing data is never overwritten.
@@ -56,12 +58,12 @@ The Windows app installed above is written in Rust - a native UI (`rust/` worksp
 
 ## Tools
 
-The model has 23 built-in tools, plus whatever the MCP servers add:
+The model has 24 built-in tools, plus whatever the MCP servers add:
 
 - **Files**: `list_files`, `read_file`, `grep`, `write_file`, `edit_file`, `notebook_edit` (Jupyter cells).
 - **Shell**: `bash` (foreground or background job), `bash_output`, `kill_job`, `diagnostics` (runs the project's type checker or linter).
 - **Web**: `web_fetch`, `web_search`.
-- **Agent**: `task` (read-only research subagent), `skill` (load a skill), `todo_write`, `ask_user`, `exit_plan_mode`.
+- **Agent**: `task` (read-only research subagent), `skill` (load a skill), `todo_write`, `ask_user`, `exit_plan_mode`, `read_output` (reopen a text that was shortened to save context).
 - **Long-term memory**: `memory_save`, `memory_search`.
 - **Schedules**: `schedule_create`, `schedule_list`, `schedule_delete`.
 - **Output**: `create_artifact` (an HTML/SVG page in the Artifacts panel).
@@ -121,6 +123,8 @@ Hooks from a workspace's `.claude/settings.json` run only in **trusted workspace
 
 ## Skills and plugins
 
+- **Idea first:** in a chat, OpenClaude looks at your files, weighs a few approaches, presents its idea and waits for your yes before it builds or changes anything, even in Auto. Questions, small changes you spell out, and "just do it" skip this, and so do scheduled and command-line runs, where no one can answer. It is an instruction to the model (`skills/idea-first`), not a lock; use Plan mode to block edits. To turn it off, create `~/.claude/skills/idea-first/SKILL.md` with `disable-model-invocation: true` in its frontmatter, or put your own version there.
+- **Working rules:** every prompt also includes `skills/working-rules`, short rules on judgment, safety and honest reporting. Like idea first, they are instructions to the model, not a lock, and you can turn them off or replace them the same way.
 - **Skills** are folders with a `SKILL.md` (same format as Claude Code). OpenClaude ships a few default ones (PDF, Word, Excel, PowerPoint, frontend design, web-app testing, MCP builder, skill creator from [anthropics/skills](https://github.com/anthropics/skills), plus `/init` and `/review`). It loads skills from four places: bundled with the app, installed plugins, `<workspace>/.claude/skills/` and `~/.claude/skills/`, plus `.claude/commands/*.md` markdown commands in both the project and your home folder — same name overrides the earlier one. Type `/` to run one. Shell injections (`!cmd`) inside a project skill run only in trusted workspaces (see `/trust` under Hooks).
 - **Plugins** bundle skills, commands, hooks and MCP servers. Open **Settings → Plugins** to browse Anthropic's marketplaces (`anthropic-agent-skills`, `claude-plugins-official`), add another marketplace (`owner/repo`), or install a local plugin folder. Plugins install disabled; enabling one shows the commands its hooks and MCP servers will run. Subagents, LSP servers and channels aren't supported yet and are listed as ignored.
 

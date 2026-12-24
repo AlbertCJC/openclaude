@@ -49,6 +49,9 @@ CI (`.github/workflows/ci.yml`) runs typecheck, lint, test and build on `windows
 - **Window sizes.** A chat is sized by `chat_window` (`oc-core::context`) / `chatWindow` (`lib/context.ts`): Settings override, global default, the provider's report saved in `model-windows.json`, built-in table, 32k, and never more than the chat's own `windowCaps`. An overflow writes `windowCaps` in that chat; it never touches the user's settings.
 - **Several chats at once (desktop).** `engine.rs` runs up to `MAX_RUNNING` chats, one turn each; events carry their chat id and turn, and anything from an older turn is dropped. State of one chat goes in `Session`, not `App`. Blocking work goes through `jail::blocking`, which keeps the chat's folder and doesn't stall the others.
 - **An approval is for the file as shown.** `agent.rs` refuses a write when the file changed on disk while its approval was open.
+- **The fixed prompt fits the window.** `prepareAgent` / `prepare` step down `PROMPT_SIZES` until the system prompt is about a quarter of the chat's window; compaction can't shrink it, so `fitContext` compacts on the room that is left. Anything new that is always in the prompt goes inside that loop.
+- **Turns run in bounded rounds.** `roundsDone` (`lib/context.ts`) / `Rounds` (`oc-core::agent`): 20 steps a round, another only while tasks are open and the last round completed one, 5 rounds at most. The page must not resubmit a finished step unless the user answered something in it (`lastStepAsksUser`), or the limit is gone.
+- **Shortened text stays reachable.** Whatever cuts a tool text the model sees goes through `stash` (`context.ts` / `context.rs`), which leaves an id for the `read_output` tool.
 - **Tools never run twice.** Once a turn has run a tool it is not restarted; a mid-turn context overflow retries only the failed step with clipped tool output.
 
 ## Source of truth

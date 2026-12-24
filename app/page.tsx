@@ -18,7 +18,7 @@ import { ContextMeter } from './ContextMeter';
 import type { CtxStats } from '@/lib/context';
 import type { ModelGroup } from './api/models/route';
 import { COMMANDS, parseCommand, type Command } from '@/lib/commands';
-import { normalizeMessages, stripApprovalResponses } from '@/lib/messages';
+import { lastStepAsksUser, normalizeMessages, stripApprovalResponses } from '@/lib/messages';
 
 declare global { interface Window { desktop?: { pickFolder: () => Promise<string | null>; confirmConfig: (p: Partial<Cfg>) => Promise<Cfg | null>; enablePlugin?: (id: string) => Promise<boolean> } } }
 // Changing these needs the desktop app's native confirm (see rust/crates/oc-gui/src/settings.rs); keep in sync with lib/config.ts PROTECTED.
@@ -154,7 +154,7 @@ export default function Page() {
   const transport = useMemo(() => new DefaultChatTransport({ api: '/api/chat', body: () => ({ chatId: chatIdRef.current }) }), []);
   const { messages, setMessages, sendMessage, addToolApprovalResponse, addToolOutput, status, stop, error } = useChat({
     transport,
-    sendAutomaticallyWhen: o => lastAssistantMessageIsCompleteWithApprovalResponses(o) || lastAssistantMessageIsCompleteWithToolCalls(o),
+    sendAutomaticallyWhen: o => lastAssistantMessageIsCompleteWithApprovalResponses(o) || (lastStepAsksUser(o) && lastAssistantMessageIsCompleteWithToolCalls(o)),
   });
   const [input, setInput] = useState('');
   const [note, setNote] = useState('');
@@ -214,7 +214,11 @@ export default function Page() {
   }, [messages]);
   const [ctxOverride, setCtxOverride] = useState<CtxStats | null>(null);
   useEffect(() => { setCtxOverride(null); }, [ctxFromChat, chatId]);
-  useEffect(() => { if (busy && ctxFromChat?.compactedNow && !ctxFromChat.real) setNote(`Context compacted: ${ctxFromChat.compactedNow} older messages summarized.`); }, [busy, ctxFromChat]);
+  useEffect(() => {
+    if (!busy || !ctxFromChat || ctxFromChat.real) return;
+    const said = [ctxFromChat.compactedNow ? `Context compacted: ${ctxFromChat.compactedNow} older messages summarized.` : '', ctxFromChat.notice].filter(Boolean).join('\n');
+    if (said) setNote(said);
+  }, [busy, ctxFromChat]);
   const ctx = ctxOverride ?? ctxFromChat;
   const compactNow = async () => {
     setPop(null);

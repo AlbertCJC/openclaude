@@ -1,12 +1,12 @@
 import { randomBytes } from 'crypto';
-import { createUIMessageStream, createUIMessageStreamResponse, isStepCount, streamText, toUIMessageStream, type LanguageModelUsage, type UIMessage, type UIMessageChunk } from 'ai';
+import { createUIMessageStream, createUIMessageStreamResponse, streamText, toUIMessageStream, type LanguageModelUsage, type UIMessage, type UIMessageChunk } from 'ai';
 import { verifyToolApprovalSignature } from 'ai/internal';
 import { loadConfig } from '@/lib/config';
 import { prepareAgent } from '@/lib/agent';
 import { runWithWorkspace } from '@/lib/tools';
 import { addUsage, loadChat } from '@/lib/history';
 import { normalizeMessages } from '@/lib/messages';
-import { fitContext, learnOverhead, OVERFLOW, shrinkWindow, trimStep, type CtxStats } from '@/lib/context';
+import { fitContext, latestTodos, learnOverhead, OVERFLOW, roundsDone, shrinkWindow, stoppedNote, trimStep, type CtxStats } from '@/lib/context';
 import { runHooks, type Hooks } from '@/lib/hooks';
 
 export const maxDuration = 300;
@@ -71,9 +71,12 @@ export async function POST(req: Request) {
   try { a = await prepareAgent(c, prompt, { skill, chatId: id }); } catch (e) { return new Response((e as Error).message, { status: 400 }); }
   if (a.blocked) return new Response(`Blocked by UserPromptSubmit hook: ${a.blocked}`, { status: 400 });
 
+  let stoppedAt = 0; // steps taken when the step limit, not the model, ended the turn
+  const outOfRounds = roundsDone(latestTodos(messages));
   const run = async (force: boolean) => {
     const systemWithSkill = skillText ? `${a.system}\n\n# Skill: ${skill ?? 'skill'}\n${skillText}` : a.system;
     const ctx = await fitContext({ chatId: id, messages, cfg: c, model: a.model, system: systemWithSkill, memories: a.memories, toolCount: Object.keys(a.tools).length, force });
+    ctx.stats.notice = [a.notice, ctx.stats.notice].filter(Boolean).join('\n') || undefined;
     const overhead = ctx.stats.parts.toolDefs;
     let lastStep: LanguageModelUsage | undefined;
     const result = streamText({
@@ -81,7 +84,8 @@ export async function POST(req: Request) {
       system: ctx.summary ? `${systemWithSkill}\n\n# Earlier conversation (summary; older messages were compacted)\n${ctx.summary}` : systemWithSkill,
       messages: ctx.messages,
       tools: a.tools,
-      stopWhen: isStepCount(20),
+      stopWhen: o => { const stop = outOfRounds(o); if (stop) stoppedAt = o.steps.length; return stop; },
+      abortSignal: req.signal, // Stop in the browser must end the steps still to come
       prepareStep: trimStep(ctx.stats.window, overhead + ctx.stats.parts.system + ctx.stats.parts.summary),
       toolApproval: a.toolApproval,
       experimental_toolApprovalSecret: APPROVAL_SECRET,
@@ -110,7 +114,14 @@ export async function POST(req: Request) {
   // chat's workspace via AsyncLocalStorage, so parallel chats in different folders can't clobber each other.
   const stream = createUIMessageStream({ onError: errText, execute: ({ writer }) => runWithWorkspace(c.workspace, async () => {
     // The retry check above needs the raw provider text; the user-facing copy is rewritten only as it leaves.
-    const emit = (v: UIMessageChunk) => writer.write(v.type === 'error' && OVERFLOW.test(v.errorText) ? { ...v, errorText: OVERFLOW_MSG } : v);
+    const emit = (v: UIMessageChunk) => {
+      if (v.type === 'finish' && stoppedAt) {
+        writer.write({ type: 'text-start', id: 'step-limit' });
+        writer.write({ type: 'text-delta', id: 'step-limit', delta: stoppedNote(stoppedAt) });
+        writer.write({ type: 'text-end', id: 'step-limit' });
+      }
+      writer.write(v.type === 'error' && OVERFLOW.test(v.errorText) ? { ...v, errorText: OVERFLOW_MSG } : v);
+    };
     for (let attempt = 0; attempt < 2; attempt++) {
       const reader = (await run(attempt > 0)).getReader();
       const held: UIMessageChunk[] = [];

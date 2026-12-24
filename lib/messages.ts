@@ -7,6 +7,13 @@ type Msg = { role?: string; parts?: Part[]; [k: string]: unknown };
 const isToolPart = (p: Part) => typeof p.type === 'string' && p.type.startsWith('tool-');
 const isApprovalResponded = (p: Part) => p.state === 'approval-responded';
 
+/** The last step asked the user something, so their answer resumes the turn. A finished step without a question ended at the
+ *  server's step limit; sending that back would run it on without one. */
+export const lastStepAsksUser = ({ messages }: { messages: { parts: { type: string }[] }[] }) => {
+  const parts = messages.at(-1)?.parts ?? [];
+  return parts.slice(parts.findLastIndex(p => p.type === 'step-start') + 1).some(p => p.type === 'tool-ask_user' || p.type === 'tool-exit_plan_mode');
+};
+
 /** Tool parts compare by call identity/input; state and output are ignored so an old approval part
  *  still counts as a prefix of the resumed part that replaced it. */
 const partKey = (p: Part) => isToolPart(p)
