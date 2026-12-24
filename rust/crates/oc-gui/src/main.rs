@@ -1,6 +1,6 @@
 //! OpenClaude native desktop (egui) — chat app plus the P4b settings and
 //! schedules/memory panels. Engine in `oc-core`, bridge in `engine.rs`,
-//! state in `app.rs`, look in `theme.rs`, screens in `views.rs`, `sidebar.rs`
+//! state in `app.rs` and per chat in `session.rs`, look in `theme.rs`, screens in `views.rs`, `sidebar.rs`
 //! and `composer.rs`, settings forms in
 //! `settings.rs` (validated by the pure `forms.rs`), panels in `panels.rs`,
 //! headless-tested rules in `logic.rs`, native shell (tray, single-instance,

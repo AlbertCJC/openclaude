@@ -11,15 +11,27 @@ use egui_commonmark::CommonMarkViewer;
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_engine();
-        self.poll_bg();
-        self.drain_queue();
         self.handle_dropped(ui.ctx());
         self.render(ui);
-        if self.cur().busy {
+        if self.running() > 0 {
             // Long tool runs emit nothing; keep the spinner alive.
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Runs even while the window is hidden in the tray, where chats must go
+    /// on and a close still has to be answered.
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.poll_engine();
+        self.poll_bg();
+        self.drain_queue();
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if let Some(question) = logic::quit_question(self.running()) {
+                if !crate::shell::setup_is_closing() && !crate::shell::confirm(frame, &question) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+            }
         }
     }
 
@@ -204,7 +216,11 @@ impl App {
         } else if self.cur().busy {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(15.0).color(pal(ui).accent));
-                ui.weak("Working\u{2026}");
+                ui.weak(if self.cur().waiting {
+                    "Waiting for another chat to finish"
+                } else {
+                    "Working\u{2026}"
+                });
             });
         }
         ui.add_space(20.0);

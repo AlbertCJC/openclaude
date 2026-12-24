@@ -44,6 +44,9 @@ impl App {
         }
         self.queued(ui);
         self.slash_menu_ui(ui);
+        if self.folder_shared() {
+            ui.small(RichText::new("Another chat is working in this folder.").weak());
+        }
 
         let edge = if self.composer_focused {
             p.muted.gamma_multiply(0.7)
