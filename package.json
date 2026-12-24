@@ -38,7 +38,7 @@
     "@ai-sdk/react": "^4.0.187",
     "ai": "^7.0.182",
     "lucide-react": "^1.81.0",
-    "next": "15.5.4",
+    "next": "15.5.31",
     "react": "^19.2.1",
     "react-dom": "^19.2.1",
     "react-markdown": "^10.1.0",
@@ -51,7 +51,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "15.5.4",
+    "eslint-config-next": "15.5.31",
     "tsx": "^4.23.15",
     "typescript": "^5"
   },
