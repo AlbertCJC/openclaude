@@ -197,7 +197,6 @@ fn style(s: &mut egui::Style, p: &Palette) {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
     Plus,
-    Search,
     Clock,
     Memory,
     Gear,
@@ -231,10 +230,6 @@ pub fn paint_icon(painter: &Painter, center: egui::Pos2, icon: Icon, color: Colo
         Icon::Plus => {
             line(&[(-5.5, 0.0), (5.5, 0.0)]);
             line(&[(0.0, -5.5), (0.0, 5.5)]);
-        }
-        Icon::Search => {
-            painter.circle_stroke(at(-1.0, -1.0), 4.8, s);
-            line(&[(2.6, 2.6), (6.0, 6.0)]);
         }
         Icon::Clock => {
             painter.circle_stroke(center, 6.2, s);

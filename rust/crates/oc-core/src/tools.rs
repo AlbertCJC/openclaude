@@ -402,15 +402,15 @@ fn run_shell(
         }
     };
     // A process the command left behind can hold the pipes open for good, so
-    // the readers are never joined: it gets a moment, then it is ended. One
-    // that closed them was detached on purpose and keeps running.
+    // the readers are never joined. Only Stop and the timeout end it: it may be
+    // an app the command was asked to open.
     let done = drained(&readers, cancel);
-    let left_running = !done && !timed_out;
-    if !done {
+    let left_running = !done && !timed_out && !cancel.load(Ordering::Relaxed);
+    if done || left_running {
+        tree.release();
+    } else {
         tree.kill(&mut child);
         drained(&readers, cancel);
-    } else if !timed_out {
-        tree.release();
     }
     let out = out_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let err = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -424,8 +424,7 @@ fn run_shell(
         format!("\n[exit {}]", exit.unwrap_or_default())
     };
     if left_running {
-        suffix
-            .push_str("\n[processes still running were ended; use run_in_background to keep them]");
+        suffix.push_str("\n[it left a process running; its later output is not shown. Use run_in_background to follow one]");
     }
     Ok((out, err, suffix))
 }
@@ -1266,17 +1265,19 @@ mod tests {
         assert!(took < Duration::from_secs(10), "{took:?}");
     }
 
-    /// A child that let go of the output pipes was detached on purpose.
+    /// It may be an app the command opened, whether or not it kept the pipes.
     #[cfg(unix)]
     #[test]
     fn a_detached_child_outlives_the_command() {
         let dir = setup();
-        timed("(sleep 1; echo x > late.txt) >/dev/null 2>&1 &", 10_000);
-        let late = jail::workspace().join("late.txt");
-        let end = Instant::now() + Duration::from_secs(10);
-        while !late.exists() {
-            assert!(Instant::now() < end, "the child was ended");
-            std::thread::sleep(Duration::from_millis(50));
+        for (i, to) in [">/dev/null 2>&1", ""].into_iter().enumerate() {
+            timed(&format!("(sleep 1; echo x > late{i}) {to} &"), 10_000);
+            let late = jail::workspace().join(format!("late{i}"));
+            let end = Instant::now() + Duration::from_secs(10);
+            while !late.exists() {
+                assert!(Instant::now() < end, "the child was ended");
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
         drop(dir);
     }
