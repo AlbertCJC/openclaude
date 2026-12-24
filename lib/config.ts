@@ -187,6 +187,15 @@ export async function writeAtomic(file: string, text: string) {
     }
   }
 }
+// The damaged copy's file name after a restore, until GET /api/config has reported it once.
+let restoredFrom: string | null = null;
+/** Returns the damaged copy's name once after a restore, then null. */
+export function takeRestoreNotice() {
+  const name = restoredFrom;
+  restoredFrom = null;
+  return name;
+}
+
 /** The settings on disk. A missing file yields {}; a damaged one is put aside and replaced by the last good save, or is an error without one: saving defaults over it would drop the user's keys. */
 async function readConfig(): Promise<Partial<Config>> {
   let text: string;
@@ -199,7 +208,8 @@ async function readConfig(): Promise<Partial<Config>> {
     try { good = await fs.readFile(BACKUP, 'utf8'); raw = parseConfig(good); } catch { throw new Error(`The settings file can't be read: ${(e as Error).message} (${FILE})`); }
     // `wx`: never over an earlier copy, even one from the same millisecond.
     for (let at = Date.now(); ; at++) {
-      try { await fs.writeFile(path.join(DATA, `config.damaged-${at}.json`), text, { mode: 0o600, flag: 'wx' }); break; } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
+      const name = `config.damaged-${at}.json`;
+      try { await fs.writeFile(path.join(DATA, name), text, { mode: 0o600, flag: 'wx' }); restoredFrom = name; break; } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
     }
     await writeAtomic(FILE, good);
     return raw;

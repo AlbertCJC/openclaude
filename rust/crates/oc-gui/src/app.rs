@@ -113,9 +113,18 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let (cfg, cfg_error) = match config::load() {
-            Ok(c) => (c, None),
-            Err(e) => (Config::default(), Some(e.to_string())),
+        let (cfg, cfg_error, note) = match config::load_noting() {
+            Ok((c, restored)) => (
+                c,
+                None,
+                restored.map(|damaged| {
+                    format!(
+                        "Your settings file was damaged, so the last good copy was restored. The damaged file is kept as {}.",
+                        damaged.file_name().unwrap_or_default().to_string_lossy()
+                    )
+                }),
+            ),
+            Err(e) => (Config::default(), Some(e.to_string()), None),
         };
         crate::theme::install(&cc.egui_ctx);
         crate::theme::set_choice(&cc.egui_ctx, cfg.theme.as_deref());
@@ -153,7 +162,7 @@ impl App {
             was_busy: false,
             drain_local: false,
             pending: None,
-            note: None,
+            note,
             error: None,
             meter: None,
             live_used: None,

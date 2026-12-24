@@ -789,6 +789,12 @@ fn backup_file() -> PathBuf {
 /// A missing file yields DEFAULTS without touching disk; a damaged one is put
 /// aside and replaced by the last good save, or is an error without one.
 pub fn load() -> Result<Config, ConfigError> {
+    load_noting().map(|(c, _)| c)
+}
+
+/// `load`, plus the damaged copy when the backup had to be restored, so the
+/// app can say so once.
+pub fn load_noting() -> Result<(Config, Option<PathBuf>), ConfigError> {
     let _guard = file_lock();
     load_locked()
 }
@@ -797,7 +803,7 @@ pub fn load() -> Result<Config, ConfigError> {
 /// be older than another writer's save.
 pub fn update(f: impl FnOnce(&mut Config)) -> Result<Config, ConfigError> {
     let _guard = file_lock();
-    let mut c = load_locked()?;
+    let (mut c, _) = load_locked()?;
     f(&mut c);
     save_locked(&c)?;
     Ok(c)
@@ -807,42 +813,63 @@ pub fn update(f: impl FnOnce(&mut Config)) -> Result<Config, ConfigError> {
 /// aside so the next load yields defaults.
 pub fn reset_damaged() -> Result<(), ConfigError> {
     let _guard = file_lock();
-    std::fs::rename(config_file(), damaged_file())?;
+    // Fixed since the error was shown (say, in an editor): keep it as it is.
+    if load_locked().is_ok() {
+        return Ok(());
+    }
+    // Copy into the reserved name: rename would not replace it on Windows.
+    let bytes = std::fs::read(config_file())?;
+    write_private(&damaged_file()?, &bytes)?;
+    std::fs::remove_file(config_file())?;
     Ok(())
 }
 
-fn damaged_file() -> PathBuf {
-    let ms = std::time::SystemTime::now()
+/// A new file for the damaged copy. `create_new`: never over an earlier copy,
+/// even one from the same millisecond.
+fn damaged_file() -> Result<PathBuf, std::io::Error> {
+    let mut at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    data_dir().join(format!("config.damaged-{ms}.json"))
+    loop {
+        let path = data_dir().join(format!("config.damaged-{at}.json"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => at += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
-fn load_locked() -> Result<Config, ConfigError> {
+fn load_locked() -> Result<(Config, Option<PathBuf>), ConfigError> {
     let file = config_file();
     let bytes = match std::fs::read(&file) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Config::default(), None)),
         Err(e) => return Err(ConfigError::Unreadable(e.to_string())),
     };
-    let (c, stale) = match parse(&bytes) {
-        Ok(x) => x,
+    let (c, stale, restored) = match parse(&bytes) {
+        Ok((c, stale)) => (c, stale, None),
         // Valid JSON the user can fix: say what's wrong rather than swap in
         // the backup behind their back.
         Err(Bad::Rule(why)) => return Err(ConfigError::Unreadable(why)),
         Err(Bad::Damaged(why)) => {
             let good = std::fs::read(backup_file()).unwrap_or_default();
-            let restored = parse(&good).map_err(|_| ConfigError::Unreadable(why))?;
-            write_private(&damaged_file(), &bytes)?;
+            let (c, stale) = parse(&good).map_err(|_| ConfigError::Unreadable(why))?;
+            let damaged = damaged_file()?;
+            write_private(&damaged, &bytes)?;
             write_atomic(&file, &good)?;
-            restored
+            (c, stale, Some(damaged))
         }
     };
     if stale {
         save_locked(&c)?;
     }
-    Ok(c)
+    Ok((c, restored))
 }
 
 /// Settings that decide what may run. One that can't be understood must not
@@ -1451,6 +1478,41 @@ mod tests {
         reset_damaged().unwrap();
         assert!(load().unwrap().keys.is_empty());
         assert_eq!(damaged_copies(dir.path()), 1);
+    }
+
+    #[test]
+    fn restored_settings_are_reported() {
+        let _guard = env_lock();
+        let dir = saved_twice();
+        std::fs::write(dir.path().join("config.json"), "{\"keys\":").unwrap();
+        let (c, restored) = load_noting().unwrap();
+        assert_eq!(c.keys["groq"], vec!["gsk_test"]);
+        let damaged = restored.expect("the restore is reported");
+        assert!(damaged
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("config.damaged-"));
+        assert_eq!(std::fs::read_to_string(&damaged).unwrap(), "{\"keys\":");
+        // Once per damaged file: the restored file loads quietly.
+        assert!(load_noting().unwrap().1.is_none());
+    }
+
+    #[test]
+    fn reset_rechecks_the_file() {
+        let _guard = env_lock();
+        let dir = saved_twice();
+        let file = dir.path().join("config.json");
+        std::fs::remove_file(dir.path().join("config.json.bak")).unwrap();
+        std::fs::write(&file, "{\"keys\":").unwrap();
+        assert!(load().is_err());
+        // Repaired in the editor before the button was pressed.
+        let good = r#"{"keys":{"groq":["gsk_test"]}}"#;
+        std::fs::write(&file, good).unwrap();
+        reset_damaged().unwrap();
+        assert!(file.exists(), "the repaired file stays where it is");
+        assert_eq!(damaged_copies(dir.path()), 0, "not put aside");
+        assert_eq!(load().unwrap().keys["groq"], vec!["gsk_test"]);
     }
 
     /// Hand-edited in Notepad (BOM), or written by a version that knows more

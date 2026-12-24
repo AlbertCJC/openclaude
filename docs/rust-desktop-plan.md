@@ -139,6 +139,8 @@ Next/npx path or is structurally impossible in-process), **cut** (not implemente
 | selfcheck: cron matrix + `missedTimes` (#15) | ported-in-Rust-P2 (`oc-core::schedule`) |
 | check-schedule: runs in the schedule's own folder, skipped when it is gone | ported (`schedule::tests::scheduled_run_uses_its_folder`) |
 | check-config: damaged `config.json` restores the backup, errors without one | ported (`config::tests::damaged_*`) |
+| check-config: a restored backup is reported once (`load_noting`, `takeRestoreNotice`); `reset_damaged` re-reads the file first | ported (`config::tests::restored_settings_are_reported`, `reset_rechecks_the_file`); web reports it through `GET /api/config` |
+| check-schedule: one claim per schedule and minute, stale claims expire, same claim file names | ported (`schedule::tests::two_runners_claim_once`, `stale_claim_expires`) |
 | selfcheck: jobs (start → read-once → filter → kill) | ported-in-Rust-P2 (`oc-core::jobs`) |
 | selfcheck: hooks contract (#19: file_path bridge, default block message, exit-2 stop, stdout accumulate, timeout) | ported-in-Rust-P2 (`oc-core::hooks`) |
 | selfcheck: skills frontmatter + description folding | ported-in-Rust-P2 (`oc-core::skills`) |

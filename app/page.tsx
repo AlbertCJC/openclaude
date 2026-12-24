@@ -95,7 +95,7 @@ export default function Page() {
     window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k);
   }, []);
   const [modelGroups, setModelGroups] = useState<ModelGroup[] | null>(null); // models from providers with a key (or a running local server)
-  useEffect(() => { fetch('/api/config').then(async r => { const j = await r.json(); if (r.ok) setCfg(j); else setNote(j.error); }); }, []);
+  useEffect(() => { fetch('/api/config').then(async r => { const j = await r.json(); if (r.ok) { setCfg(j); if (j.restored) setNote(`Your settings file was damaged, so the last good copy was restored. The damaged file is kept as ${j.restored}.`); } else setNote(j.error); }); }, []);
   /** Saves a config patch; false when cancelled or rejected (the reason is shown). */
   const saveChain = useRef<Promise<boolean>>(Promise.resolve(true));
   const save = (p: Partial<Cfg>): Promise<boolean> => {

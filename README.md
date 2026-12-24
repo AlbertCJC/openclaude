@@ -124,6 +124,17 @@ Hooks from a workspace's `.claude/settings.json` run only in **trusted workspace
 - **Skills** are folders with a `SKILL.md` (same format as Claude Code). OpenClaude ships a few default ones (PDF, Word, Excel, PowerPoint, frontend design, web-app testing, MCP builder, skill creator from [anthropics/skills](https://github.com/anthropics/skills), plus `/init` and `/review`). It loads skills from four places: bundled with the app, installed plugins, `<workspace>/.claude/skills/` and `~/.claude/skills/`, plus `.claude/commands/*.md` markdown commands in both the project and your home folder — same name overrides the earlier one. Type `/` to run one. Shell injections (`!cmd`) inside a project skill run only in trusted workspaces (see `/trust` under Hooks).
 - **Plugins** bundle skills, commands, hooks and MCP servers. Open **Settings → Plugins** to browse Anthropic's marketplaces (`anthropic-agent-skills`, `claude-plugins-official`), add another marketplace (`owner/repo`), or install a local plugin folder. Plugins install disabled; enabling one shows the commands its hooks and MCP servers will run. Subagents, LSP servers and channels aren't supported yet and are listed as ignored.
 
+## Code signing policy
+
+Releases are not signed yet: the Windows files (`OpenClaude.exe` and `OpenClaude-Setup.exe`) carry no signature, so Windows may warn about an unknown publisher. The project plans to sign them through [SignPath Foundation](https://signpath.org) once it is accepted; that application has not been approved yet. When signing is on, only the project owner approves a release, and each release is approved by hand before it is signed. This note will change when signing starts.
+
+## Privacy
+
+- **Your chats go to the provider you chose** in Settings. Keys are stored on your computer, encrypted with a key tied to your user account and machine.
+- **Web tools** (`web_search`, `web_fetch`) contact the sites and search services you use. Nothing else is sent to them.
+- **Update check:** once a day the app asks GitHub for the latest version. Turn this off in Settings, and the app makes no such request.
+- **Nothing is sent to the project.** There is no telemetry, analytics or crash reporting.
+
 ## License
 
 MIT, see [LICENSE](LICENSE). OpenClaude is an independent project and is not affiliated with Anthropic.

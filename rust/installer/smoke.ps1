@@ -59,6 +59,8 @@ try {
     Assert ((Install) -eq 0) 'installs over an open older version'
     Assert ($app.WaitForExit(1000)) 'the older app was closed'
     Assert (Test-Path $exe) 'OpenClaude.exe is there'
+    $version = (Get-Content (Join-Path $PSScriptRoot '..\..\package.json') -Raw | ConvertFrom-Json).version
+    Assert ((Get-Item $exe).VersionInfo.ProductVersion -eq $version) "OpenClaude.exe says version $version"
     Assert (-not (Test-Path $old)) 'oc-gui.exe is gone'
     foreach ($f in 'openclaude-resources\skills\init\SKILL.md', 'openclaude-resources\LICENSE', 'openclaude-resources\THIRD_PARTY_NOTICES.md') {
         Assert (Test-Path (Join-Path $dir $f)) "$f is there"
