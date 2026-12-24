@@ -13,7 +13,7 @@
 //! crash.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use http::{HeaderName, HeaderValue};
@@ -163,7 +163,8 @@ type Client = RunningService<RoleClient, ()>;
 
 struct Entry {
     key: String,
-    client: Option<Client>,
+    /// Shared, so a call can outlive the lock on the cache.
+    client: Option<Arc<Client>>,
     tools: Vec<McpToolDef>,
     /// Prefixed names with the #70 gate applied.
     read_only: BTreeSet<String>,
@@ -287,16 +288,15 @@ pub async fn reconnect(name: &str, server: &McpServer) {
 /// integration phase. A result flagged `isError` comes back as `Err` carrying
 /// the server's own text, as do transport failures.
 ///
-/// The cache lock is held for the whole call: dropping the entry mid-request
-/// would cancel the server's child process underneath it.
+/// The cache is unlocked while the server works, so one chat's long call doesn't
+/// hold up the others; the call's own handle keeps the server alive if the
+/// entry is dropped meanwhile.
 pub async fn call_tool(server: &str, name: &str, args: Value) -> Result<String, McpError> {
-    let cache = cache().lock().await;
-    let entry = cache
+    let client = cache()
+        .lock()
+        .await
         .get(server)
-        .ok_or_else(|| McpError::NotConnected(server.to_string()))?;
-    let client = entry
-        .client
-        .as_ref()
+        .and_then(|e| e.client.clone())
         .ok_or_else(|| McpError::NotConnected(server.to_string()))?;
 
     let args: JsonObject = serde_json::from_value(args)
@@ -358,7 +358,7 @@ async fn connect(cache: &mut BTreeMap<String, Entry>, name: &str, server: &McpSe
                 name.to_string(),
                 Entry {
                     key,
-                    client: Some(client),
+                    client: Some(Arc::new(client)),
                     tools,
                     read_only,
                     error: None,

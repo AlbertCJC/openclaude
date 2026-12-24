@@ -237,7 +237,12 @@ fn grep(pattern: &str, dir: &str) -> Result<String, String> {
     }
 }
 
+/// One writer at a time: chats sharing a folder run side by side, and an edit
+/// reads the file before it rewrites it.
+static WRITE: Mutex<()> = Mutex::new(());
+
 fn write_file(path: &str, content: &str) -> Result<String, String> {
+    let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let f = jail::jail(path).map_err(|e| e.to_string())?;
     if let Some(parent) = f.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -262,6 +267,7 @@ pub(crate) fn edited(bytes: &[u8], old: &str, new: &str) -> Result<String, Strin
 }
 
 fn edit_file(path: &str, old: &str, new: &str) -> Result<String, String> {
+    let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let f = jail::jail(path).map_err(|e| e.to_string())?;
     let bytes = std::fs::read(&f).map_err(|e| e.to_string())?;
     std::fs::write(&f, edited(&bytes, old, new)?).map_err(|e| e.to_string())?;
@@ -578,7 +584,11 @@ pub async fn request_pinned(
 pub async fn fetch_public(url: &str, headers: &[(&str, &str)]) -> Result<String, FetchError> {
     let mut url = url.to_string();
     for _ in 0..6 {
-        let (u, addrs) = jail::resolve_public(&url)?;
+        // A DNS lookup blocks.
+        let target = url.clone();
+        let (u, addrs) = jail::blocking(move || jail::resolve_public(&target))
+            .await
+            .map_err(|e| FetchError::Http(e.to_string()))??;
         let res = request_pinned(&u, &addrs, headers).await?;
         if res.status().is_redirection() {
             if let Some(loc) = res.headers().get(reqwest::header::LOCATION) {
@@ -942,30 +952,30 @@ pub fn tool_defs() -> Vec<crate::provider::ToolDef> {
     ]
 }
 
+fn file_tool(name: &str, input: &Value) -> Result<String, String> {
+    let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
+    let dir = || input.get("dir").and_then(Value::as_str).unwrap_or(".");
+    match name {
+        "list_files" => list_files(dir(), input.get("filter").and_then(Value::as_str)),
+        "read_file" => read_file(s("path"), int(input, "offset"), int(input, "limit")),
+        "grep" => grep(s("pattern"), dir()),
+        "write_file" => write_file(s("path"), s("content")),
+        "edit_file" => edit_file(s("path"), s("old_string"), s("new_string")),
+        other => Err(format!("Unknown tool: {other}")),
+    }
+}
+
 /// Execute one tool call. Errors are returned as the tool result text (the
 /// model sees them, like the AI SDK's error results).
 pub async fn execute(name: &str, input: &Value) -> Result<String, String> {
     let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
     match name {
-        "list_files" => {
-            let dir = if input.get("dir").and_then(Value::as_str).is_some() {
-                s("dir")
-            } else {
-                "."
-            };
-            list_files(dir, input.get("filter").and_then(Value::as_str))
+        "list_files" | "read_file" | "grep" | "write_file" | "edit_file" => {
+            let (name, input) = (name.to_string(), input.clone());
+            jail::blocking(move || file_tool(&name, &input))
+                .await
+                .map_err(|e| e.to_string())?
         }
-        "read_file" => read_file(s("path"), int(input, "offset"), int(input, "limit")),
-        "grep" => {
-            let dir = if input.get("dir").and_then(Value::as_str).is_some() {
-                s("dir")
-            } else {
-                "."
-            };
-            grep(s("pattern"), dir)
-        }
-        "write_file" => write_file(s("path"), s("content")),
-        "edit_file" => edit_file(s("path"), s("old_string"), s("new_string")),
         "bash" => {
             let bg = input
                 .get("run_in_background")
@@ -1008,6 +1018,29 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         jail::set_workspace(&dir.path().to_string_lossy());
         dir
+    }
+
+    /// Two chats can work in one folder: an edit must not be lost to another
+    /// that read the file at the same time.
+    #[test]
+    fn concurrent_edits_lose_nothing() {
+        let dir = setup();
+        let ws = dir.path().to_string_lossy().into_owned();
+        let marks: String = (0..160).map(|i| format!("<{i}>\n")).collect();
+        std::fs::write(dir.path().join("a.txt"), marks + &"x\n".repeat(20_000)).unwrap();
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let ws = &ws;
+                s.spawn(move || {
+                    jail::set_workspace(ws);
+                    for i in (t..160).step_by(8) {
+                        edit_file("a.txt", &format!("<{i}>"), "done").unwrap();
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(dir.path().join("a.txt")).unwrap();
+        assert_eq!(text.matches("done").count(), 160);
     }
 
     #[test]

@@ -79,6 +79,11 @@ fn main() {
                 if name == "boom" {
                     json!({"content": [{"type": "text", "text": "boom failed"}], "isError": true})
                 } else {
+                    // `sleep_ms`: a tool that takes a while.
+                    let ms = msg.pointer("/params/arguments/sleep_ms");
+                    if let Some(ms) = ms.and_then(Value::as_u64) {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                    }
                     let args = msg
                         .pointer("/params/arguments")
                         .map(Value::to_string)
