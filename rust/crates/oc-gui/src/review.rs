@@ -31,6 +31,8 @@ pub struct ReviewState {
     pub panel_open: bool,
     /// The next send repeats the last prompt.
     pub retrying: bool,
+    /// The reply a retry took off the screen, until there is a new one.
+    pub replaced: Option<UiMsg>,
     /// The panel's file, by place in the list.
     pub selected: usize,
     /// Everything this chat wrote since it was opened.

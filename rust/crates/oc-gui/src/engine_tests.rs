@@ -218,6 +218,7 @@ impl Rig {
             skill: None,
             files: vec![],
             retry: false,
+            mode: Mode::Auto,
             workspace: folder.to_string_lossy().into_owned(),
         });
     }
@@ -411,6 +412,7 @@ fn turn_runs_in_the_chats_folder() {
         files: vec![],
         workspace: own_path.clone(),
         retry: false,
+        mode: Mode::Auto,
     });
     rig.turn_done();
     assert!(own.path().join("a.txt").exists());
@@ -939,6 +941,7 @@ fn retry_does_not_repeat_the_prompt() {
         files: vec![],
         workspace: rig.ws.path().to_string_lossy().into_owned(),
         retry: true,
+        mode: Mode::Auto,
     });
     rig.turn_done();
     let msgs = saved();
@@ -946,4 +949,82 @@ fn retry_does_not_repeat_the_prompt() {
     assert_eq!(msgs[1]["parts"][0]["text"], "second answer");
     let sent = server.seen.lock().unwrap()[1].clone();
     assert!(!sent.contains("first answer"), "{sent}");
+}
+
+/// Send "first" again in the seeded chat, whose reply is "reply".
+fn retry_first(rig: &Rig) {
+    rig.seed_history();
+    rig.engine.send(Cmd::Send {
+        turn: 2,
+        chat_id: "c1".into(),
+        prompt: "first".into(),
+        skill: None,
+        files: vec![],
+        workspace: rig.ws.path().to_string_lossy().into_owned(),
+        retry: true,
+        mode: Mode::Auto,
+    });
+}
+
+#[test]
+fn failed_retry_keeps_the_old_reply() {
+    let server = serve(|_, _| Reply::Status(400, "{}"));
+    let rig = Rig::new(&server);
+    retry_first(&rig);
+    rig.turn_done();
+    let msgs = saved();
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
+    assert_eq!(msgs[1]["parts"][0]["text"], "reply");
+    let sent = server.seen.lock().unwrap()[0].clone();
+    assert!(!sent.contains("reply"), "the model starts afresh: {sent}");
+}
+
+#[test]
+fn stopped_retry_keeps_the_old_reply() {
+    let server = serve(|_, _| Reply::Hang);
+    let rig = Rig::new(&server);
+    retry_first(&rig);
+    wait("the request", || !server.seen.lock().unwrap().is_empty());
+    assert_eq!(saved().len(), 2, "kept on disk while the retry runs");
+    rig.cancel("c1");
+    rig.event("c1", "Saved", |e| matches!(e, Ev::Saved));
+    let msgs = saved();
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
+    assert_eq!(msgs[1]["parts"][0]["text"], "reply");
+}
+
+/// A chat that waits keeps the mode it was sent in, even if another chat's
+/// approved plan has turned Auto on since.
+#[test]
+fn waiting_chat_keeps_its_mode() {
+    let release = Arc::new(AtomicBool::new(false));
+    let release2 = release.clone();
+    let server = serve(move |_, body| {
+        if body.contains("in c5") {
+            return call("w", "write_file", json!({"path": "f.txt", "content": "x"}));
+        }
+        while !release2.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        text("done")
+    });
+    let rig = Rig::new(&server); // saved settings: Auto
+    for c in ["c1", "c2", "c3", "c4"] {
+        rig.send_to(c, &format!("in {c}"));
+    }
+    wait("four requests", || server.seen.lock().unwrap().len() == 4);
+    rig.engine.send(Cmd::Send {
+        turn: 1,
+        chat_id: "c5".into(),
+        prompt: "in c5".into(),
+        skill: None,
+        files: vec![],
+        workspace: rig.ws.path().to_string_lossy().into_owned(),
+        retry: false,
+        mode: Mode::Ask,
+    });
+    rig.event("c5", "Waiting", |e| matches!(e, Ev::Waiting));
+    release.store(true, Ordering::SeqCst);
+    rig.event("c5", "Approval", |e| matches!(e, Ev::Approval { .. }));
+    assert!(!rig.ws.path().join("f.txt").exists());
 }

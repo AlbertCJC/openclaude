@@ -190,10 +190,11 @@ impl App {
         });
     }
 
-    fn conversation(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn conversation(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         let msgs = std::mem::take(&mut self.cur_mut().msgs);
-        let last = msgs.len() - 1;
+        // `/clear` and a new folder empty the chat after the frame has begun.
+        let last = msgs.len().saturating_sub(1);
         let width = ui.available_width();
         let versions: Vec<u64> = msgs.iter().map(transcript::version).collect();
         // All but the last, which is always drawn: a reply that is still

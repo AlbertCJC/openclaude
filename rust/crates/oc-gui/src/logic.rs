@@ -383,6 +383,19 @@ pub fn transcript(base: &[Value], user: &Value, rec: &TurnRec) -> Vec<Value> {
     out
 }
 
+/// The tool a saved part is a call of. The web version stores calls to added
+/// servers as `dynamic-tool`, with the name beside it.
+fn tool_name(part: &Value) -> Option<&str> {
+    match part.get("type")?.as_str()? {
+        "dynamic-tool" => Some(
+            part.get("toolName")
+                .and_then(Value::as_str)
+                .unwrap_or("tool"),
+        ),
+        ty => ty.strip_prefix("tool-"),
+    }
+}
+
 /// `convertToModelMessages` port: UIMessage values → the OpenAI wire
 /// messages a turn sends. An assistant message becomes one `Assistant`
 /// (text + tool_calls) followed by its `Tool` results; unknown part types
@@ -405,10 +418,7 @@ pub fn to_model_msgs(values: &[Value]) -> Vec<Msg> {
                 let mut calls: Vec<ToolCall> = Vec::new();
                 let mut results: Vec<Msg> = Vec::new();
                 for p in parts {
-                    let Some(ty) = p.get("type").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let Some(name) = ty.strip_prefix("tool-") else {
+                    let Some(name) = tool_name(p) else {
                         continue;
                     };
                     let (Some(call_id), Some(input)) =
@@ -571,7 +581,7 @@ pub fn ui_from_value(v: &Value) -> Option<UiMsg> {
             blocks.push(Block::Text(
                 p.get("text").and_then(Value::as_str).unwrap_or("").into(),
             ));
-        } else if let Some(name) = ty.strip_prefix("tool-") {
+        } else if let Some(name) = tool_name(p) {
             let state = part_state(p);
             let input = match p.get("input") {
                 Some(v) if !v.is_null() => serde_json::to_string(v).unwrap_or_default(),
@@ -834,19 +844,15 @@ pub fn retry_prompt(msgs: &[UiMsg]) -> Option<&str> {
 }
 
 /// For a retry: take the last exchange off a chat's stored messages and hand
-/// back its prompt message, to be saved again rather than twice. A reply that
-/// ran tools stays.
-pub fn take_exchange(messages: &mut Vec<Value>, prompt: &str) -> Option<Value> {
+/// back its prompt message, to be saved again rather than twice, and its reply,
+/// to be put back if the retry brings nothing. A reply that ran tools stays.
+pub fn take_exchange(messages: &mut Vec<Value>, prompt: &str) -> Option<(Value, Option<Value>)> {
     let role = |m: &Value| m.get("role").and_then(Value::as_str).map(str::to_string);
     let parts = |m: &Value| m.get("parts").and_then(Value::as_array).cloned();
     let mut keep = messages.len();
     let last = messages.last()?;
     if role(last).as_deref() == Some("assistant") {
-        let ran_tools = parts(last)?.iter().any(|p| {
-            let ty = p.get("type").and_then(Value::as_str);
-            ty.is_some_and(|t| t.starts_with("tool-"))
-        });
-        if ran_tools {
+        if parts(last)?.iter().any(|p| tool_name(p).is_some()) {
             return None;
         }
         keep -= 1;
@@ -855,9 +861,8 @@ pub fn take_exchange(messages: &mut Vec<Value>, prompt: &str) -> Option<Value> {
     if role(user).as_deref() != Some("user") || text_of(&parts(user)?) != prompt {
         return None;
     }
-    let user = user.clone();
-    messages.truncate(keep - 1);
-    Some(user)
+    let mut taken = messages.split_off(keep - 1).into_iter();
+    Some((taken.next()?, taken.next()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1535,12 +1540,15 @@ mod tests {
         let user = user_value("u", "hi");
         let answer = assistant_value("a", "yo", &[]);
         let earlier = user_value("u0", "hi");
-        let mut msgs = vec![earlier.clone(), user.clone(), answer];
-        assert_eq!(take_exchange(&mut msgs, "hi"), Some(user.clone()));
+        let mut msgs = vec![earlier.clone(), user.clone(), answer.clone()];
+        assert_eq!(
+            take_exchange(&mut msgs, "hi"),
+            Some((user.clone(), Some(answer)))
+        );
         assert_eq!(msgs, std::slice::from_ref(&earlier));
         // No reply: just the prompt.
         let mut msgs = vec![earlier.clone(), user.clone()];
-        assert_eq!(take_exchange(&mut msgs, "hi"), Some(user.clone()));
+        assert_eq!(take_exchange(&mut msgs, "hi"), Some((user.clone(), None)));
         assert_eq!(msgs.len(), 1);
         let ran = tool_part("c", "bash", "{}", "o", &ToolUi::Done);
         let mut msgs = vec![user.clone(), assistant_value("a", "", &[ran])];
@@ -1564,5 +1572,24 @@ mod tests {
         assert_eq!(retry_prompt(&[user.clone(), text]), Some("hi"));
         assert_eq!(retry_prompt(&[user.clone(), ran]), None);
         assert_eq!(retry_prompt(&[user]), None);
+    }
+
+    /// The web version stores calls to added servers under their own type.
+    #[test]
+    fn web_mcp_calls_are_tools() {
+        let call = json!({ "type": "dynamic-tool", "toolName": "mcp__x__send", "toolCallId": "c",
+                           "state": "output-available", "input": {"a": 1}, "output": "sent" });
+        let mut msgs = vec![user_value("u", "hi"), assistant_value("a", "ok", &[call])];
+        let shown: Vec<UiMsg> = msgs.iter().filter_map(ui_from_value).collect();
+        assert!(shown[1].blocks.iter().any(|b| matches!(
+            b, Block::Tool { name, output, .. } if name == "mcp__x__send" && output == "sent")));
+        assert_eq!(retry_prompt(&shown), None);
+        assert_eq!(
+            to_model_msgs(&msgs).len(),
+            3,
+            "call and result reach the model"
+        );
+        assert!(take_exchange(&mut msgs, "hi").is_none());
+        assert_eq!(msgs.len(), 2);
     }
 }

@@ -349,6 +349,7 @@ impl App {
                     s.pending = None;
                     s.review.question = None;
                     s.finished = away;
+                    s.restore_reply();
                 }
                 self.refresh_chats();
             }
@@ -533,6 +534,7 @@ impl App {
     ) {
         self.refresh_cfg();
         let turn = self.next_seq();
+        let mode = self.cfg.mode;
         let Some(s) = self.sessions.get_mut(id) else {
             return;
         };
@@ -557,6 +559,7 @@ impl App {
             files,
             workspace,
             retry,
+            mode,
         });
     }
 
@@ -575,7 +578,7 @@ impl App {
         let sent = self.deliver(&id, prompt, Vec::new());
         let s = self.cur_mut();
         if sent {
-            s.msgs.drain(end - 2..end);
+            s.review.replaced = s.msgs.drain(end - 2..end).last();
         }
         s.review.retrying = false;
     }
@@ -886,6 +889,7 @@ impl App {
         let s = self.cur_mut();
         s.turn = turn;
         s.stop();
+        s.restore_reply();
     }
 
     /// An empty chat: the one already there, with its draft, or a new one.

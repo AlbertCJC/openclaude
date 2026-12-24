@@ -239,6 +239,14 @@ impl Session {
         });
     }
 
+    /// The turn is over: a retry that brought nothing leaves the old reply.
+    pub fn restore_reply(&mut self) {
+        let old = self.review.replaced.take();
+        if self.msgs.last().is_some_and(|m| m.role == Role::User) {
+            self.msgs.extend(old);
+        }
+    }
+
     fn ensure_assistant(&mut self) {
         let needs = !matches!(self.msgs.last(), Some(m) if m.role == Role::Assistant);
         if needs {
@@ -594,5 +602,37 @@ mod tests {
         r.event(&a, Ev::Saved);
         r.event(&a, DONE);
         assert!(!r.app.sessions.contains_key(&a));
+    }
+
+    /// `/clear` and a new folder empty the chat after the frame has begun.
+    #[test]
+    fn empty_chat_can_be_drawn() {
+        let mut r = rig();
+        assert!(r.app.cur().msgs.is_empty());
+        let ctx = eframe::egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| r.app.conversation(ui));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn failed_retry_shows_the_old_reply_again() {
+        let mut r = rig();
+        let a = r.send("hi");
+        r.event(&a, Ev::TextDelta("old".into()));
+        r.event(&a, DONE);
+        r.app.retry();
+        assert_eq!(r.text(&a), "hi");
+        r.event(&a, Ev::Error("offline".into()));
+        r.event(&a, DONE);
+        assert_eq!(r.text(&a), "hi|old");
+        // Stopped before anything arrived.
+        r.app.retry();
+        r.app.stop();
+        assert_eq!(r.text(&a), "hi|old");
+        // A new reply takes its place.
+        r.app.retry();
+        r.event(&a, Ev::TextDelta("new".into()));
+        r.event(&a, DONE);
+        assert_eq!(r.text(&a), "hi|new");
     }
 }

@@ -48,6 +48,8 @@ pub enum Cmd {
         workspace: String,
         /// Replaces the last exchange, whose prompt this repeats.
         retry: bool,
+        /// The mode on screen when this was sent; the turn may start later.
+        mode: Mode,
     },
     /// Stop this chat's turn, running or waiting (pending approvals and
     /// questions dismiss themselves).
@@ -262,6 +264,8 @@ struct LiveTurn {
     /// The chat's messages before this turn.
     base: Vec<Value>,
     user: Value,
+    /// The reply a retry is to replace; saved until there is a new one.
+    replaced: Option<Value>,
     rec: TurnRec,
     /// How much of `rec.text` the last save wrote.
     saved: usize,
@@ -269,11 +273,15 @@ struct LiveTurn {
 
 impl LiveTurn {
     fn save(&mut self) -> Result<(), String> {
+        let mut messages = transcript(&self.base, &self.user, &self.rec);
+        if messages.len() == self.base.len() + 1 {
+            messages.extend(self.replaced.clone());
+        }
         history::save_chat(&Chat {
             id: self.chat_id.clone(),
             title: self.title.clone(),
             updated: Some(now_ms()),
-            messages: Some(transcript(&self.base, &self.user, &self.rec)),
+            messages: Some(messages),
             workspace: Some(self.workspace.clone()),
             ..Chat::default()
         })
@@ -304,13 +312,17 @@ fn open_turn(
     };
     let title = chat.title.is_none().then(|| title_from(prompt));
     let mut base = chat.messages.unwrap_or_default();
-    let repeated = retry.then(|| take_exchange(&mut base, prompt)).flatten();
+    let (user, replaced) = match retry.then(|| take_exchange(&mut base, prompt)).flatten() {
+        Some((user, reply)) => (user, reply),
+        None => (user_value(&new_id(), prompt), None),
+    };
     let mut turn = LiveTurn {
         chat_id: chat_id.to_string(),
         title,
         workspace: workspace.to_string(),
         base,
-        user: repeated.unwrap_or_else(|| user_value(&new_id(), prompt)),
+        user,
+        replaced,
         rec: TurnRec::default(),
         saved: 0,
     };
@@ -352,6 +364,7 @@ enum JobKind {
         skill: Option<(String, String)>,
         files: Vec<String>,
         retry: bool,
+        mode: Mode,
     },
     Compact,
 }
@@ -448,12 +461,14 @@ async fn supervisor(
                 files,
                 workspace,
                 retry,
+                mode,
             } => {
                 let kind = JobKind::Send {
                     prompt,
                     skill,
                     files,
                     retry,
+                    mode,
                 };
                 let job = Job {
                     turn,
@@ -562,8 +577,11 @@ async fn run_job(
     let mut task = tokio::spawn(async move {
         let (ev, live, workspace) = (&task_ev, task_live, job.workspace);
         match job.kind {
-            JobKind::Send { skill, .. } => {
-                run_send(chat_id, prompt, skill, workspace, live, every, ev, &repaint).await
+            JobKind::Send { skill, mode, .. } => {
+                run_send(
+                    chat_id, prompt, skill, mode, workspace, live, every, ev, &repaint,
+                )
+                .await
             }
             JobKind::Compact => run_compact(chat_id, workspace, ev, &repaint).await,
         }
@@ -634,6 +652,7 @@ async fn run_send(
     chat_id: String,
     prompt: String,
     skill: Option<(String, String)>,
+    mode: Mode,
     workspace: String,
     live: Live,
     every: Duration,
@@ -668,7 +687,11 @@ async fn run_send(
     };
 
     let cfg0 = match config::load() {
-        Ok(c) => Config { workspace, ..c },
+        Ok(c) => Config {
+            workspace,
+            mode: stricter(mode, c.mode),
+            ..c
+        },
         Err(e) => {
             fail(ev, repaint, format!("config: {e}"));
             return;
@@ -988,6 +1011,16 @@ fn asker(live: &Live, ev: &Tagged, repaint: &Repaint) -> AskCb {
             answer
         })
     })
+}
+
+/// For a turn that waited: another chat may have switched to Auto since (an
+/// approved plan does), or the user to something safer.
+fn stricter(a: Mode, b: Mode) -> Mode {
+    match (a, b) {
+        (Mode::Plan, _) | (_, Mode::Plan) => Mode::Plan,
+        (Mode::Ask, _) | (_, Mode::Ask) => Mode::Ask,
+        _ => Mode::Auto,
+    }
 }
 
 async fn run_compact(chat_id: String, workspace: String, ev: &Tagged, repaint: &Repaint) {
