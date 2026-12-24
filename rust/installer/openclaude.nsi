@@ -31,6 +31,13 @@
 
 Name "OpenClaude"
 OutFile "OpenClaude-Setup.exe"
+; Properties > Details of Setup. VIProductVersion needs four numbers.
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey "ProductName" "OpenClaude"
+VIAddVersionKey "FileDescription" "OpenClaude installer"
+VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "ProductVersion" "${VERSION}"
+VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 AlbertCJC, MIT License"
 InstallDir "$LOCALAPPDATA\Programs\OpenClaude"
 InstallDirRegKey HKCU "Software\OpenClaude" "InstallDir"
 RequestExecutionLevel user
