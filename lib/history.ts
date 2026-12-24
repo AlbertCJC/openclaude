@@ -14,7 +14,7 @@ const file = (id: string) => {
 export async function listChats() {
   const names = await fs.readdir(DIR).catch(() => [] as string[]);
   const chats = await Promise.all(names.filter(n => n.endsWith('.json')).map(n =>
-    fs.readFile(path.join(DIR, n), 'utf8').then(t => { const c = JSON.parse(t) as Chat; return { id: c.id, title: c.title, updated: c.updated, workspace: c.workspace, pinned: !!c.pinned }; }).catch(() => null)));
+    fs.readFile(path.join(DIR, n), 'utf8').then(t => { const c = JSON.parse(t) as Chat; return c.messages && { id: c.id, title: c.title, updated: c.updated, workspace: c.workspace, pinned: !!c.pinned }; }).catch(() => null)));
   return chats.filter(Boolean).sort((a, b) => b!.updated - a!.updated);
 }
 export const loadChat = async (id: string) => JSON.parse(await fs.readFile(file(id), 'utf8')) as Chat;

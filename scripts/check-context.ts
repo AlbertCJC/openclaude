@@ -139,6 +139,9 @@ async function main() {
   assert(fs.existsSync(path.join(process.env.OPENCLAUDE_DATA!, 'chats', 'persist1.json')), 'chat file must exist on disk');
   const listed = await (await getChats(new Request('http://127.0.0.1/api/chats'))).json();
   assert(listed.some((c: { id: string }) => c.id === 'persist1'), 'sidebar list includes the saved chat');
+  // The server can write to a chat (learned window, summary) before the page ever saved it.
+  await saveChat({ id: 'unsaved1', overhead: 5 });
+  assert(!(await (await getChats(new Request('http://127.0.0.1/api/chats'))).json()).some((c: { id: string }) => c.id === 'unsaved1'), 'a chat without messages would crash the sidebar');
   const back = await (await getChats(new Request('http://127.0.0.1/api/chats?id=persist1'))).json();
   assert.strictEqual(back.title, 'Persisted', 'reload after restart reads the same file');
   const chat = async (chatId: string, messages: UIMessage[], signal?: AbortSignal) => {
