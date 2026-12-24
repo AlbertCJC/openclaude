@@ -106,6 +106,9 @@ impl App {
         if midnight != self.grouped_at {
             self.regroup();
         }
+        if self.chats.is_empty() && !self.chat_loads.loaded {
+            return; // still reading the list
+        }
         if self.groups.is_empty() {
             ui.add_space(10.0);
             ui.horizontal(|ui| {

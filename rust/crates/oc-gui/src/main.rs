@@ -20,6 +20,7 @@ mod settings;
 mod shell;
 mod sidebar;
 mod theme;
+mod transcript;
 mod views;
 
 use eframe::egui;

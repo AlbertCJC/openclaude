@@ -4,6 +4,7 @@
 use crate::app::{App, View};
 use crate::logic::{self, Block, Role, ToolUi};
 use crate::theme::{self, pal, Icon, COLUMN};
+use crate::transcript;
 use eframe::egui::{self, vec2, Key, Modifiers, RichText, Stroke};
 use egui::collapsing_header::CollapsingState;
 use egui_commonmark::CommonMarkViewer;
@@ -205,12 +206,39 @@ impl App {
         ui.add_space(8.0);
         let msgs = std::mem::take(&mut self.msgs);
         let last = msgs.len() - 1;
+        let width = ui.available_width();
+        let versions: Vec<u64> = msgs.iter().map(transcript::version).collect();
+        // All but the last, which is always drawn: a reply that is still
+        // arriving must not take the place its shorter self had.
+        let known: Vec<Option<f32>> = msgs[..last]
+            .iter()
+            .zip(&versions)
+            .map(|(m, v)| self.heights.get(&m.id, *v, width))
+            .collect();
+        let top = ui.cursor().top();
+        let clip = ui.clip_rect();
+        let near = transcript::visible(
+            &known,
+            clip.top() - clip.height() - top,
+            clip.bottom() + clip.height() - top,
+        );
         for (i, m) in msgs.iter().enumerate() {
-            match m.role {
+            if let Some(&Some(height)) = known.get(i) {
+                if !near.contains(&i) {
+                    ui.add_space(height);
+                    ui.skip_ahead_auto_ids(1);
+                    continue;
+                }
+            }
+            let y = ui.cursor().top();
+            // Ids that don't depend on which other messages were drawn.
+            let id = egui::Id::unique(("message", &self.chat_id, i));
+            ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| match m.role {
                 Role::User => user_bubble(ui, m),
                 Role::Assistant => self.reply(ui, m, i == last),
-            }
+            });
             ui.add_space(12.0);
+            self.heights.set(&m.id, versions[i], ui.cursor().top() - y);
         }
         self.msgs = msgs;
         if self.pending.is_some() {
