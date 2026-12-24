@@ -5,6 +5,7 @@
 pub mod agent;
 pub mod agents;
 pub mod commands;
+pub mod changes;
 pub mod config;
 pub mod context;
 pub mod diff;

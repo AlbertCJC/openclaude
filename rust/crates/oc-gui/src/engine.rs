@@ -533,6 +533,7 @@ async fn run_send(
                 },
             );
         }
+        Event::FileChanged { .. } => {}
         Event::Usage { input, output } => {
             let mut a = sink_acc.lock().unwrap_or_else(|x| x.into_inner());
             a.usage = (a.usage.0 + input, a.usage.1 + output);

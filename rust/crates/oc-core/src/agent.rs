@@ -17,8 +17,9 @@
 use crate::agents::{self, AgentDef};
 use crate::config::{effective_window, Config, Effort};
 use crate::context::{is_overflow, message_tokens, tokens, trim_all_tools, trim_step};
+use crate::diff::{shown_path, MAX_DIFF_BYTES};
 use crate::hooks::{self, HookEvent, HookResult};
-use crate::jail::{unsafe_workspace, with_workspace};
+use crate::jail::{jail, unsafe_workspace, with_workspace};
 use crate::mcp::{self, McpServer, McpStatus};
 use crate::memory::{self, Embed};
 use crate::plugins;
@@ -33,7 +34,7 @@ use crate::tools::{self, WRITE_TOOLS};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -61,6 +62,17 @@ pub enum Event {
     },
     /// One streaming step's provider usage, as reported by the stream.
     Usage { input: u64, output: u64 },
+    /// A `write_file`/`edit_file` that succeeded, sent before its `ToolEnd`.
+    FileChanged {
+        /// Relative to the workspace, `/`-separated.
+        path: String,
+        /// `None`: the file is new.
+        before: Option<Vec<u8>>,
+        after: Vec<u8>,
+        /// Over `diff::MAX_DIFF_BYTES` or unreadable: the file changed, and
+        /// `before` and `after` are both left empty.
+        omitted: bool,
+    },
 }
 /// The event sink: `None` in headless runs, a channel sender in the GUI.
 pub type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
@@ -908,29 +920,39 @@ async fn run_call_inner(
     if ctx.headless && decision == Decision::Ask {
         decision = Decision::Denied("Scheduled run: no one to approve".to_string());
     }
-    let result = match decision {
+    let target = write_target(&call.name, &input);
+    match decision {
         // Denied calls never execute — and never reach PostToolUse, like the
         // AI SDK's rejected toolApproval.
         Decision::Denied(reason) => return (reason, false),
-        Decision::Run => exec(call, prepared, &input).await,
+        Decision::Run => {}
         Decision::Ask => {
             if used.contains(&call.id) {
                 return ("This tool approval was already used.".to_string(), false);
             }
+            let seen = target.as_deref().map(file_state);
             match approval(call.clone()).await {
-                Decision::Run => {
-                    used.insert(call.id.clone());
-                    exec(call, prepared, &input).await
-                }
+                Decision::Run => {}
                 Decision::Denied(reason) => return (reason, false),
                 // A callback answers yes or no; anything else is not an approval.
                 Decision::Ask => return ("Approval was not answered.".to_string(), false),
             }
+            used.insert(call.id.clone());
+            // The answer was about the file as it was when asked.
+            if target.as_deref().map(file_state) != seen {
+                return (
+                    "The file changed on disk while this call waited for approval, so nothing was written. Read the file again, then retry.".to_string(),
+                    false,
+                );
+            }
         }
-    };
+    }
+    // Only a listener needs the old content.
+    let watched = target.filter(|_| prepared.events.is_some());
+    let before = watched.as_deref().map(contents);
     // Tool errors land in the result without PostToolUse (the TS wrapper only
     // runs after a successful execute).
-    let out = match result {
+    let out = match exec(call, prepared, &input).await {
         Ok(o) => o,
         Err(e) => return (e, false),
     };
@@ -942,11 +964,55 @@ async fn run_call_inner(
         json!({ "tool_name": call.name, "tool_input": input, "tool_response": out }),
     )
     .await;
+    // Read after the hook, so a formatter's work is part of the change.
+    if let (Some(path), Some(before)) = (&watched, before) {
+        report_change(prepared, path, before);
+    }
     if post.context.is_empty() {
         (out, true)
     } else {
         (format!("{out}\n[hook] {}", post.context), true)
     }
+}
+
+/// The file a `write_file`/`edit_file` call is about, inside the jail.
+fn write_target(name: &str, input: &Value) -> Option<PathBuf> {
+    if !matches!(name, "write_file" | "edit_file") {
+        return None;
+    }
+    jail(input.get("path")?.as_str()?).ok()
+}
+
+/// Everything an approval depends on; a missing file is a state too.
+fn file_state(path: &Path) -> Result<Vec<u8>, std::io::ErrorKind> {
+    std::fs::read(path).map_err(|e| e.kind())
+}
+
+/// A file's bytes for [`Event::FileChanged`]: `Some(None)` if there is no file,
+/// `None` if it is too big or can't be read.
+fn contents(path: &Path) -> Option<Option<Vec<u8>>> {
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Ok(m) if m.len() <= MAX_DIFF_BYTES as u64 => std::fs::read(path).ok().map(Some),
+        _ => None,
+    }
+}
+
+fn report_change(prepared: &Prepared, path: &Path, before: Option<Option<Vec<u8>>>) {
+    let (before, after, omitted) = match (before, contents(path)) {
+        (_, Some(None)) => return, // a hook removed it
+        (Some(before), Some(Some(after))) => (before, after, false),
+        _ => (None, Vec::new(), true),
+    };
+    emit(
+        prepared,
+        Event::FileChanged {
+            path: shown_path(path),
+            before,
+            after,
+            omitted,
+        },
+    );
 }
 
 /// Hooks around a tool call, off the async thread: they can take 30 seconds,
@@ -1196,7 +1262,7 @@ mod tests {
             .filter_map(|e| match e {
                 Event::ToolStart { name, .. } => Some((name.as_str(), false)),
                 Event::ToolEnd { name, ok, .. } => Some((name.as_str(), *ok)),
-                Event::Usage { .. } => None,
+                Event::Usage { .. } | Event::FileChanged { .. } => None,
             })
             .collect();
         assert_eq!(names, vec![("write_file", false), ("write_file", true)]);
@@ -2436,5 +2502,181 @@ mod tests {
         drop(ws);
         let err = prepare(&cfg, "go", PrepareOpts::default()).await.err();
         assert!(err.unwrap_or_default().contains("no longer exists"));
+    }
+
+    /// The model makes `calls` one per step, then says "done".
+    fn calls_mock(calls: Vec<(&'static str, Value)>) -> crate::test_support::MockServer {
+        spawn_mock(Arc::new(move |r: &crate::test_support::Record| {
+            let body: Value = serde_json::from_str(&r.body).unwrap();
+            let done = body["messages"]
+                .as_array()
+                .map_or(0, |ms| ms.iter().filter(|m| m["role"] == "tool").count());
+            let turn = match calls.get(done) {
+                Some((name, args)) => {
+                    tool_turn(&[(&format!("call_{done}"), name, args.clone())])
+                }
+                None => text_turn("done"),
+            };
+            (200, "text/event-stream".into(), turn)
+        }))
+    }
+
+    struct Ran {
+        /// Tool results, in call order.
+        results: Vec<String>,
+        /// The `FileChanged` events.
+        changes: Vec<Event>,
+    }
+
+    /// One whole turn of `calls`.
+    async fn run_calls(
+        cfg: &Config,
+        opts: PrepareOpts,
+        script: &Arc<Script>,
+        calls: Vec<(&'static str, Value)>,
+    ) -> Ran {
+        let mock = calls_mock(calls);
+        let mut prepared = prepare(cfg, "go", opts).await.expect("prepare");
+        let changes: Arc<Mutex<Vec<Event>>> = Arc::default();
+        prepared.events = Some(Arc::new({
+            let changes = Arc::clone(&changes);
+            move |e| {
+                if matches!(e, Event::FileChanged { .. }) {
+                    changes.lock().unwrap().push(e);
+                }
+            }
+        }));
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        run_turn(
+            &client,
+            &prepared,
+            "go",
+            Effort::Medium,
+            &script.cb(),
+            &mut |_| {},
+        )
+        .await
+        .expect("turn");
+        let reqs = mock.requests.lock().unwrap();
+        let last: Value = serde_json::from_str(&reqs.last().unwrap().body).unwrap();
+        let results = last["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap().to_string())
+            .collect();
+        let changes = changes.lock().unwrap().clone();
+        Ran { results, changes }
+    }
+
+    fn changed(path: &str, before: Option<&str>, after: &str) -> Event {
+        Event::FileChanged {
+            path: path.into(),
+            before: before.map(|b| b.as_bytes().to_vec()),
+            after: after.as_bytes().to_vec(),
+            omitted: false,
+        }
+    }
+
+    /// Nobody approves one thing and gets another: a file that moved on while
+    /// the question was open is left alone, a missing file counting as a state.
+    #[tokio::test]
+    async fn changed_since_approval() {
+        let ws = workspace();
+        std::fs::write(ws.path().join("a.txt"), "old").unwrap();
+        std::fs::write(ws.path().join("b.txt"), "old").unwrap();
+        let root = ws.path().to_path_buf();
+        let script = Script::new(vec![Decision::Run; 3]).with_hook(Box::new(move |call| {
+            // Someone else edits, creates and deletes while the user reads.
+            match call.id.as_str() {
+                "call_0" => std::fs::write(root.join("a.txt"), "old, theirs").unwrap(),
+                "call_1" => std::fs::write(root.join("new.txt"), "theirs").unwrap(),
+                _ => std::fs::remove_file(root.join("b.txt")).unwrap(),
+            }
+        }));
+        let ran = run_calls(
+            &config(&ws),
+            PrepareOpts::default(),
+            &script,
+            vec![
+                (
+                    "edit_file",
+                    json!({ "path": "a.txt", "old_string": "old", "new_string": "mine" }),
+                ),
+                ("write_file", json!({ "path": "new.txt", "content": "mine" })),
+                ("write_file", json!({ "path": "b.txt", "content": "mine" })),
+            ],
+        )
+        .await;
+
+        let read = |f: &str| std::fs::read_to_string(ws.path().join(f));
+        assert_eq!(read("a.txt").unwrap(), "old, theirs");
+        assert_eq!(read("new.txt").unwrap(), "theirs");
+        assert!(read("b.txt").is_err(), "a deleted file was written back");
+        assert_eq!(ran.results.len(), 3);
+        for r in &ran.results {
+            assert!(r.contains("nothing was written. Read the file again"), "{r}");
+        }
+        assert!(ran.changes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn denied_write_reports_no_change() {
+        let ws = workspace();
+        let ran = run_calls(
+            &config(&ws),
+            PrepareOpts::default(),
+            &Script::new(vec![Decision::Denied("no".into())]),
+            vec![
+                ("write_file", json!({ "path": "a.txt", "content": "x" })),
+                // Allowed, but fails: there is nothing to edit.
+                (
+                    "edit_file",
+                    json!({ "path": "a.txt", "old_string": "x", "new_string": "y" }),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(ran.results[0], "no");
+        assert!(ran.changes.is_empty(), "{:?}", ran.changes);
+    }
+
+    #[tokio::test]
+    async fn successful_writes_report_before_and_after() {
+        let ws = workspace();
+        let big = "x".repeat(crate::diff::MAX_DIFF_BYTES + 1);
+        std::fs::write(ws.path().join("big.txt"), &big).unwrap();
+        let cfg = Config {
+            mode: crate::config::Mode::Auto,
+            ..config(&ws)
+        };
+        let ran = run_calls(
+            &cfg,
+            PrepareOpts::default(),
+            &Script::new(vec![]),
+            vec![
+                ("write_file", json!({ "path": "./d/a.txt", "content": "one" })),
+                (
+                    "edit_file",
+                    json!({ "path": "d/a.txt", "old_string": "one", "new_string": "two" }),
+                ),
+                ("write_file", json!({ "path": "big.txt", "content": "small" })),
+            ],
+        )
+        .await;
+        assert_eq!(
+            ran.changes,
+            vec![
+                changed("d/a.txt", None, "one"),
+                changed("d/a.txt", Some("one"), "two"),
+                Event::FileChanged {
+                    path: "big.txt".into(),
+                    before: None,
+                    after: Vec::new(),
+                    omitted: true,
+                },
+            ]
+        );
     }
 }
