@@ -502,3 +502,56 @@ fn long_reply_is_saved_while_streaming() {
     std::thread::sleep(every * 5);
     assert!(!history::chat_exists("c1"));
 }
+
+/// Whether the process is still doing anything: a zombie has ended.
+#[cfg(unix)]
+fn alive(pid: &str) -> bool {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+/// Stop ends what the command started, not only the shell (#138).
+#[cfg(unix)]
+#[test]
+fn stop_ends_grandchildren() {
+    let server = serve(|_, _| {
+        let command = "sh -c 'sleep 60 & echo $! > pid.txt; wait'";
+        call("b1", "bash", json!({ "command": command }))
+    });
+    let rig = Rig::new(&server);
+    rig.send("go");
+    rig.run_until("the ask", |e| matches!(e, Ev::Approval { .. }));
+    let file = rig.ws.path().join("pid.txt");
+    let pid = || std::fs::read_to_string(&file).unwrap_or_default();
+    wait("the grandchild", || pid().ends_with('\n'));
+    let pid = pid().trim().to_string();
+    assert!(alive(&pid));
+    rig.engine.send(Cmd::Cancel);
+    wait("the grandchild to end", || !alive(&pid));
+}
+
+/// The Windows twin: a ping that keeps writing until something ends it.
+#[cfg(windows)]
+#[test]
+fn stop_ends_grandchildren() {
+    let server = serve(|_, _| {
+        let command = "start /b ping -n 60 127.0.0.1 > ticks.txt & ping -n 60 127.0.0.1 >nul";
+        call("b1", "bash", json!({ "command": command }))
+    });
+    let rig = Rig::new(&server);
+    rig.send("go");
+    rig.run_until("the ask", |e| matches!(e, Ev::Approval { .. }));
+    let file = rig.ws.path().join("ticks.txt");
+    let size = || std::fs::metadata(&file).map_or(0, |m| m.len());
+    wait("the grandchild", || size() > 0);
+    rig.engine.send(Cmd::Cancel);
+    rig.run_until("Saved", |e| matches!(e, Ev::Saved { .. }));
+    std::thread::sleep(Duration::from_millis(500));
+    let stopped_at = size();
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(size(), stopped_at, "ping is still writing");
+}

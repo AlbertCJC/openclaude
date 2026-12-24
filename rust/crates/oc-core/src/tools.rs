@@ -265,6 +265,23 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String, String> {
 
 // ---- bash -----------------------------------------------------------------
 
+/// How long the output pipes may stay open after the shell has ended.
+const PIPE_GRACE: Duration = Duration::from_millis(500);
+
+/// Wait up to `PIPE_GRACE` for the readers to reach the end of their pipes.
+fn drained(readers: &[std::thread::JoinHandle<()>], cancel: &AtomicBool) -> bool {
+    let end = Instant::now() + PIPE_GRACE;
+    loop {
+        if readers.iter().all(|r| r.is_finished()) {
+            return true;
+        }
+        if Instant::now() >= end || cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Run a command to completion (or `timeout_ms`): stdout and stderr captured
 /// separately (Node `exec` buffers each), stdout first at composition time.
 fn run_shell(
@@ -273,9 +290,7 @@ fn run_shell(
     timeout_ms: u64,
     cancel: &AtomicBool,
 ) -> Result<(String, String, String), String> {
-    let mut child = jobs::shell_command(command, cwd)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    let (mut child, tree) = jobs::spawn_tree(command, cwd).map_err(|e| e.to_string())?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let out_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
@@ -295,7 +310,7 @@ fn run_shell(
         match child.try_wait() {
             Ok(Some(st)) => break (Some(st.code().unwrap_or(-1)), false),
             Ok(None) if Instant::now() >= deadline || cancel.load(Ordering::Relaxed) => {
-                jobs::kill_tree(&mut child);
+                tree.kill(&mut child);
                 let _ = child.wait();
                 break (None, true);
             }
@@ -303,20 +318,32 @@ fn run_shell(
             Err(_) => break (None, false),
         }
     };
-    for r in readers {
-        let _ = r.join();
+    // A process the command left behind can hold the pipes open for good, so
+    // the readers are never joined: it gets a moment, then it is ended. One
+    // that closed them was detached on purpose and keeps running.
+    let done = drained(&readers, cancel);
+    let left_running = !done && !timed_out;
+    if !done {
+        tree.kill(&mut child);
+        drained(&readers, cancel);
+    } else if !timed_out {
+        tree.release();
     }
     let out = out_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let err = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     // TS suffix: `[exit N]` for a non-zero code, `[exit error]` when the
     // process was killed (timeout) or died without a code.
-    let suffix = if timed_out || exit.is_none() {
+    let mut suffix = if timed_out || exit.is_none() {
         "\n[exit error]".to_string()
     } else if let Some(0) = exit {
         String::new()
     } else {
         format!("\n[exit {}]", exit.unwrap_or_default())
     };
+    if left_running {
+        suffix
+            .push_str("\n[processes still running were ended; use run_in_background to keep them]");
+    }
     Ok((out, err, suffix))
 }
 
@@ -1119,6 +1146,56 @@ mod tests {
             &AtomicBool::new(false)
         )
         .is_ok());
+    }
+
+    fn timed(command: &str, timeout_ms: u64) -> (String, Duration) {
+        let start = Instant::now();
+        let never = AtomicBool::new(false);
+        let (out, err, suffix) =
+            run_shell(command, &jail::workspace(), timeout_ms, &never).unwrap();
+        (format!("{out}{err}{suffix}"), start.elapsed())
+    }
+
+    /// A child left holding the output pipe must not hang the tool (#138).
+    #[test]
+    fn a_leftover_child_does_not_hang_the_command() {
+        let _dir = setup();
+        #[cfg(windows)]
+        let command = "start /b ping -n 60 127.0.0.1 & echo done";
+        #[cfg(not(windows))]
+        let command = "sleep 60 & echo done";
+        let (out, took) = timed(command, 30_000);
+        assert!(out.contains("done"), "{out}");
+        assert!(out.contains("run_in_background"), "{out}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    /// The timeout ends the whole tree, so its pipes close.
+    #[test]
+    fn a_timeout_ends_grandchildren() {
+        let _dir = setup();
+        #[cfg(windows)]
+        let command = "start /b ping -n 60 127.0.0.1 & ping -n 60 127.0.0.1 >nul";
+        #[cfg(not(windows))]
+        let command = "sleep 60 & sleep 60";
+        let (out, took) = timed(command, 300);
+        assert!(out.ends_with("[exit error]"), "{out}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    /// A child that let go of the output pipes was detached on purpose.
+    #[cfg(unix)]
+    #[test]
+    fn a_detached_child_outlives_the_command() {
+        let dir = setup();
+        timed("(sleep 1; echo x > late.txt) >/dev/null 2>&1 &", 10_000);
+        let late = jail::workspace().join("late.txt");
+        let end = Instant::now() + Duration::from_secs(10);
+        while !late.exists() {
+            assert!(Instant::now() < end, "the child was ended");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(dir);
     }
 
     /// fetchPublic #8: private/loopback targets are refused before any dial.
