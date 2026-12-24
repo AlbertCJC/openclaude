@@ -21,6 +21,11 @@ impl eframe::App for App {
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
+
+    /// Closing the window, tray Quit and Setup all end here.
+    fn on_exit(&mut self) {
+        self.engine.shutdown(std::time::Duration::from_secs(2));
+    }
 }
 
 impl App {

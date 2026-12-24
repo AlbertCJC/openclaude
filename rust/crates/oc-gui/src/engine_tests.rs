@@ -25,6 +25,8 @@ enum Reply {
     /// Accept the request and never answer; counts in `closed` once the
     /// client hangs up.
     Hang,
+    /// Stream this text and then nothing more, like a reply still being written.
+    Stall(&'static str),
 }
 
 struct Server {
@@ -97,6 +99,17 @@ fn answer(
         Reply::Sse(b) => send(&mut s, 200, "text/event-stream", &b),
         Reply::Status(c, b) => send(&mut s, c, "application/json", b),
         Reply::Hang => {
+            while s.read(&mut tmp).is_ok_and(|n| n > 0) {}
+            closed.fetch_add(1, Ordering::SeqCst);
+        }
+        Reply::Stall(t) => {
+            // No Content-Length: the body lasts as long as the connection.
+            let chunk = json!({"id":"1","object":"chat.completion.chunk","created":0,"model":"x",
+                "choices":[{"index":0,"delta":{"role":"assistant","content":t},"finish_reason":null}]});
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 X\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\n"
+            );
             while s.read(&mut tmp).is_ok_and(|n| n > 0) {}
             closed.fetch_add(1, Ordering::SeqCst);
         }
@@ -453,4 +466,39 @@ fn stop_on_the_approval_card_says_not_run() {
     rig.run_until("Saved", |e| matches!(e, Ev::Saved { .. }));
     drop(reply);
     assert_eq!(saved()[1]["parts"][0]["output"], crate::logic::NOT_RUN_TOOL);
+}
+
+/// Closing the app mid-reply keeps the text that had arrived (#136).
+#[test]
+fn quit_during_reply_saves_partial_text() {
+    let server = serve(|_, _| Reply::Stall("two words"));
+    let rig = Rig::new(&server);
+    rig.seed_history();
+    rig.send("go");
+    rig.run_until("text", |e| matches!(e, Ev::TextDelta(_)));
+    assert!(rig.engine.shutdown(Duration::from_secs(2)));
+    let msgs = saved();
+    assert_eq!(msgs.len(), 4, "{msgs:?}");
+    assert_eq!(msgs[3]["parts"].as_array().unwrap().len(), 1, "{msgs:?}");
+    assert_eq!(msgs[3]["parts"][0]["text"], "two words");
+}
+
+/// A crash or power cut loses little: text is written while it streams, and
+/// those writes never undo a delete.
+#[test]
+fn long_reply_is_saved_while_streaming() {
+    let server = serve(|_, _| Reply::Stall("two words"));
+    let mut rig = Rig::new(&server);
+    let every = Duration::from_millis(20);
+    rig.engine = Engine::with_autosave(Arc::new(|| {}), every);
+    rig.seed_history();
+    rig.send("go");
+    wait("the periodic save", || saved().len() == 4);
+    assert_eq!(saved()[3]["parts"][0]["text"], "two words");
+    rig.engine.send(Cmd::Delete {
+        chat_id: "c1".into(),
+    });
+    rig.run_until("Saved", |e| matches!(e, Ev::Saved { .. }));
+    std::thread::sleep(every * 5);
+    assert!(!history::chat_exists("c1"));
 }

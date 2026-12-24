@@ -15,6 +15,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 use crate::logic::{
@@ -44,6 +45,8 @@ pub enum Cmd {
         chat_id: String,
         workspace: String,
     },
+    /// The app is closing: stop and save the running turn, then answer.
+    Shutdown { done: Sender<()> },
     /// Delete a chat; its running turn, if any, is stopped and not saved.
     Delete { chat_id: String },
     /// Refresh the model catalog (providers with a key, plus local servers).
@@ -147,8 +150,15 @@ pub struct Engine {
     supervisor: tokio::task::JoinHandle<()>,
 }
 
+/// How often a reply that is still streaming is written to its chat.
+const AUTOSAVE: Duration = Duration::from_secs(5);
+
 impl Engine {
     pub fn new(repaint: Repaint) -> Self {
+        Self::with_autosave(repaint, AUTOSAVE)
+    }
+
+    pub fn with_autosave(repaint: Repaint, every: Duration) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -156,7 +166,7 @@ impl Engine {
             .expect("tokio runtime");
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
         let (ev_tx, ev_rx) = mpsc::channel::<Marked>();
-        let supervisor = rt.spawn(supervisor(cmd_rx, ev_tx, repaint));
+        let supervisor = rt.spawn(supervisor(cmd_rx, ev_tx, repaint, every));
         Engine {
             rt,
             cmd_tx,
@@ -167,6 +177,14 @@ impl Engine {
 
     pub fn send(&self, cmd: Cmd) {
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// Save the running turn before the process ends; false when that took
+    /// longer than `wait`.
+    pub fn shutdown(&self, wait: Duration) -> bool {
+        let (done, saved) = mpsc::channel();
+        self.send(Cmd::Shutdown { done });
+        saved.recv_timeout(wait).is_ok()
     }
 
     /// Everything the engine posted since the last frame.
@@ -197,6 +215,8 @@ struct LiveTurn {
     base: Vec<Value>,
     user: Value,
     rec: TurnRec,
+    /// How much of `rec.text` the last save wrote.
+    saved: usize,
 }
 
 impl LiveTurn {
@@ -211,7 +231,18 @@ impl LiveTurn {
         })
         .map_err(|e| format!("This chat couldn't be saved: {e}"))?;
         self.title = None;
+        self.saved = self.rec.text.len();
         Ok(())
+    }
+}
+
+/// Write the text that streamed in since the last save. Done under the lock,
+/// so it can't land after the final save or a delete has taken the turn.
+fn autosave(live: &Live) {
+    if let Some(t) = lock(live).as_mut() {
+        if t.rec.text.len() != t.saved {
+            let _ = t.save(); // the final save reports a lasting problem
+        }
     }
 }
 
@@ -257,11 +288,15 @@ async fn supervisor(
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
     ev_tx: Sender<Marked>,
     repaint: Repaint,
+    every: Duration,
 ) {
     let mut slot = TurnSlot::default();
     while let Some(cmd) = cmd_rx.recv().await {
         // One turn at a time: a new one replaces (and saves) the old.
-        if matches!(cmd, Cmd::Cancel | Cmd::Send { .. } | Cmd::Compact { .. }) {
+        if matches!(
+            cmd,
+            Cmd::Cancel | Cmd::Send { .. } | Cmd::Compact { .. } | Cmd::Shutdown { .. }
+        ) {
             if let Some((chat_id, saved)) = slot.cancel().await {
                 let tagged = Tagged::new(ev_tx.clone(), 0);
                 match saved {
@@ -273,6 +308,10 @@ async fn supervisor(
         let rp = Arc::clone(&repaint);
         match cmd {
             Cmd::Cancel => {}
+            Cmd::Shutdown { done } => {
+                let _ = done.send(());
+                break; // nothing may start once the app is closing
+            }
             Cmd::Delete { chat_id } => {
                 if slot.is_running(&chat_id) {
                     slot.abort().await;
@@ -323,7 +362,7 @@ async fn supervisor(
                     chat_id.clone(),
                     tokio::spawn(async move {
                         run_send(
-                            chat_id, prompt, skill, files, workspace, live2, &tagged, &rp,
+                            chat_id, prompt, skill, files, workspace, live2, every, &tagged, &rp,
                         )
                         .await;
                     }),
@@ -391,6 +430,7 @@ async fn run_send(
     files: Vec<String>,
     workspace: String,
     live: Live,
+    every: Duration,
     ev: &Tagged,
     repaint: &Repaint,
 ) {
@@ -427,6 +467,7 @@ async fn run_send(
         base,
         user: user_value(&user_id, &prompt),
         rec: TurnRec::default(),
+        saved: 0,
     };
     if let Err(e) = turn.save() {
         emit(ev, repaint, Ev::Error(e));
@@ -627,20 +668,28 @@ async fn run_send(
             let ev = ev.clone();
             let rp = Arc::clone(repaint);
             let live = Arc::clone(&live);
-            agent::run_turn(
+            let mut on_text = |t: &str| {
+                if let Some(turn) = lock(&live).as_mut() {
+                    turn.rec.text.push_str(t);
+                }
+                emit(&ev, &rp, Ev::TextDelta(t.to_string()));
+            };
+            let run = agent::run_turn(
                 &client,
                 &prepared,
                 &prompt,
                 cfg.effort,
                 &approval,
-                &mut |t: &str| {
-                    if let Some(turn) = lock(&live).as_mut() {
-                        turn.rec.text.push_str(t);
-                    }
-                    emit(&ev, &rp, Ev::TextDelta(t.to_string()));
-                },
-            )
-            .await
+                &mut on_text,
+            );
+            tokio::pin!(run);
+            // The timer lives in this task, so Stop ends both together.
+            loop {
+                tokio::select! {
+                    result = &mut run => break result,
+                    _ = tokio::time::sleep(every) => autosave(&live),
+                }
+            }
         };
 
         match result {
