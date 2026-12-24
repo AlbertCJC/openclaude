@@ -11,7 +11,7 @@ use crate::prompt::home_dir;
 use indexmap::IndexMap;
 use regex::{Captures, Regex};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -119,12 +119,12 @@ pub fn parse_frontmatter(text: &str) -> (IndexMap<String, Fm>, String) {
     let raw = cap[1].to_string();
     let body = text[cap.get(0).expect("full match").end()..].to_string();
 
-    let kv = re(r"^([\w-]+):\s*(.*)$");
-    let next_kv = re(r"^[\w-]+:");
-    let block_line = re(r"^(\s+\S|\s*$)");
-    let dash_item = re(r"^\s*-\s");
-    let folded = re(r"^[>|][-+]?$");
-    let inline_list = re(r"^\[.*\]$");
+    static KV: LazyLock<Regex> = LazyLock::new(|| re(r"^([\w-]+):\s*(.*)$"));
+    static NEXT_KV: LazyLock<Regex> = LazyLock::new(|| re(r"^[\w-]+:"));
+    static BLOCK_LINE: LazyLock<Regex> = LazyLock::new(|| re(r"^(\s+\S|\s*$)"));
+    static DASH_ITEM: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*-\s"));
+    static FOLDED: LazyLock<Regex> = LazyLock::new(|| re(r"^[>|][-+]?$"));
+    static INLINE_LIST: LazyLock<Regex> = LazyLock::new(|| re(r"^\[.*\]$"));
 
     let lines: Vec<&str> = raw
         .split('\n')
@@ -133,7 +133,7 @@ pub fn parse_frontmatter(text: &str) -> (IndexMap<String, Fm>, String) {
     let mut fm: IndexMap<String, Fm> = IndexMap::new();
     let mut i = 0;
     while i < lines.len() {
-        let Some(caps) = kv.captures(lines[i]) else {
+        let Some(caps) = KV.captures(lines[i]) else {
             i += 1;
             continue;
         };
@@ -141,25 +141,25 @@ pub fn parse_frontmatter(text: &str) -> (IndexMap<String, Fm>, String) {
         let v = caps[2].to_string();
         let mut block: Vec<String> = Vec::new();
         while i + 1 < lines.len()
-            && block_line.is_match(lines[i + 1])
-            && !next_kv.is_match(lines[i + 1])
+            && BLOCK_LINE.is_match(lines[i + 1])
+            && !NEXT_KV.is_match(lines[i + 1])
         {
             i += 1;
             block.push(lines[i].to_string());
         }
-        if folded.is_match(&v) {
+        if FOLDED.is_match(&v) {
             let sep = if v.starts_with('>') { " " } else { "\n" };
             let joined = block.iter().map(|l| l.trim()).collect::<Vec<_>>().join(sep);
             fm.insert(k, Fm::Str(joined.trim().to_string()));
-        } else if v.is_empty() && block.iter().any(|l| dash_item.is_match(l)) {
+        } else if v.is_empty() && block.iter().any(|l| DASH_ITEM.is_match(l)) {
             let items = block
                 .iter()
-                .filter(|l| dash_item.is_match(l))
-                .map(|l| unquote(dash_item.replace(l, "").as_ref()))
+                .filter(|l| DASH_ITEM.is_match(l))
+                .map(|l| unquote(DASH_ITEM.replace(l, "").as_ref()))
                 .filter(|s| !s.is_empty())
                 .collect();
             fm.insert(k, Fm::List(items));
-        } else if inline_list.is_match(&v) {
+        } else if INLINE_LIST.is_match(&v) {
             let items = v[1..v.len() - 1]
                 .split(',')
                 .map(unquote)
@@ -183,8 +183,9 @@ fn unquote(s: &str) -> String {
     let b = t.as_bytes();
     if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] {
         let inner = &t[1..t.len() - 1];
+        static ESCAPED: LazyLock<Regex> = LazyLock::new(|| re(r#"\\(["\\])"#));
         return if b[0] == b'"' {
-            re(r#"\\(["\\])"#).replace_all(inner, "$1").into_owned()
+            ESCAPED.replace_all(inner, "$1").into_owned()
         } else {
             inner.replace("''", "'")
         };

@@ -95,6 +95,9 @@ pub struct App {
     /// A menu asked for by its shortcut, until the message box opens it.
     pub menu_key: Option<crate::shortcuts::Action>,
     pub show_shortcuts: bool,
+    /// The slash menu's commands and the folder they are for, while it is
+    /// open: listing them reads every skill file, too slow for each frame.
+    pub slash: Option<(String, Vec<Command>)>,
     /// Wakes the window when a background thread has a result.
     pub ctx: egui::Context,
     /// P4b: which panel owns the main area.
@@ -169,6 +172,7 @@ impl App {
             setup: None,
             menu_key: None,
             show_shortcuts: false,
+            slash: None,
             ctx: context,
             view: View::Chat,
             st: Default::default(),
@@ -662,21 +666,28 @@ impl App {
     }
 
     /// The slash menu's rows for the current input (empty = closed).
-    pub fn slash_menu(&self) -> Vec<usize> {
-        slash_matches(
-            &self.cur().composer,
-            &commands::slash_commands(&self.chat_cfg(&self.active)),
-        )
+    pub fn slash_menu(&mut self) -> Vec<usize> {
+        if !logic::slash_open(&self.cur().composer) {
+            self.slash = None;
+            return Vec::new();
+        }
+        let ws = &self.cur().workspace;
+        if self.slash.as_ref().is_none_or(|(at, _)| at != ws) {
+            let cfg = self.chat_cfg(&self.active);
+            let cmds = commands::slash_commands(&cfg);
+            self.slash = Some((cfg.workspace, cmds));
+        }
+        let cmds = self.slash.as_ref().map_or(&[][..], |(_, cmds)| cmds);
+        slash_matches(&self.cur().composer, cmds)
     }
 
     /// Enter/Tab on the highlighted slash row: replace the composer, or
     /// submit when the input already is exactly `/name`.
     pub fn slash_pick(&mut self, submit_instead: bool) {
-        let cmds = commands::slash_commands(&self.chat_cfg(&self.active));
-        let matches = slash_matches(&self.cur().composer, &cmds);
-        if matches.is_empty() {
+        let matches = self.slash_menu();
+        let Some((_, cmds)) = self.slash.as_ref().filter(|_| !matches.is_empty()) else {
             return;
-        }
+        };
         let cmd: &Command = &cmds[matches[self.cur().slash_idx % matches.len()]];
         match slash_insert(&self.cur().composer, cmd) {
             Some(insert) => {

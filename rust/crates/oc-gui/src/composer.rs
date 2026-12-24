@@ -572,9 +572,11 @@ impl App {
         if menu.is_empty() {
             return;
         }
-        let cmds = oc_core::commands::slash_commands(&self.cfg);
+        let Some((_, cmds)) = &self.slash else {
+            return;
+        };
+        let mut hit = None;
         let idx = self.cur().slash_idx % menu.len();
-        let mut pick = false;
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::vertical()
@@ -585,13 +587,13 @@ impl App {
                         let args = c.args.as_ref().map(|a| format!(" {a}"));
                         let text = format!("/{}{}", c.name, args.unwrap_or_default());
                         if theme::slash_row(ui, &text, &c.desc, row == idx) {
-                            self.cur_mut().slash_idx = row;
-                            pick = true;
+                            hit = Some(row);
                         }
                     }
                 });
         });
-        if pick {
+        if let Some(row) = hit {
+            self.cur_mut().slash_idx = row;
             self.slash_pick(false);
         }
     }

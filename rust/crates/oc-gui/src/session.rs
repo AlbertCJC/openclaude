@@ -341,6 +341,26 @@ mod tests {
 
     const DONE: Ev = Ev::TurnDone { stats: None };
 
+    /// The menu is asked for on every frame, so it must not read the disk each
+    /// time: that made the whole window stutter.
+    #[test]
+    fn slash_menu_reads_the_commands_once_while_open() {
+        let mut r = rig();
+        let dir = std::path::Path::new(&r.app.cur().workspace).join(".claude/commands");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("zz-one.md"), "One").unwrap();
+        r.app.cur_mut().composer = "/zz-".into();
+        assert_eq!(r.app.slash_menu().len(), 1);
+        std::fs::write(dir.join("zz-two.md"), "Two").unwrap();
+        assert_eq!(r.app.slash_menu().len(), 1, "read again while open");
+
+        // Closing it forgets the list, so new commands show up next time.
+        r.app.cur_mut().composer = "hello".into();
+        assert!(r.app.slash_menu().is_empty());
+        r.app.cur_mut().composer = "/zz-".into();
+        assert_eq!(r.app.slash_menu().len(), 2);
+    }
+
     #[test]
     fn event_goes_to_its_own_session() {
         let mut r = rig();

@@ -96,6 +96,9 @@ impl App {
     /// Runs before the widgets, so a menu that is open keeps its Escape.
     pub fn shortcuts(&mut self, ctx: &egui::Context) {
         let menu = egui::Popup::is_any_open(ctx) || self.renaming.is_some() || self.show_shortcuts;
+        if self.view != View::Chat {
+            self.slash = None; // a panel can change which commands there are
+        }
         let slash = self.view == View::Chat && !self.slash_menu().is_empty();
         // Ctrl+Tab also matches with Shift held, so Shift goes first.
         let mut table: Vec<_> = SHORTCUTS

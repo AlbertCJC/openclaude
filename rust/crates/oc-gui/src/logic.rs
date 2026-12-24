@@ -153,10 +153,14 @@ pub fn recall(
 
 // ------------------------------------------------------------- slash menu
 
-/// The menu while the composer holds `/word` with no space yet (TS
-/// `slashQuery`): prefix matches on the name, or on the part after `:`.
+/// Whether the composer holds `/word` with no space yet (TS `slashQuery`).
+pub fn slash_open(input: &str) -> bool {
+    input.starts_with('/') && !input.contains(char::is_whitespace)
+}
+
+/// The menu's rows: prefix matches on the name, or on the part after `:`.
 pub fn slash_matches(input: &str, cmds: &[Command]) -> Vec<usize> {
-    if !input.starts_with('/') || input.contains(char::is_whitespace) {
+    if !slash_open(input) {
         return Vec::new();
     }
     let q = &input[1..];

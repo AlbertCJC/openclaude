@@ -99,42 +99,25 @@ pub fn parse_command(text: &str, all: &[Command]) -> Option<(String, String)> {
     Some((cmd.name.clone(), caps[2].trim().to_string()))
 }
 
-/// Custom `.claude/commands/*.md` (project + user roots) as commands.
-fn custom_commands(c: &Config) -> Vec<Command> {
-    list_skills(c)
-        .into_iter()
-        .filter(|s| s.kind == RootKind::Commands)
-        .map(|s| Command {
-            name: s.name.clone(),
-            args: s.arg_hint.clone(),
-            desc: s.description.clone(),
-            skill: false,
-            source: Some(format!("{:?}", s.source).to_lowercase()),
-        })
-        .collect()
-}
-
-/// Skills listed as commands (CLI-side listing; the GUI slash menu is P4).
-fn skill_commands(c: &Config) -> Vec<Command> {
-    list_skills(c)
-        .into_iter()
-        .filter(|s| s.kind == RootKind::Skills && s.user)
-        .map(|s| Command {
-            name: s.name.clone(),
-            args: s.arg_hint.clone(),
-            desc: s.description.clone(),
-            skill: true,
-            source: Some(format!("{:?}", s.source).to_lowercase()),
-        })
-        .collect()
-}
-
 /// Everything a slash menu would offer: built-ins, custom command files,
-/// user-invocable skills.
+/// user-invocable skills. Reads every skill file, so not for each frame.
 pub fn slash_commands(c: &Config) -> Vec<Command> {
+    let found = list_skills(c);
+    let of = |kind: RootKind| {
+        found
+            .iter()
+            .filter(move |s| s.kind == kind && (kind == RootKind::Commands || s.user))
+            .map(move |s| Command {
+                name: s.name.clone(),
+                args: s.arg_hint.clone(),
+                desc: s.description.clone(),
+                skill: kind == RootKind::Skills,
+                source: Some(format!("{:?}", s.source).to_lowercase()),
+            })
+    };
     let mut out = builtin_commands();
-    out.extend(custom_commands(c));
-    out.extend(skill_commands(c));
+    out.extend(of(RootKind::Commands));
+    out.extend(of(RootKind::Skills));
     out
 }
 
