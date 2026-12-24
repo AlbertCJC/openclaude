@@ -132,6 +132,7 @@ Releases are not signed yet: the Windows files (`OpenClaude.exe` and `OpenClaude
 
 - **Your chats go to the provider you chose** in Settings. Keys are stored on your computer, encrypted with a key tied to your user account and machine.
 - **Web tools** (`web_search`, `web_fetch`) contact the sites and search services you use. Nothing else is sent to them.
+- **What you add yourself** (MCP servers, plugins, hooks and your own skills) can contact other services. Installing or updating a plugin downloads it from its marketplace.
 - **Update check:** once a day the app asks GitHub for the latest version. Turn this off in Settings, and the app makes no such request.
 - **Nothing is sent to the project.** There is no telemetry, analytics or crash reporting.
 
