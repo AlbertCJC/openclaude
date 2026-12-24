@@ -3322,15 +3322,15 @@ mod tests {
         let wide = get(400_000).await;
         assert!(wide.system.contains(&"R".repeat(15_000)));
         assert!(wide.notice.is_none());
-        let tiny = get(8_000).await;
-        assert_eq!(tiny.window, 8_000);
+        let tiny = get(4_000).await;
+        assert_eq!(tiny.window, 4_000);
         assert!(!tiny.system.contains(&"R".repeat(1_001)));
         assert!(tiny.system.contains("read_file CLAUDE.md has the rest"));
         assert!(tiny.system.contains("# Instruction boundary"));
         assert!(tiny.system.contains("# Default skill: working-rules"));
         assert!(tiny.system.lines().any(|l| l == "- pdf"), "names only");
-        assert!(tiny.notice.expect("told").contains("8000 tokens"));
-        assert!(get(8_000).await.notice.is_none(), "told once");
+        assert!(tiny.notice.expect("told").contains("4000 tokens"));
+        assert!(get(4_000).await.notice.is_none(), "told once");
     }
 
     #[tokio::test]

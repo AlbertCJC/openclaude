@@ -234,10 +234,10 @@ async function main() {
   const cfg = await loadConfig();
   const wide = await prepareAgent({ ...cfg, contextWindow: 400000 }, 'hi', { chatId: 'cap' });
   assert(wide.system.includes('R'.repeat(15000)) && /^- pdf: .{130}/m.test(wide.system) && !wide.notice, 'a large window gets everything');
-  const tiny = await prepareAgent({ ...cfg, contextWindow: 8000 }, 'hi', { chatId: 'cap' });
+  const tiny = await prepareAgent({ ...cfg, contextWindow: 4000 }, 'hi', { chatId: 'cap' });
   assert(!tiny.system.includes('R'.repeat(1001)) && tiny.system.includes('read_file CLAUDE.md has the rest') && /^- pdf$/m.test(tiny.system), 'a small window gets the short prompt');
   assert(tiny.system.includes('# Default skill: working-rules') && tiny.system.includes('# Instruction boundary'), 'rules are never cut');
-  assert(/8,000 tokens/.test(tiny.notice ?? '') && !(await prepareAgent({ ...cfg, contextWindow: 8000 }, 'hi', { chatId: 'cap' })).notice, 'told once');
+  assert(/4,000 tokens/.test(tiny.notice ?? '') && !(await prepareAgent({ ...cfg, contextWindow: 4000 }, 'hi', { chatId: 'cap' })).notice, 'told once');
 
   // 10. Compaction runs on the room messages have, not on what it can't shrink.
   const fit = (systemTokens: number, size: number) => fitContext({ chatId: `fit${systemTokens}`, messages: history(6, size), cfg: { ...cfg, contextWindow: 8000, memory: false }, model: tiny.model, system: 's'.repeat(systemTokens * 4) });
