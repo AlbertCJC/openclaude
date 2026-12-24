@@ -4,6 +4,7 @@
 
 use oc_core::commands::{self, Command};
 use oc_core::config::{self, Config, Effort, Mode};
+use oc_core::diff::FileChange;
 use oc_core::history::{self, Chat, ChatSummary};
 use oc_core::jail;
 use oc_core::memory;
@@ -19,6 +20,7 @@ use crate::logic::{
     self, folder_name, new_id, slash_insert, slash_matches, title_from, with_refs, Block,
     ChatFolder, ChatLoads, QueueItem, Recall, Role, UiMsg, HISTORY_CAP, QUEUE_CAP,
 };
+use crate::review::PendingQuestion;
 use crate::session::Session;
 use eframe::egui;
 
@@ -29,6 +31,9 @@ pub struct PendingApproval {
     pub id: String,
     pub tool: String,
     pub pretty: String,
+    /// The diff to approve, for a write that would succeed.
+    pub change: Option<FileChange>,
+    pub new_file: bool,
     pub reply: oneshot::Sender<Decision>,
 }
 
@@ -244,11 +249,26 @@ impl App {
     /// on screen.
     pub fn on_event(&mut self, marked: Marked) {
         let id = marked.chat_id.unwrap_or_else(|| self.active.clone());
+        // A write happened whether or not its turn is still wanted.
+        if let Ev::FileChanged {
+            path,
+            before,
+            after,
+            omitted,
+        } = marked.ev
+        {
+            if let Some(s) = self.sessions.get_mut(&id) {
+                s.review.record(path, before, after, omitted);
+            }
+            return;
+        }
         // A cancelled turn's late events are dropped, as are a gone chat's:
         // its approval or question is thereby refused.
         if marked.turn != 0 && self.sessions.get(&id).is_none_or(|s| s.turn != marked.turn) {
             return;
         }
+        // A card that needs an answer mustn't wait behind the changes panel.
+        let narrow = crate::changes_panel::narrow(&self.ctx);
         match marked.ev {
             Ev::Waiting => {
                 if let Some(s) = self.sessions.get_mut(&id) {
@@ -262,7 +282,7 @@ impl App {
                 }
                 self.refresh_chats();
             }
-            Ev::FileChanged { .. } => {}
+            Ev::FileChanged { .. } => {} // recorded above
             Ev::TextDelta(t) => {
                 if let Some(s) = self.sessions.get_mut(&id) {
                     s.on_text(t);
@@ -281,26 +301,32 @@ impl App {
                 id: call,
                 name,
                 output,
-                ok,
+                outcome,
             } => {
                 if let Some(s) = self.sessions.get_mut(&id) {
-                    s.on_tool_end(call, name, output, ok);
+                    s.on_tool_end(call, name, output, outcome.into());
                 }
             }
             Ev::Approval {
                 id: call,
                 tool,
                 pretty_input,
+                change,
                 reply,
-                ..
             } => {
                 // Only one ask at a time per chat; a replaced card drops its
                 // sender, which denies the older ask.
                 if let Some(s) = self.sessions.get_mut(&id) {
+                    let ws = std::path::Path::new(&s.workspace);
+                    let new_file = change.as_ref().is_some_and(|c| !ws.join(&c.path).exists());
+                    s.review.reason.clear();
+                    s.review.panel_open &= !narrow;
                     s.pending = Some(PendingApproval {
                         id: call,
                         tool,
                         pretty: pretty_input,
+                        change,
+                        new_file,
                         reply,
                     });
                 }
@@ -321,6 +347,7 @@ impl App {
                     s.busy = false;
                     s.waiting = false;
                     s.pending = None;
+                    s.review.question = None;
                     s.finished = away;
                 }
                 self.refresh_chats();
@@ -341,8 +368,21 @@ impl App {
                 }
                 self.refresh_chats();
             }
-            // No card for it yet: dropping the reply dismisses it.
-            Ev::Question { .. } => {}
+            Ev::Question {
+                id: call,
+                question,
+                reply,
+            } => {
+                if let Some(s) = self.sessions.get_mut(&id) {
+                    s.review.answer.clear();
+                    s.review.panel_open &= !narrow;
+                    s.review.question = Some(PendingQuestion {
+                        id: call,
+                        question,
+                        reply,
+                    });
+                }
+            }
             Ev::Saved => {
                 self.refresh_chats();
                 // Reopened before the stopped turn was written: show it.
@@ -508,6 +548,7 @@ impl App {
         s.finished = false;
         s.turn = turn;
         let (chat_id, workspace) = (s.id.clone(), s.workspace.clone());
+        let retry = std::mem::take(&mut s.review.retrying);
         self.engine.send(Cmd::Send {
             turn,
             chat_id,
@@ -515,7 +556,37 @@ impl App {
             skill,
             files,
             workspace,
+            retry,
         });
+    }
+
+    /// Send the last prompt again, in place of its reply.
+    pub fn retry(&mut self) {
+        let s = self.cur_mut();
+        if s.busy || s.folder_problem.is_some() {
+            return;
+        }
+        let Some(prompt) = logic::retry_prompt(&s.msgs).map(str::to_string) else {
+            return;
+        };
+        let end = s.msgs.len();
+        s.review.retrying = true;
+        let id = self.active.clone();
+        let sent = self.deliver(&id, prompt, Vec::new());
+        let s = self.cur_mut();
+        if sent {
+            s.msgs.drain(end - 2..end);
+        }
+        s.review.retrying = false;
+    }
+
+    /// Every tool card open and in full, or one line each.
+    pub fn toggle_tool_details(&mut self) {
+        let on = self.cfg.show_tool_details != Some(true);
+        self.update_cfg(|c| c.show_tool_details = Some(on));
+        for s in self.sessions.values_mut() {
+            s.heights.clear(); // off-screen messages change height too
+        }
     }
 
     /// Port of `submit`: queue while busy (#68), else deliver.

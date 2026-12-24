@@ -14,6 +14,8 @@ pub enum Action {
     ModelMenu,
     EffortMenu,
     Settings,
+    Changes,
+    ToolDetails,
     Help,
     Escape,
 }
@@ -27,6 +29,12 @@ pub const SHORTCUTS: &[(&str, Action, &str)] = &[
     ("Ctrl+Shift+M", Action::ModeMenu, "Mode menu"),
     ("Ctrl+Shift+I", Action::ModelMenu, "Model menu"),
     ("Ctrl+Shift+E", Action::EffortMenu, "Effort menu"),
+    (
+        "Ctrl+Shift+D",
+        Action::Changes,
+        "Show or hide changed files",
+    ),
+    ("Ctrl+O", Action::ToolDetails, "Show tool activity in full"),
     ("Ctrl+,", Action::Settings, "Settings"),
     ("Ctrl+/", Action::Help, "Show shortcuts"),
     (
@@ -130,6 +138,13 @@ impl App {
                 self.menu_key = Some(action);
             }
             Action::Settings => self.toggle_settings(),
+            Action::Changes => {
+                let away = self.view != View::Chat;
+                let review = &mut self.cur_mut().review;
+                review.panel_open = !review.panel_open || away;
+                self.view = View::Chat;
+            }
+            Action::ToolDetails => self.toggle_tool_details(),
             Action::Help => {
                 self.show_shortcuts = !self.show_shortcuts;
                 // Or Enter would send the draft behind the list.
@@ -137,8 +152,11 @@ impl App {
                 self.focus_composer = !self.show_shortcuts;
             }
             Action::Escape => {
-                match esc_target(menu, slash, self.view != View::Chat, self.cur().busy) {
+                match esc_target(menu, slash, self.over_chat(ctx), self.cur().busy) {
                     EscTarget::Settings => {
+                        if self.view == View::Chat {
+                            self.cur_mut().review.panel_open = false;
+                        }
                         self.view = View::Chat;
                         self.focus_composer = true;
                     }
@@ -148,6 +166,11 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Whether a page or the changes panel hides the chat.
+    fn over_chat(&self, ctx: &egui::Context) -> bool {
+        self.view != View::Chat || self.cur().review.panel_open && crate::changes_panel::narrow(ctx)
     }
 
     /// The Ctrl+/ list.

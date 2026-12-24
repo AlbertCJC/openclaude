@@ -7,6 +7,7 @@ use oc_core::history::{self, Chat};
 
 use crate::app::PendingApproval;
 use crate::logic::{self, new_id, ui_from_value, Block, Queue, Recall, Role, ToolUi, UiMsg};
+use crate::review::ReviewState;
 use crate::transcript::Heights;
 use egui_commonmark::CommonMarkCache;
 
@@ -53,6 +54,7 @@ pub struct Session {
     /// Events from older (cancelled) turns of this chat are dropped.
     pub turn: u64,
     pub pending: Option<PendingApproval>,
+    pub review: ReviewState,
 
     pub note: Option<String>,
     pub error: Option<String>,
@@ -76,7 +78,7 @@ impl Session {
     }
     /// A card is up that only the user can answer.
     pub fn needs_answer(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.review.question.is_some()
     }
 
     pub fn status(&self, active: bool) -> SessionStatus {
@@ -117,6 +119,7 @@ impl Session {
             && self.composer.trim().is_empty()
             && self.attachments.is_empty()
             && self.error.is_none()
+            && self.review.files().is_empty() // only known here
     }
 
     /// The window's side of Stop; the engine is told separately.
@@ -125,7 +128,8 @@ impl Session {
         self.waiting = false;
         self.queue.pause();
         // Dropped reply = denied; that call never started.
-        let unanswered = self.pending.take().map(|p| p.id);
+        let asked = self.review.question.take().map(|q| q.id);
+        let unanswered = self.pending.take().map(|p| p.id).or(asked);
         for b in self.msgs.iter_mut().flat_map(|m| m.blocks.iter_mut()) {
             if let Block::Tool {
                 call_id,
@@ -135,7 +139,7 @@ impl Session {
             } = b
             {
                 if *state == ToolUi::Running {
-                    *state = ToolUi::Denied;
+                    *state = ToolUi::Stopped;
                     let why = if unanswered.as_ref() == Some(call_id) {
                         logic::NOT_RUN_TOOL
                     } else {
@@ -209,7 +213,7 @@ impl Session {
         });
     }
 
-    pub fn on_tool_end(&mut self, id: String, name: String, output: String, ok: bool) {
+    pub fn on_tool_end(&mut self, id: String, name: String, output: String, end: ToolUi) {
         self.ensure_assistant();
         let last = self.msgs.last_mut().expect("assistant message exists");
         if let Some(b) = last
@@ -221,7 +225,7 @@ impl Session {
                 state, output: o, ..
             } = b
             {
-                *state = if ok { ToolUi::Done } else { ToolUi::Denied };
+                *state = end;
                 *o = output;
             }
             return;
@@ -230,7 +234,7 @@ impl Session {
             call_id: id,
             name,
             input: String::new(),
-            state: if ok { ToolUi::Done } else { ToolUi::Denied },
+            state: end,
             output,
         });
     }
@@ -410,6 +414,8 @@ mod tests {
             id: "t".into(),
             tool: "bash".into(),
             pretty: String::new(),
+            change: None,
+            new_file: false,
             reply,
         });
         assert_eq!((s.status(true), s.status(false)), (NeedsYou, NeedsYou));
@@ -513,6 +519,64 @@ mod tests {
                 "idle8", "queued", "unread"
             ]
         );
+    }
+
+    #[test]
+    fn a_background_question_waits_in_its_own_chat() {
+        let mut r = rig();
+        let a = r.send("first");
+        r.app.new_chat();
+        r.send("second");
+        let (reply, mut answer) = oneshot::channel();
+        let question = oc_core::agent::Question::Choice {
+            question: "Which?".into(),
+            options: vec!["x".into(), "y".into()],
+        };
+        let id = "q".to_string();
+        r.event(
+            &a,
+            Ev::Question {
+                id,
+                question,
+                reply,
+            },
+        );
+        assert_eq!(r.app.sessions[&a].status(false), SessionStatus::NeedsYou);
+        assert!(r.app.cur().review.question.is_none() && !r.app.sessions[&a].droppable());
+        assert!(answer
+            .try_recv()
+            .is_err_and(|e| e == oneshot::error::TryRecvError::Empty));
+        r.app.open_chat(&a);
+        r.app.stop();
+        assert!(answer
+            .try_recv()
+            .is_err_and(|e| e == oneshot::error::TryRecvError::Closed));
+    }
+
+    #[test]
+    fn changes_stay_with_their_chat() {
+        let mut r = rig();
+        let a = r.send("first");
+        r.app.new_chat();
+        let changed = |after: &str| Ev::FileChanged {
+            path: "f".into(),
+            before: None,
+            after: after.as_bytes().to_vec(),
+            omitted: false,
+        };
+        r.event(&a, changed("1\n"));
+        // Written just before Stop: the file changed all the same.
+        r.app.on_event(Marked {
+            chat_id: Some(a.clone()),
+            turn: 999,
+            ev: changed("1\n2\n"),
+        });
+        assert_eq!(r.app.sessions[&a].review.totals(), (2, 0));
+        assert!(r.app.cur().review.files().is_empty());
+        r.event(&a, DONE);
+        r.app.open_chat(&a);
+        assert_eq!(r.app.cur().review.files().len(), 1);
+        assert!(!r.app.cur().droppable(), "the list is only in memory");
     }
 
     #[test]

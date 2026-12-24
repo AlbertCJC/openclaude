@@ -73,8 +73,7 @@ pub enum Event {
         name: String,
         /// The tool result the model receives (deny reasons included).
         output: String,
-        /// Executed successfully (false = denied, blocked or failed).
-        ok: bool,
+        outcome: ToolOutcome,
     },
     /// One streaming step's provider usage, as reported by the stream.
     Usage { input: u64, output: u64 },
@@ -89,6 +88,15 @@ pub enum Event {
         /// `before` and `after` are both left empty.
         omitted: bool,
     },
+}
+/// How a tool call ended, for the card that shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolOutcome {
+    Done,
+    /// It ran, or tried to, and reported an error.
+    Failed,
+    /// The user, a rule or a hook said no, so nothing ran.
+    Denied,
 }
 /// The event sink: `None` in headless runs, a channel sender in the GUI.
 pub type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
@@ -914,14 +922,14 @@ async fn run_call(
             input: call.arguments.clone(),
         },
     );
-    let (output, ok) = run_call_inner(call, prepared, approval, used, mode).await;
+    let (output, outcome) = run_call_inner(call, prepared, approval, used, mode).await;
     emit(
         prepared,
         Event::ToolEnd {
             id: call.id.clone(),
             name: call.name.clone(),
             output: output.clone(),
-            ok,
+            outcome,
         },
     );
     output
@@ -939,10 +947,11 @@ async fn run_call_inner(
     approval: &ApprovalCb,
     used: &mut HashSet<String>,
     mode: &mut Mode,
-) -> (String, bool) {
+) -> (String, ToolOutcome) {
+    use ToolOutcome::{Denied, Done, Failed};
     let input: Value = match serde_json::from_str(&call.arguments) {
         Ok(v) => v,
-        Err(e) => return (format!("Invalid tool arguments: {e}"), false),
+        Err(e) => return (format!("Invalid tool arguments: {e}"), Failed),
     };
     // Stop takes effect where the turn yields: give it a chance before every
     // call, so the rest of a batch doesn't run on after it.
@@ -957,7 +966,7 @@ async fn run_call_inner(
     )
     .await;
     if let Some(reason) = pre.blocked {
-        return (reason, false);
+        return (reason, Denied);
     }
 
     let mut ctx = prepared.policy.clone();
@@ -982,25 +991,25 @@ async fn run_call_inner(
     match decision {
         // Denied calls never execute — and never reach PostToolUse, like the
         // AI SDK's rejected toolApproval.
-        Decision::Denied(reason) => return (reason, false),
+        Decision::Denied(reason) => return (reason, Denied),
         Decision::Run => {}
         Decision::Ask => {
             if used.contains(&call.id) {
-                return ("This tool approval was already used.".to_string(), false);
+                return ("This tool approval was already used.".to_string(), Denied);
             }
             let seen = target.as_deref().map(file_state);
             match approval(call.clone()).await {
                 Decision::Run => {}
-                Decision::Denied(reason) => return (reason, false),
+                Decision::Denied(reason) => return (reason, Denied),
                 // A callback answers yes or no; anything else is not an approval.
-                Decision::Ask => return ("Approval was not answered.".to_string(), false),
+                Decision::Ask => return ("Approval was not answered.".to_string(), Denied),
             }
             used.insert(call.id.clone());
             // The answer was about the file as it was when asked.
             if target.as_deref().map(file_state) != seen {
                 return (
                     "The file changed on disk while this call waited for approval, so nothing was written. Read the file again, then retry.".to_string(),
-                    false,
+                    Failed,
                 );
             }
         }
@@ -1018,7 +1027,7 @@ async fn run_call_inner(
     };
     let out = match result {
         Ok(o) => o,
-        Err(e) => return (e, false),
+        Err(e) => return (e, Failed),
     };
 
     // PostToolUse: hook stdout is appended to the tool result.
@@ -1034,9 +1043,9 @@ async fn run_call_inner(
         report_change(prepared, path, before);
     }
     if post.context.is_empty() {
-        (out, true)
+        (out, Done)
     } else {
-        (format!("{out}\n[hook] {}", post.context), true)
+        (format!("{out}\n[hook] {}", post.context), Done)
     }
 }
 
@@ -1371,15 +1380,21 @@ mod tests {
         assert_eq!(msgs[2]["content"], "again");
 
         let log = log.lock().unwrap_or_else(|e| e.into_inner());
-        let names: Vec<(&str, bool)> = log
+        let names: Vec<(&str, Option<ToolOutcome>)> = log
             .iter()
             .filter_map(|e| match e {
-                Event::ToolStart { name, .. } => Some((name.as_str(), false)),
-                Event::ToolEnd { name, ok, .. } => Some((name.as_str(), *ok)),
+                Event::ToolStart { name, .. } => Some((name.as_str(), None)),
+                Event::ToolEnd { name, outcome, .. } => Some((name.as_str(), Some(*outcome))),
                 Event::Usage { .. } | Event::FileChanged { .. } => None,
             })
             .collect();
-        assert_eq!(names, vec![("write_file", false), ("write_file", true)]);
+        assert_eq!(
+            names,
+            vec![
+                ("write_file", None),
+                ("write_file", Some(ToolOutcome::Done))
+            ]
+        );
         assert!(
             log.iter().any(|e| matches!(
                 e,
@@ -1394,6 +1409,48 @@ mod tests {
 
     /// A denial yields the reason as the tool result, nothing executes, and
     /// the loop continues to the text answer.
+    #[tokio::test]
+    async fn outcomes_tell_denied_from_failed() {
+        let ws = workspace();
+        let script = Script::new(vec![Decision::Denied("no".to_string())]);
+        let mock = spawn_mock(Arc::new(|r: &crate::test_support::Record| {
+            let turn = if r.body.contains("\"role\":\"tool\"") {
+                text_turn("done")
+            } else {
+                tool_turn(&[
+                    ("c1", "write_file", json!({ "path": "a", "content": "x" })),
+                    ("c2", "read_file", json!({ "path": "missing" })),
+                ])
+            };
+            (200, "text/event-stream".into(), turn)
+        }));
+        let mut prepared = prepare(&config(&ws), "go", PrepareOpts::default())
+            .await
+            .expect("prepare");
+        let seen: Arc<Mutex<Vec<ToolOutcome>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        prepared.events = Some(Arc::new(move |e| {
+            if let Event::ToolEnd { outcome, .. } = e {
+                sink.lock().unwrap().push(outcome);
+            }
+        }));
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        run_turn(
+            &client,
+            &prepared,
+            "go",
+            Effort::Medium,
+            &script.cb(),
+            &mut |_| {},
+        )
+        .await
+        .expect("turn");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [ToolOutcome::Denied, ToolOutcome::Failed]
+        );
+    }
+
     #[tokio::test]
     async fn denied_write_skips_execution_and_continues() {
         let ws = workspace();
