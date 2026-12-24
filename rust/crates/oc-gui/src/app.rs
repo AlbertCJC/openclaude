@@ -196,6 +196,8 @@ impl App {
                 continue;
             }
             match marked.ev {
+                // One chat on screen for now: nothing queues behind another.
+                Ev::Waiting | Ev::Started | Ev::FileChanged { .. } => {}
                 Ev::TextDelta(t) => self.on_text(t),
                 Ev::ToolStart { id, name, input } => self.on_tool_start(id, name, input),
                 Ev::ToolEnd {
@@ -209,6 +211,7 @@ impl App {
                     tool,
                     pretty_input,
                     reply,
+                    ..
                 } => {
                     // Only one ask at a time; a replaced card drops its
                     // sender, which denies the older ask.
@@ -238,10 +241,12 @@ impl App {
                     self.meter = Some(stats);
                     self.refresh_chats();
                 }
-                Ev::Saved { chat_id } => {
+                // No card for it yet: dropping the reply dismisses it.
+                Ev::Question { .. } => {}
+                Ev::Saved => {
                     self.refresh_chats();
                     // Reopened before the stopped turn was written: show it.
-                    if chat_id == self.chat_id && !self.busy {
+                    if marked.chat_id.as_ref() == Some(&self.chat_id) && !self.busy {
                         self.reload_messages();
                     }
                 }
@@ -705,7 +710,9 @@ impl App {
     // ------------------------------------------------------------ chat actions
 
     pub fn stop(&mut self) {
-        self.engine.send(Cmd::Cancel);
+        self.engine.send(Cmd::Cancel {
+            chat_id: self.chat_id.clone(),
+        });
         self.turn_seq += 1; // invalidate the dying turn's late events
         self.busy = false;
         self.queue.pause();

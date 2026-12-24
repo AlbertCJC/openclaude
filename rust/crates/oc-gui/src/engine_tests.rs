@@ -1,14 +1,17 @@
 //! The engine bridge driven end to end against a scripted local provider:
 //! what survives on disk when a turn fails or is stopped.
 
-use crate::engine::{Cmd, Engine, Ev};
+use crate::engine::{Cmd, Engine, Ev, Marked, MAX_RUNNING};
+use oc_core::agent::Question;
 use oc_core::config::{self, Config, Mode, Provider};
 use oc_core::history::{self, Chat};
 use oc_core::policy::Decision;
+use oc_core::tools::PLAN_APPROVED;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -200,32 +203,58 @@ impl Rig {
     }
 
     fn send(&self, prompt: &str) {
+        self.send_to("c1", prompt);
+    }
+
+    fn send_to(&self, chat: &str, prompt: &str) {
+        self.send_in(chat, prompt, self.ws.path());
+    }
+
+    fn send_in(&self, chat: &str, prompt: &str, folder: &Path) {
         self.engine.send(Cmd::Send {
             turn: 1,
-            chat_id: "c1".into(),
+            chat_id: chat.into(),
             prompt: prompt.into(),
             skill: None,
             files: vec![],
-            workspace: self.ws.path().to_string_lossy().into_owned(),
+            workspace: folder.to_string_lossy().into_owned(),
         });
     }
 
-    /// Poll events (approving every ask) until `stop` says so.
-    fn run_until(&self, what: &str, mut stop: impl FnMut(&Ev) -> bool) {
+    fn cancel(&self, chat: &str) {
+        self.engine.send(Cmd::Cancel {
+            chat_id: chat.into(),
+        });
+    }
+
+    /// Hand every event over until `stop` says so.
+    fn events_until(&self, what: &str, mut stop: impl FnMut(Marked) -> bool) {
         let end = Instant::now() + Duration::from_secs(15);
         while Instant::now() < end {
             for m in self.engine.poll() {
-                let done = stop(&m.ev);
-                if let Ev::Approval { reply, .. } = m.ev {
-                    let _ = reply.send(Decision::Run);
-                }
-                if done {
+                if stop(m) {
                     return;
                 }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("timed out waiting for {what}");
+    }
+
+    /// Wait for an event of one chat.
+    fn event(&self, chat: &str, what: &str, mut want: impl FnMut(&Ev) -> bool) {
+        self.events_until(what, |m| m.chat_id.as_deref() == Some(chat) && want(&m.ev));
+    }
+
+    /// Poll events (approving every ask) until `stop` says so.
+    fn run_until(&self, what: &str, mut stop: impl FnMut(&Ev) -> bool) {
+        self.events_until(what, |m| {
+            let done = stop(&m.ev);
+            if let Ev::Approval { reply, .. } = m.ev {
+                let _ = reply.send(Decision::Run);
+            }
+            done
+        });
     }
 
     fn turn_done(&self) {
@@ -242,7 +271,11 @@ fn wait(what: &str, ok: impl Fn() -> bool) {
 }
 
 fn saved() -> Vec<Value> {
-    history::load_chat("c1")
+    saved_in("c1")
+}
+
+fn saved_in(chat: &str) -> Vec<Value> {
+    history::load_chat(chat)
         .ok()
         .and_then(|c| c.messages)
         .unwrap_or_default()
@@ -293,7 +326,7 @@ fn stopped_reply_is_saved() {
     rig.seed_history();
     rig.send("write it");
     wait("second request", || server.seen.lock().unwrap().len() == 2);
-    rig.engine.send(Cmd::Cancel);
+    rig.cancel("c1");
     wait("client hang-up", || {
         server.closed.load(Ordering::SeqCst) == 1
     });
@@ -317,31 +350,46 @@ fn fetching_models_does_not_detach_the_turn() {
     wait("chat request", || server.seen.lock().unwrap().len() == 1);
     rig.engine.send(Cmd::FetchModels);
     rig.run_until("Models", |e| matches!(e, Ev::Models(_)));
-    rig.engine.send(Cmd::Cancel);
+    rig.cancel("c1");
     wait("Stop to close the request", || {
         server.closed.load(Ordering::SeqCst) == 1
     });
 }
 
-/// Deleting the chat whose reply is running must not let the stop-time save
-/// bring the file back.
+/// Neither the stop-time save, the periodic one nor a queued turn may bring a
+/// deleted chat back.
 #[test]
-fn deleted_running_chat_stays_deleted() {
-    let server = serve(|_, _| Reply::Hang);
-    let rig = Rig::new(&server);
-    rig.seed_history();
-    rig.send("go");
-    wait("chat request", || server.seen.lock().unwrap().len() == 1);
-    rig.engine.send(Cmd::Delete {
-        chat_id: "c1".into(),
+fn deleted_chat_stays_deleted() {
+    let server = serve(|_, _| Reply::Stall("two words"));
+    let mut rig = Rig::new(&server);
+    let every = Duration::from_millis(20);
+    rig.engine = Engine::with_autosave(Arc::new(|| {}), every);
+    let chats = ["c1", "c2", "c3", "c4", "c5"];
+    for c in &chats[..MAX_RUNNING] {
+        rig.send_to(c, "go");
+    }
+    wait("four requests", || server.seen.lock().unwrap().len() == 4);
+    rig.send_to("c5", "go");
+    rig.event("c5", "c5 to wait", |e| matches!(e, Ev::Waiting));
+    wait("the periodic save", || {
+        chats[..4].iter().any(|c| saved_in(c).len() == 2)
     });
-    rig.run_until("Saved", |e| matches!(e, Ev::Saved { .. }));
-    rig.engine.send(Cmd::Cancel);
-    wait("client hang-up", || {
-        server.closed.load(Ordering::SeqCst) == 1
+    // The waiting one first, so it can't slip into a freed place.
+    for c in chats.iter().rev() {
+        rig.engine.send(Cmd::Delete {
+            chat_id: (*c).into(),
+        });
+        rig.event(c, "Saved", |e| matches!(e, Ev::Saved));
+        rig.cancel(c);
+    }
+    wait("client hang-ups", || {
+        server.closed.load(Ordering::SeqCst) == MAX_RUNNING
     });
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(!history::chat_exists("c1"));
+    std::thread::sleep(every * 10);
+    for c in chats {
+        assert!(!history::chat_exists(c), "{c} came back");
+    }
+    assert_eq!(server.seen.lock().unwrap().len(), MAX_RUNNING);
 }
 
 /// A chat works in its own folder even when the app's current one differs.
@@ -434,10 +482,10 @@ fn stop_during_a_hook_prevents_the_write() {
     wait("the hook to start", || {
         rig.ws.path().join("started.txt").exists()
     });
-    rig.engine.send(Cmd::Cancel);
+    rig.cancel("c1");
     // Stop is immediate: it doesn't wait for the hook.
     let asked = Instant::now();
-    rig.run_until("Saved", |e| matches!(e, Ev::Saved { .. }));
+    rig.run_until("Saved", |e| matches!(e, Ev::Saved));
     assert!(asked.elapsed() < Duration::from_millis(700));
     std::thread::sleep(Duration::from_millis(1800));
     assert!(!rig.ws.path().join("a.txt").exists());
@@ -462,8 +510,8 @@ fn stop_on_the_approval_card_says_not_run() {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    rig.engine.send(Cmd::Cancel);
-    rig.run_until("Saved", |e| matches!(e, Ev::Saved { .. }));
+    rig.cancel("c1");
+    rig.run_until("Saved", |e| matches!(e, Ev::Saved));
     drop(reply);
     assert_eq!(saved()[1]["parts"][0]["output"], crate::logic::NOT_RUN_TOOL);
 }
@@ -498,7 +546,7 @@ fn long_reply_is_saved_while_streaming() {
     rig.engine.send(Cmd::Delete {
         chat_id: "c1".into(),
     });
-    rig.run_until("Saved", |e| matches!(e, Ev::Saved { .. }));
+    rig.run_until("Saved", |e| matches!(e, Ev::Saved));
     std::thread::sleep(every * 5);
     assert!(!history::chat_exists("c1"));
 }
@@ -530,7 +578,7 @@ fn stop_ends_grandchildren() {
     wait("the grandchild", || pid().ends_with('\n'));
     let pid = pid().trim().to_string();
     assert!(alive(&pid));
-    rig.engine.send(Cmd::Cancel);
+    rig.cancel("c1");
     wait("the grandchild to end", || !alive(&pid));
 }
 
@@ -548,10 +596,323 @@ fn stop_ends_grandchildren() {
     let file = rig.ws.path().join("ticks.txt");
     let size = || std::fs::metadata(&file).map_or(0, |m| m.len());
     wait("the grandchild", || size() > 0);
-    rig.engine.send(Cmd::Cancel);
-    rig.run_until("Saved", |e| matches!(e, Ev::Saved { .. }));
+    rig.cancel("c1");
+    rig.run_until("Saved", |e| matches!(e, Ev::Saved));
     std::thread::sleep(Duration::from_millis(500));
     let stopped_at = size();
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(size(), stopped_at, "ping is still writing");
+}
+
+#[test]
+fn two_chats_run_together() {
+    let server = serve(|_, _| Reply::Hang);
+    let rig = Rig::new(&server);
+    rig.send_to("a", "in a");
+    rig.send_to("b", "in b");
+    wait("both requests", || server.seen.lock().unwrap().len() == 2);
+    assert_eq!(server.closed.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn cancel_stops_only_one() {
+    let server = serve(|_, _| Reply::Hang);
+    let rig = Rig::new(&server);
+    rig.send_to("a", "in a");
+    rig.send_to("b", "in b");
+    wait("both requests", || server.seen.lock().unwrap().len() == 2);
+    rig.cancel("a");
+    rig.event("a", "Saved", |e| matches!(e, Ev::Saved));
+    wait("a to hang up", || server.closed.load(Ordering::SeqCst) == 1);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(server.closed.load(Ordering::SeqCst), 1, "b was stopped too");
+}
+
+/// Both turns are mid-request at once, so a workspace shared between them
+/// would put one file in the wrong folder.
+#[test]
+fn parallel_chats_write_to_their_own_folders() {
+    let both = Arc::new(std::sync::Barrier::new(2));
+    let server = serve(move |_, body| {
+        if body.contains(r#""role":"tool""#) {
+            return text("ok");
+        }
+        both.wait();
+        let file = if body.contains("in-a") {
+            "a.txt"
+        } else {
+            "b.txt"
+        };
+        call("w1", "write_file", json!({"path":file,"content":"hi"}))
+    });
+    let rig = Rig::new(&server);
+    let other = tempfile::tempdir().unwrap();
+    rig.send_to("a", "in-a");
+    rig.send_in("b", "in-b", other.path());
+    let mut done = 0;
+    rig.run_until("both turns", |e| {
+        done += usize::from(matches!(e, Ev::TurnDone { .. }));
+        done == 2
+    });
+    assert!(rig.ws.path().join("a.txt").exists());
+    assert!(other.path().join("b.txt").exists());
+    assert!(!rig.ws.path().join("b.txt").exists());
+    assert!(!other.path().join("a.txt").exists());
+}
+
+#[test]
+fn fifth_chat_waits() {
+    let release = Arc::new(AtomicBool::new(false));
+    let release2 = release.clone();
+    let server = serve(move |_, body| {
+        if body.contains("in c1") {
+            while !release2.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return text("done");
+        }
+        Reply::Hang
+    });
+    let rig = Rig::new(&server);
+    for c in ["c1", "c2", "c3", "c4"] {
+        rig.send_to(c, &format!("in {c}"));
+    }
+    wait("four requests", || server.seen.lock().unwrap().len() == 4);
+    rig.send_to("c5", "in c5");
+    rig.event("c5", "Waiting", |e| matches!(e, Ev::Waiting));
+    // Its prompt is on disk while it waits, so the chat can be reopened.
+    assert_eq!(saved_in("c5").len(), 1);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(server.seen.lock().unwrap().len(), 4);
+    release.store(true, Ordering::SeqCst);
+    rig.event("c5", "Started", |e| matches!(e, Ev::Started));
+    wait("the fifth request", || {
+        server.seen.lock().unwrap().len() == 5
+    });
+    let sent = server.seen.lock().unwrap()[4].clone();
+    assert_eq!(sent.matches("in c5").count(), 1, "prompt sent once: {sent}");
+}
+
+#[test]
+fn cancelled_waiting_chat_never_starts() {
+    let server = serve(|_, _| Reply::Hang);
+    let rig = Rig::new(&server);
+    for c in ["c1", "c2", "c3", "c4"] {
+        rig.send_to(c, "go");
+    }
+    wait("four requests", || server.seen.lock().unwrap().len() == 4);
+    rig.send_to("c5", "in c5");
+    rig.event("c5", "Waiting", |e| matches!(e, Ev::Waiting));
+    rig.cancel("c5");
+    rig.cancel("c1");
+    wait("c1 to hang up", || {
+        server.closed.load(Ordering::SeqCst) == 1
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(server.seen.lock().unwrap().len(), 4);
+    assert_eq!(saved_in("c5").len(), 1);
+}
+
+#[test]
+fn same_chat_never_runs_twice() {
+    let server = serve(|_, _| Reply::Hang);
+    let rig = Rig::new(&server);
+    rig.send("first");
+    wait("first request", || server.seen.lock().unwrap().len() == 1);
+    rig.send("second");
+    wait("second request", || server.seen.lock().unwrap().len() == 2);
+    wait("the first to hang up", || {
+        server.closed.load(Ordering::SeqCst) == 1
+    });
+    let sent = server.seen.lock().unwrap()[1].clone();
+    assert!(sent.contains("first"), "replaced turn not saved: {sent}");
+    assert_eq!(saved().len(), 2);
+}
+
+/// Stopping a turn that takes a while to unwind (compaction in a hook) holds
+/// up neither that Stop's save nor anyone else's commands.
+#[test]
+fn slow_stop_does_not_delay_other_chats() {
+    let server = serve(|_, _| text("ok"));
+    let rig = Rig::new(&server);
+    rig.seed_history();
+    let slow = if cfg!(windows) {
+        "echo x> started.txt & ping -n 4 127.0.0.1 >NUL"
+    } else {
+        "echo x > started.txt; sleep 3"
+    };
+    config::update(|c| {
+        c.hooks
+            .insert("PreCompact".into(), vec![json!({"command": slow})]);
+    })
+    .unwrap();
+    rig.engine.send(Cmd::Compact {
+        turn: 1,
+        chat_id: "c1".into(),
+        workspace: rig.ws.path().to_string_lossy().into_owned(),
+    });
+    wait("the hook to start", || {
+        rig.ws.path().join("started.txt").exists()
+    });
+    let asked = Instant::now();
+    rig.cancel("c1");
+    rig.send_to("b", "go");
+    rig.event("b", "b's reply", |e| matches!(e, Ev::TurnDone { .. }));
+    assert!(asked.elapsed() < Duration::from_millis(1500));
+}
+
+#[test]
+fn shutdown_saves_every_chat() {
+    let server = serve(|_, _| Reply::Stall("two words"));
+    let rig = Rig::new(&server);
+    let chats = ["a", "b", "c", "d"];
+    for c in chats {
+        rig.send_to(c, "go");
+    }
+    let mut got = 0;
+    rig.run_until("text in every chat", |e| {
+        got += usize::from(matches!(e, Ev::TextDelta(_)));
+        got == chats.len()
+    });
+    rig.send_to("e", "queued");
+    assert!(rig.engine.shutdown(Duration::from_secs(2)));
+    for c in chats {
+        assert_eq!(saved_in(c)[1]["parts"][0]["text"], "two words", "{c}");
+    }
+    assert_eq!(saved_in("e").len(), 1);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(server.seen.lock().unwrap().len(), 4, "e started on exit");
+}
+
+/// Waits for the next question and hands back what answers it.
+fn question(
+    rig: &Rig,
+) -> (
+    String,
+    Question,
+    tokio::sync::oneshot::Sender<Option<String>>,
+) {
+    let mut got = None;
+    rig.events_until("a question", |m| {
+        if let Ev::Question {
+            id,
+            question,
+            reply,
+        } = m.ev
+        {
+            got = Some((id, question, reply));
+        }
+        got.is_some()
+    });
+    got.unwrap()
+}
+
+fn ask() -> Reply {
+    call(
+        "q1",
+        "ask_user",
+        json!({"question":"Which?","options":["red","blue"]}),
+    )
+}
+
+#[test]
+fn question_answer_reaches_the_model() {
+    let server = serve(|n, _| match n {
+        1 => ask(),
+        _ => text("ok"),
+    });
+    let rig = Rig::new(&server);
+    rig.send("go");
+    let (id, asked, reply) = question(&rig);
+    assert_eq!(id, "q1", "the card belongs to the tool call");
+    assert!(matches!(asked, Question::Choice { options, .. } if options.len() == 2));
+    reply.send(Some("teal-ish".into())).unwrap();
+    rig.turn_done();
+    let sent = server.seen.lock().unwrap()[1].clone();
+    assert!(sent.contains("teal-ish"), "{sent}");
+    assert!(server.seen.lock().unwrap()[0].contains("exit_plan_mode"));
+}
+
+#[test]
+fn stop_during_a_question_saves_the_partial_reply() {
+    let server = serve(|_, _| {
+        Reply::Sse(sse(
+            json!({"role":"assistant","content":"Before I start:","tool_calls":[{"index":0,
+                "id":"q1","type":"function","function":{"name":"ask_user",
+                "arguments":r#"{"question":"Which?","options":["a","b"]}"#}}]}),
+            "tool_calls",
+        ))
+    });
+    let rig = Rig::new(&server);
+    rig.send("go");
+    let (_, _, reply) = question(&rig);
+    rig.cancel("c1");
+    rig.event("c1", "Saved", |e| matches!(e, Ev::Saved));
+    wait("the question to be dropped", || reply.is_closed());
+    let msgs = saved();
+    assert_eq!(msgs[1]["parts"][0]["text"], "Before I start:", "{msgs:?}");
+    assert_eq!(msgs[1]["parts"][1]["output"], crate::logic::NOT_RUN_TOOL);
+    assert_eq!(server.seen.lock().unwrap().len(), 1);
+}
+
+/// Approving a plan is saved, so the next turn doesn't start in Plan again.
+#[test]
+fn approved_plan_saves_auto_mode() {
+    let server = serve(|n, _| match n {
+        1 => call("p1", "exit_plan_mode", json!({"plan":"do it"})),
+        _ => text("ok"),
+    });
+    let rig = Rig::new(&server);
+    config::update(|c| c.mode = Mode::Plan).unwrap();
+    rig.send("go");
+    let (_, _, reply) = question(&rig);
+    reply.send(Some(PLAN_APPROVED.into())).unwrap();
+    rig.turn_done();
+    assert_eq!(config::load().unwrap().mode, Mode::Auto);
+}
+
+#[test]
+fn approval_carries_the_diff_and_the_write_is_reported() {
+    let server = serve(|n, _| match n {
+        1 => call(
+            "w1",
+            "write_file",
+            json!({"path":"a.txt","content":"new\n"}),
+        ),
+        _ => text("ok"),
+    });
+    let rig = Rig::new(&server);
+    std::fs::write(rig.ws.path().join("a.txt"), "old\n").unwrap();
+    config::update(|c| c.mode = Mode::Ask).unwrap();
+    rig.send("go");
+    let (mut asked, mut reported) = (None, None);
+    rig.events_until("TurnDone", |m| match m.ev {
+        Ev::Approval { change, reply, .. } => {
+            asked = change;
+            let _ = reply.send(Decision::Run);
+            false
+        }
+        Ev::FileChanged {
+            path,
+            before,
+            after,
+            omitted,
+        } => {
+            reported = Some((path, before, after, omitted));
+            false
+        }
+        e => matches!(e, Ev::TurnDone { .. }),
+    });
+    let change = asked.expect("diff on the approval");
+    assert_eq!(
+        (change.path.as_str(), change.added, change.removed),
+        ("a.txt", 1, 1)
+    );
+    let want = (
+        "a.txt".to_string(),
+        Some(b"old\n".to_vec()),
+        b"new\n".to_vec(),
+        false,
+    );
+    assert_eq!(reported, Some(want));
 }
