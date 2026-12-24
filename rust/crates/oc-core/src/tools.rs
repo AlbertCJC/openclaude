@@ -3,9 +3,10 @@
 //! map (brave/tavily fetch + DuckDuckGo HTML parse).
 //!
 //! Known gaps vs lib/tools.ts (see docs/rust-desktop-plan.md):
-//! `notebook_edit`, `diagnostics`, `create_artifact`, `todo_write`, `ask_user`
-//! and `exit_plan_mode` are not ported yet; `WRITE_TOOLS` still names them so
-//! the policy table stays exact. `skill`, `schedule_*` (P2), `task`,
+//! `notebook_edit`, `diagnostics` and `create_artifact` are not ported yet;
+//! `WRITE_TOOLS` still names `notebook_edit` so the policy table stays exact.
+//! `todo_write`, `ask_user` and `exit_plan_mode` are defined here and run by
+//! agent.rs, which holds the way to the user. `skill`, `schedule_*` (P2), `task`,
 //! `memory_*` and `mcp__*` (P3b) live in agent.rs as a dynamic layer over
 //! this registry, not here.
 //! Divergence: walk() sorts each directory's entries (readdir order is
@@ -265,6 +266,84 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String, String> {
     let bytes = std::fs::read(&f).map_err(|e| e.to_string())?;
     std::fs::write(&f, edited(&bytes, old, new)?).map_err(|e| e.to_string())?;
     Ok(format!("Edited {path}"))
+}
+
+// ---- questions, tasks and plans ------------------------------------------
+
+/// `exit_plan_mode`'s two answers (app/page.tsx).
+pub const PLAN_APPROVED: &str = "User approved the plan. Mode is now Auto-edit: implement it.";
+pub const PLAN_REJECTED: &str = "User wants to keep planning. Ask what to change.";
+
+/// The tools that need someone at the screen: offered beside `tool_defs` only
+/// when the turn can ask (descriptions and schemas from lib/tools.ts).
+pub fn question_tool_defs() -> Vec<crate::provider::ToolDef> {
+    use serde_json::json;
+    let def = |name: &'static str, description: &'static str, props: Value, key: &str| {
+        crate::provider::ToolDef {
+            name: name.into(),
+            description: description.into(),
+            parameters: json!({
+                "type": "object",
+                "properties": props,
+                "required": [key],
+                "additionalProperties": false
+            }),
+        }
+    };
+    vec![
+        def(
+            "todo_write",
+            "Write the full task list for multi-step work (replaces the previous list). Keep exactly one item in_progress.",
+            json!({ "todos": { "type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string" },
+                    "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] }
+                },
+                "required": ["content", "status"],
+                "additionalProperties": false
+            } } }),
+            "todos",
+        ),
+        crate::provider::ToolDef {
+            name: "ask_user".into(),
+            description: "Ask the user a multiple-choice question when blocked on their decision. The user may also type a custom answer.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string" },
+                    "options": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 4 }
+                },
+                "required": ["question", "options"],
+                "additionalProperties": false
+            }),
+        },
+        def(
+            "exit_plan_mode",
+            "In plan mode, present the finished plan (markdown) for approval. If approved, mode switches to Auto-edit and you may implement.",
+            json!({ "plan": { "type": "string" } }),
+            "plan",
+        ),
+    ]
+}
+
+/// `todo_write` keeps nothing: the UI shows the list from the call's input.
+pub fn todo_result(input: &Value) -> Result<String, String> {
+    const STATUSES: [&str; 3] = ["pending", "in_progress", "completed"];
+    let todos = input
+        .get("todos")
+        .and_then(Value::as_array)
+        .filter(|list| {
+            list.iter().all(|t| {
+                t.get("content").is_some_and(Value::is_string)
+                    && t.get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| STATUSES.contains(&s))
+            })
+        })
+        .ok_or("Invalid input: todos must be a list of {content, status}")?;
+    let done = todos.iter().filter(|t| t["status"] == "completed").count();
+    Ok(format!("Task list updated ({done}/{} done).", todos.len()))
 }
 
 // ---- bash -----------------------------------------------------------------

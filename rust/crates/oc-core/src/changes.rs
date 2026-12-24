@@ -19,13 +19,7 @@ struct Entry {
 
 impl ChangeSet {
     /// Takes the fields of one `agent::Event::FileChanged`.
-    pub fn record(
-        &mut self,
-        path: String,
-        before: Option<Vec<u8>>,
-        after: Vec<u8>,
-        omitted: bool,
-    ) {
+    pub fn record(&mut self, path: String, before: Option<Vec<u8>>, after: Vec<u8>, omitted: bool) {
         let change_path = path.clone();
         let entry = self.files.entry(path).or_insert(Entry {
             before,

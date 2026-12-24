@@ -159,6 +159,7 @@ async fn chat(args: &[String]) {
             headless: false,
             chat_id: None,
             skill: None,
+            ask: None,
         },
     )
     .await

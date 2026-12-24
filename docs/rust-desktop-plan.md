@@ -146,7 +146,8 @@ Next/npx path or is structurally impossible in-process), **cut** (not implemente
 | selfcheck: `list_files` glob filter, `hostInPrompt` | ported-in-Rust-P0/P1 (`jail`, `policy`) |
 | selfcheck: `desktop/auth.js authorized()` (npx token gate) | web-only — the npx/web server path; the Rust desktop never serves HTTP |
 | `notebook_edit` (selfcheck's insert/replace cells) | cut — not ported; `read_file`'s `.ipynb` rendering is ported (`tools::notebook_rendering`) |
-| `create_artifact`, `todo_write`, `ask_user`, `exit_plan_mode`, `diagnostics` | cut — no Rust surface yet (listed as known gaps in the `oc-core::tools` header); transcripts that carry artifact HTML still shrink correctly (`context::shrink`) |
+| `todo_write`, `ask_user`, `exit_plan_mode` (lib/tools.ts, answered in app/page.tsx) | ported (`agent::tests::{ask_user_returns_the_answer, todo_counts, approved_plan_allows_writes_in_the_same_turn, …}`); offered only when `PrepareOpts::ask` is set, so never headless |
+| `create_artifact`, `diagnostics` | cut — no Rust surface yet (listed as known gaps in the `oc-core::tools` header); transcripts that carry artifact HTML still shrink correctly (`context::shrink`) |
 | `window.desktop` bridge (`confirmConfig`, `pickFolder`, `enablePlugin`) | web-only — Tauri-injected shim, gone with `src-tauri/` in P5; the Rust app uses rfd dialogs |
 | `/api/chats` HTTP persistence | web-only — same files through `oc-core::history` (the persistence asserts are ported) |
 

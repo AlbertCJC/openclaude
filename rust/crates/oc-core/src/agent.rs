@@ -15,7 +15,7 @@
 //! no one to approve" — exactly like lib/schedule.ts's toolApproval wrapper.
 
 use crate::agents::{self, AgentDef};
-use crate::config::{effective_window, Config, Effort};
+use crate::config::{effective_window, Config, Effort, Mode};
 use crate::context::{is_overflow, message_tokens, tokens, trim_all_tools, trim_step};
 use crate::diff::{shown_path, MAX_DIFF_BYTES};
 use crate::hooks::{self, HookEvent, HookResult};
@@ -41,6 +41,22 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// The approval callback: answers whether one specific tool call may run.
 pub type ApprovalCb = Arc<dyn Fn(ToolCall) -> BoxFuture<Decision> + Send + Sync>;
+
+/// What `ask_user` and `exit_plan_mode` put in front of the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Question {
+    Choice {
+        question: String,
+        options: Vec<String>,
+    },
+    Plan {
+        markdown: String,
+    },
+}
+/// Puts a [`Question`] to the user; `None` = dismissed. A `Choice` takes any
+/// text; a `Plan` is approved only by `tools::PLAN_APPROVED`, after which the
+/// caller saves `Mode::Auto` (the turn itself already runs in it).
+pub type AskCb = Arc<dyn Fn(Question) -> BoxFuture<Option<String>> + Send + Sync>;
 
 /// Turn lifecycle events for a UI (P4a egui chat): tool cards and the
 /// context meter. Text deltas keep flowing through `run_turn`'s `on_text`.
@@ -111,18 +127,24 @@ pub struct Prepared {
     pub prior: Vec<Msg>,
     /// UI notifications for this turn (see [`Event`]); `None` headless.
     pub events: Option<EventSink>,
+    /// Who answers this turn's questions. `todo_write`, `ask_user` and
+    /// `exit_plan_mode` are offered only when it is set, and the system prompt
+    /// is written to match, so set it through [`PrepareOpts::ask`].
+    pub ask: Option<AskCb>,
     /// The model's window and the fixed part of every request (system prompt
     /// and tool schemas), in tokens: what `trim_step` fits the turn into.
     pub window: u64,
     pub overhead: u64,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct PrepareOpts {
     pub headless: bool,
     pub chat_id: Option<String>,
     /// A user-invoked skill: grants its `allowed-tools` for this turn.
     pub skill: Option<String>,
+    /// Ignored when `headless`.
+    pub ask: Option<AskCb>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -174,7 +196,8 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
         )
     };
 
-    let mut system = build_system(c);
+    let ask = opts.ask.filter(|_| !opts.headless);
+    let mut system = build_system(c, ask.is_some());
     let listed_skills = skills::list_skills(c);
     let grants: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     if let Some(name) = &opts.skill {
@@ -309,7 +332,10 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
         }
     }
 
-    let tool_count = tools::tool_defs().len() + dynamic.len();
+    let mut tool_count = tools::tool_defs().len() + dynamic.len();
+    if ask.is_some() {
+        tool_count += tools::question_tool_defs().len();
+    }
     Ok(Prepared {
         window: effective_window(c, &c.model),
         overhead: tokens(system.len()) + tool_count as u64 * 120,
@@ -335,6 +361,7 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
         client: client_slot,
         prior: Vec::new(),
         events: None,
+        ask,
     })
 }
 
@@ -754,7 +781,12 @@ async fn run_steps(
     // `model` object the same way).
     let _ = prepared.client.get_or_init(|| Arc::new(client.clone()));
     let mut tool_defs = tools::tool_defs();
+    if prepared.ask.is_some() {
+        tool_defs.extend(tools::question_tool_defs());
+    }
     tool_defs.extend(prepared.dynamic.iter().map(|(d, _)| d.clone()));
+    // An approved plan changes it for the calls that follow.
+    let mut mode = prepared.policy.mode;
     let mut messages = prepared.prior.clone();
     messages.push(Msg::User {
         content: prompt.to_string(),
@@ -815,7 +847,7 @@ async fn run_steps(
         seen_ids.extend(step_ids);
         messages.push(assistant_msg(&completion));
         for call in &completion.tool_calls {
-            let content = run_call(call, prepared, approval, &mut used).await;
+            let content = run_call(call, prepared, approval, &mut used, &mut mode).await;
             messages.push(Msg::Tool {
                 tool_call_id: call.id.clone(),
                 content,
@@ -850,6 +882,7 @@ async fn run_call(
     prepared: &Prepared,
     approval: &ApprovalCb,
     used: &mut HashSet<String>,
+    mode: &mut Mode,
 ) -> String {
     emit(
         prepared,
@@ -859,7 +892,7 @@ async fn run_call(
             input: call.arguments.clone(),
         },
     );
-    let (output, ok) = run_call_inner(call, prepared, approval, used).await;
+    let (output, ok) = run_call_inner(call, prepared, approval, used, mode).await;
     emit(
         prepared,
         Event::ToolEnd {
@@ -883,6 +916,7 @@ async fn run_call_inner(
     prepared: &Prepared,
     approval: &ApprovalCb,
     used: &mut HashSet<String>,
+    mode: &mut Mode,
 ) -> (String, bool) {
     let input: Value = match serde_json::from_str(&call.arguments) {
         Ok(v) => v,
@@ -904,6 +938,7 @@ async fn run_call_inner(
     }
 
     let mut ctx = prepared.policy.clone();
+    ctx.mode = *mode;
     // #70: an MCP tool is a write unless its (trusted) server declared it
     // read-only — `isWrite` in lib/agent.ts prepareAgent.
     ctx.is_write = WRITE_TOOLS.contains(&call.name.as_str())
@@ -952,7 +987,13 @@ async fn run_call_inner(
     let before = watched.as_deref().map(contents);
     // Tool errors land in the result without PostToolUse (the TS wrapper only
     // runs after a successful execute).
-    let out = match exec(call, prepared, &input).await {
+    let result = match (&prepared.ask, call.name.as_str()) {
+        (Some(ask), "todo_write" | "ask_user" | "exit_plan_mode") => {
+            interact(ask, &call.name, &input, mode).await
+        }
+        _ => exec(call, prepared, &input).await,
+    };
+    let out = match result {
         Ok(o) => o,
         Err(e) => return (e, false),
     };
@@ -1030,6 +1071,49 @@ async fn tool_hooks(prepared: &Prepared, event: HookEvent, payload: Value) -> Ho
             blocked: Some(format!("Hook failed: {e}")),
             ..HookResult::default()
         })
+}
+
+/// `todo_write`, `ask_user` and `exit_plan_mode`; on the web the last two are
+/// answered by the page (app/page.tsx).
+async fn interact(
+    ask: &AskCb,
+    name: &str,
+    input: &Value,
+    mode: &mut Mode,
+) -> Result<String, String> {
+    let text = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| format!("Invalid input: {key} must be a non-empty string"))
+    };
+    match name {
+        "ask_user" => {
+            let question = text("question")?;
+            let options: Vec<String> = input
+                .get("options")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .filter(|o: &Vec<String>| (2..=4).contains(&o.len()))
+                .ok_or("Invalid input: options must be 2 to 4 strings")?;
+            let answer = ask(Question::Choice { question, options }).await;
+            Ok(answer
+                .unwrap_or_else(|| "User dismissed the question without answering.".to_string()))
+        }
+        "exit_plan_mode" => {
+            let markdown = text("plan")?;
+            let answer = ask(Question::Plan { markdown })
+                .await
+                .unwrap_or_else(|| tools::PLAN_REJECTED.to_string());
+            if answer == tools::PLAN_APPROVED {
+                *mode = Mode::Auto;
+            }
+            Ok(answer)
+        }
+        _ => tools::todo_result(input),
+    }
 }
 
 async fn exec(call: &ToolCall, prepared: &Prepared, input: &Value) -> Result<String, String> {
@@ -2512,9 +2596,7 @@ mod tests {
                 .as_array()
                 .map_or(0, |ms| ms.iter().filter(|m| m["role"] == "tool").count());
             let turn = match calls.get(done) {
-                Some((name, args)) => {
-                    tool_turn(&[(&format!("call_{done}"), name, args.clone())])
-                }
+                Some((name, args)) => tool_turn(&[(&format!("call_{done}"), name, args.clone())]),
                 None => text_turn("done"),
             };
             (200, "text/event-stream".into(), turn)
@@ -2604,7 +2686,10 @@ mod tests {
                     "edit_file",
                     json!({ "path": "a.txt", "old_string": "old", "new_string": "mine" }),
                 ),
-                ("write_file", json!({ "path": "new.txt", "content": "mine" })),
+                (
+                    "write_file",
+                    json!({ "path": "new.txt", "content": "mine" }),
+                ),
                 ("write_file", json!({ "path": "b.txt", "content": "mine" })),
             ],
         )
@@ -2616,7 +2701,10 @@ mod tests {
         assert!(read("b.txt").is_err(), "a deleted file was written back");
         assert_eq!(ran.results.len(), 3);
         for r in &ran.results {
-            assert!(r.contains("nothing was written. Read the file again"), "{r}");
+            assert!(
+                r.contains("nothing was written. Read the file again"),
+                "{r}"
+            );
         }
         assert!(ran.changes.is_empty());
     }
@@ -2656,12 +2744,18 @@ mod tests {
             PrepareOpts::default(),
             &Script::new(vec![]),
             vec![
-                ("write_file", json!({ "path": "./d/a.txt", "content": "one" })),
+                (
+                    "write_file",
+                    json!({ "path": "./d/a.txt", "content": "one" }),
+                ),
                 (
                     "edit_file",
                     json!({ "path": "d/a.txt", "old_string": "one", "new_string": "two" }),
                 ),
-                ("write_file", json!({ "path": "big.txt", "content": "small" })),
+                (
+                    "write_file",
+                    json!({ "path": "big.txt", "content": "small" }),
+                ),
             ],
         )
         .await;
@@ -2678,5 +2772,221 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// Answers every question with `answer` and records it.
+    fn answering(answer: Option<&'static str>) -> (PrepareOpts, Arc<Mutex<Vec<Question>>>) {
+        let asked: Arc<Mutex<Vec<Question>>> = Arc::default();
+        let log = Arc::clone(&asked);
+        let ask: AskCb = Arc::new(move |q| {
+            log.lock().unwrap().push(q);
+            Box::pin(async move { answer.map(str::to_string) })
+        });
+        let opts = PrepareOpts {
+            ask: Some(ask),
+            ..PrepareOpts::default()
+        };
+        (opts, asked)
+    }
+
+    fn question() -> (&'static str, Value) {
+        (
+            "ask_user",
+            json!({ "question": "Which one?", "options": ["a", "b"] }),
+        )
+    }
+
+    fn write(path: &str) -> (&'static str, Value) {
+        ("write_file", json!({ "path": path, "content": "x" }))
+    }
+
+    fn plan_config(ws: &TempDir) -> Config {
+        Config {
+            mode: crate::config::Mode::Plan,
+            ..config(ws)
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_user_returns_the_answer() {
+        let ws = workspace();
+        let (opts, asked) = answering(Some("b, but smaller"));
+        let script = Script::new(vec![]);
+        let ran = run_calls(&config(&ws), opts, &script, vec![question()]).await;
+        assert_eq!(ran.results, ["b, but smaller"]);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [Question::Choice {
+                question: "Which one?".into(),
+                options: vec!["a".into(), "b".into()],
+            }]
+        );
+        assert!(script.asked.lock().unwrap().is_empty(), "asked to approve");
+    }
+
+    #[tokio::test]
+    async fn dismissed_question_continues() {
+        let ws = workspace();
+        let (opts, _) = answering(None);
+        let ran = run_calls(
+            &config(&ws),
+            opts,
+            &Script::new(vec![]),
+            vec![question(), ("read_file", json!({ "path": "gone" }))],
+        )
+        .await;
+        assert_eq!(ran.results.len(), 2, "the turn went on");
+        assert_eq!(
+            ran.results[0],
+            "User dismissed the question without answering."
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_offers_no_question_tools() {
+        let ws = workspace();
+        let (opts, asked) = answering(Some("a"));
+        for opts in [
+            PrepareOpts::default(),
+            PrepareOpts {
+                headless: true,
+                ..opts
+            },
+        ] {
+            let mock = calls_mock(vec![question()]);
+            let prepared = prepare(&plan_config(&ws), "go", opts)
+                .await
+                .expect("prepare");
+            let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+            run_turn(
+                &client,
+                &prepared,
+                "go",
+                Effort::Medium,
+                &Script::new(vec![]).cb(),
+                &mut |_| {},
+            )
+            .await
+            .expect("turn");
+            let reqs = mock.requests.lock().unwrap();
+            for name in ["todo_write", "ask_user", "exit_plan_mode"] {
+                assert!(!reqs[0].body.contains(name), "{name} offered");
+            }
+            assert!(reqs[1].body.contains("Unknown tool: ask_user"));
+        }
+        assert!(asked.lock().unwrap().is_empty());
+
+        let (opts, _) = answering(Some("a"));
+        let mock = calls_mock(vec![]);
+        let prepared = prepare(&plan_config(&ws), "go", opts)
+            .await
+            .expect("prepare");
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        run_turn(
+            &client,
+            &prepared,
+            "go",
+            Effort::Medium,
+            &Script::new(vec![]).cb(),
+            &mut |_| {},
+        )
+        .await
+        .expect("turn");
+        let body: Value = serde_json::from_str(&mock.requests.lock().unwrap()[0].body).unwrap();
+        let names: Vec<&str> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        for name in ["todo_write", "ask_user", "exit_plan_mode"] {
+            assert!(names.contains(&name), "{name} missing from {names:?}");
+        }
+        assert!(prepared.system.contains("call exit_plan_mode"));
+    }
+
+    #[tokio::test]
+    async fn approved_plan_allows_writes_in_the_same_turn() {
+        let ws = workspace();
+        let (opts, asked) = answering(Some(crate::tools::PLAN_APPROVED));
+        let cfg = Config {
+            deny_rules: Some(vec!["Write(secret.txt)".into()]),
+            ..plan_config(&ws)
+        };
+        let script = Script::new(vec![]);
+        let ran = run_calls(
+            &cfg,
+            opts,
+            &script,
+            vec![
+                write("early.txt"),
+                ("exit_plan_mode", json!({ "plan": "# Do it" })),
+                write("done.txt"),
+                write("secret.txt"),
+                write(".git/config"),
+            ],
+        )
+        .await;
+        assert_eq!(ran.results[0], "Plan mode is read-only");
+        assert_eq!(ran.results[1], crate::tools::PLAN_APPROVED);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [Question::Plan {
+                markdown: "# Do it".into()
+            }]
+        );
+        assert!(ws.path().join("done.txt").exists());
+        assert!(!ws.path().join("early.txt").exists());
+        // Deny rules still win, and protected writes still ask.
+        assert!(ran.results[3].starts_with("Denied by permission rule"));
+        assert!(!ws.path().join("secret.txt").exists());
+        assert_eq!(*script.asked.lock().unwrap(), ["call_4"]);
+        assert!(!ws.path().join(".git").exists());
+    }
+
+    #[tokio::test]
+    async fn rejected_plan_stays_read_only() {
+        for answer in [Some(crate::tools::PLAN_REJECTED), None] {
+            let ws = workspace();
+            let (opts, _) = answering(answer);
+            let ran = run_calls(
+                &plan_config(&ws),
+                opts,
+                &Script::new(vec![]),
+                vec![("exit_plan_mode", json!({ "plan": "p" })), write("a.txt")],
+            )
+            .await;
+            assert_eq!(
+                ran.results,
+                [crate::tools::PLAN_REJECTED, "Plan mode is read-only"]
+            );
+            assert!(!ws.path().join("a.txt").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn todo_counts() {
+        let ws = workspace();
+        let (opts, _) = answering(None);
+        let item = |content: &str, status: &str| json!({ "content": content, "status": status });
+        let ran = run_calls(
+            &plan_config(&ws),
+            opts,
+            &Script::new(vec![]),
+            vec![
+                (
+                    "todo_write",
+                    json!({ "todos": [
+                        item("a", "completed"),
+                        item("b", "in_progress"),
+                        item("c", "pending"),
+                    ] }),
+                ),
+                ("todo_write", json!({ "todos": "all of them" })),
+            ],
+        )
+        .await;
+        assert_eq!(ran.results[0], "Task list updated (1/3 done).");
+        assert!(ran.results[1].contains("todos"), "{}", ran.results[1]);
     }
 }

@@ -411,6 +411,7 @@ pub async fn run_headless(s: &Schedule) {
         headless: true,
         chat_id: None,
         skill: None,
+        ask: None,
     };
     let prepared = match crate::agent::prepare(&c, &s.prompt, opts).await {
         Ok(p) => p,

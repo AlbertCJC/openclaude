@@ -467,6 +467,7 @@ async fn run_send(
             headless: false,
             chat_id: Some(chat_id.clone()),
             skill: skill.as_ref().map(|(n, _)| n.clone()),
+            ask: None,
         },
     )
     .await
@@ -716,6 +717,7 @@ async fn run_compact(chat_id: String, workspace: String, ev: &Tagged, repaint: &
             headless: false,
             chat_id: Some(chat_id.clone()),
             skill: None,
+            ask: None,
         },
     )
     .await
