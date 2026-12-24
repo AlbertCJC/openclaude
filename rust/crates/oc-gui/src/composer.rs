@@ -114,7 +114,15 @@ impl App {
         if self.queue.is_empty() {
             return;
         }
-        ui.small(RichText::new("Sends when the reply finishes").weak());
+        let mut send = false;
+        if self.queue.is_paused() {
+            ui.horizontal(|ui| {
+                ui.small(RichText::new("Paused by Stop").weak());
+                send = ui.small_button("Send now").clicked();
+            });
+        } else {
+            ui.small(RichText::new("Sends when the reply finishes").weak());
+        }
         let mut remove = None;
         for (i, item) in self.queue.iter().enumerate() {
             ui.horizontal(|ui| {
@@ -126,6 +134,9 @@ impl App {
         }
         if let Some(i) = remove {
             self.queue.remove(i);
+        }
+        if send {
+            self.send_queued();
         }
     }
 

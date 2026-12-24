@@ -31,6 +31,7 @@ pub struct QueueItem {
 #[derive(Default)]
 pub struct Queue {
     items: VecDeque<QueueItem>,
+    paused: bool,
 }
 
 impl Queue {
@@ -44,8 +45,25 @@ impl Queue {
         dropped
     }
 
+    /// The next message to send; none while paused.
     pub fn pop(&mut self) -> Option<QueueItem> {
+        if self.paused {
+            return None;
+        }
         self.items.pop_front()
+    }
+
+    /// Stop was pressed: keep what is queued until the user asks for it.
+    pub fn pause(&mut self) {
+        self.paused = !self.items.is_empty();
+    }
+
+    pub fn resume(&mut self) {
+        self.paused = false;
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &QueueItem> {
@@ -54,6 +72,7 @@ impl Queue {
 
     pub fn remove(&mut self, i: usize) {
         self.items.remove(i);
+        self.paused &= !self.items.is_empty();
     }
 
     pub fn len(&self) -> usize {
@@ -1147,5 +1166,28 @@ mod tests {
         q.remove(9);
         let left: Vec<&str> = q.iter().map(|i| i.text.as_str()).collect();
         assert_eq!(left, ["a", "c"]);
+    }
+
+    /// Stop means stop: what was queued waits to be asked for (#137).
+    #[test]
+    fn stop_pauses_the_queue() {
+        let item = |t: &str| QueueItem {
+            text: t.into(),
+            files: vec![],
+        };
+        let mut q = Queue::default();
+        q.pause();
+        assert!(!q.is_paused(), "nothing queued, nothing to pause");
+        q.push(item("a"));
+        q.push(item("b"));
+        q.pause();
+        assert!(q.is_paused());
+        assert_eq!(q.pop(), None);
+        assert_eq!(q.len(), 2, "still listed");
+        q.resume();
+        assert_eq!(q.pop(), Some(item("a")));
+        q.pause();
+        q.remove(0);
+        assert!(!q.is_paused(), "an emptied queue starts fresh");
     }
 }

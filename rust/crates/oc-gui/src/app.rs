@@ -283,6 +283,16 @@ impl App {
         }
     }
 
+    /// "Send now" on a queue that Stop paused.
+    pub fn send_queued(&mut self) {
+        self.queue.resume();
+        if !self.busy {
+            if let Some(item) = self.queue.pop() {
+                self.drain_local = !self.deliver(item.text, item.files);
+            }
+        }
+    }
+
     pub fn handle_dropped(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for f in dropped {
@@ -444,8 +454,8 @@ impl App {
                     "Queue full ({QUEUE_CAP}): dropped the oldest queued message."
                 ));
             }
-        } else {
-            self.deliver(text.clone(), files);
+        } else if self.deliver(text.clone(), files) {
+            self.queue.resume(); // a new message takes the queue along
         }
         if !text.trim().is_empty() {
             // Recall source: dedupe, newest last, capped (TS localStorage).
@@ -689,6 +699,7 @@ impl App {
         self.engine.send(Cmd::Cancel);
         self.turn_seq += 1; // invalidate the dying turn's late events
         self.busy = false;
+        self.queue.pause();
         // Dropped reply = denied; that call never started.
         let unanswered = self.pending.take().map(|p| p.id);
         for b in self.msgs.iter_mut().flat_map(|m| m.blocks.iter_mut()) {
