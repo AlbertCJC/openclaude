@@ -1,6 +1,6 @@
-# Tag-triggered release: builds the native Rust desktop (oc-gui.exe), packs
-# the minimal NSIS installer (exe only — no node.exe, no web assets, unlike
-# the retired Tauri bundle) and attaches both to a GitHub release.
+# Tag-triggered release: builds the native Rust desktop, packs it with its
+# skills into one Setup, installs that Setup to prove it works, and publishes
+# it as the release's only download.
 #
 # Required secrets for code signing (build proceeds UNSIGNED without them, with
 # a warning in the job summary):
@@ -38,6 +38,19 @@ jobs:
       - run: npm test
       - run: npm run build
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      # Same gates as rust.yml: a tag can point at a commit no pull request tested.
+      - name: Check the desktop app
+        shell: pwsh
+        working-directory: rust
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --workspace
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Import code-signing certificate
         id: signing
         shell: pwsh
@@ -105,10 +118,10 @@ jobs:
         run: |
           & $env:SIGNTOOL sign /sha1 $env:CERT_THUMBPRINT /fd sha256 /tr http://timestamp.digicert.com /td sha256 rust\installer\OpenClaude-Setup.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Install, upgrade and uninstall the Setup
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File rust/installer/smoke.ps1 -Setup rust/installer/OpenClaude-Setup.exe
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            ${{ steps.rust-build.outputs.exe }}
-            rust/installer/OpenClaude-Setup.exe
+          files: rust/installer/OpenClaude-Setup.exe

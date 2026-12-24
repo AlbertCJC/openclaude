@@ -3,7 +3,8 @@ import path from 'path';
 import { DATA, writeAtomic } from './config';
 
 export type Chat = { id: string; title: string; updated: number; messages: unknown[]; usage?: { input: number; output: number }; workspace?: string; pinned?: boolean;
-  summary?: string; summaryUpTo?: string; summaryAt?: number; overhead?: number }; // rolling compaction state (lib/context.ts)
+  summary?: string; summaryUpTo?: string; summaryAt?: number; overhead?: number;
+  windowCaps?: Record<string, number> }; // smaller windows learned from overflows in this chat, by model; the rest is rolling compaction state (lib/context.ts)
 const DIR = path.join(DATA, 'chats');
 const file = (id: string) => {
   if (!/^[\w-]+$/.test(id)) throw new Error('Bad chat id');

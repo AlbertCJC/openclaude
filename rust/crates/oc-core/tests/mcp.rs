@@ -190,6 +190,20 @@ async fn mcp_port_of_check_plugins_70_and_status() {
     mcp::reconnect("tr", &tr).await;
     assert_eq!(starts(&log_tr), 2, "reconnect() spawns a fresh client");
 
+    // A long call holds only its own client: other chats can list and call
+    // meanwhile, and dropping the server doesn't cut the call off.
+    let slow = tokio::spawn(mcp::call_tool("tr", "echo", json!({"sleep_ms": 1500})));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    mcp::get_mcp(&BTreeMap::from([("un".to_string(), un.clone())])).await;
+    let waited = started.elapsed();
+    assert!(
+        waited.as_millis() < 700,
+        "waited {waited:?} on another call"
+    );
+    let out = slow.await.expect("join").expect("the call finishes");
+    assert!(out.contains("1500"), "{out}");
+
     // Servers dropped from the config are closed (TS `getMcp({})`).
     let snap = mcp::get_mcp(&BTreeMap::new()).await;
     assert!(snap.tools.is_empty() && snap.status.is_empty());

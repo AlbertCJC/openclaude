@@ -10,7 +10,7 @@
 
 **Spec:** The Decisions section below. This plan supersedes `docs/desktop-ui-improvement-plan.md`.
 
-**Status:** Phase 1 (Tasks 1-8) is implemented on `fix/desktop-safety`, 2026-12-23; its bugs were reproduced by failing tests first. Later phases are not started.
+**Status:** Phase 1 (Tasks 1-8) is implemented on `fix/desktop-safety`, 2026-12-23; its bugs were reproduced by failing tests first. Everything else (Tasks 9-27) is implemented on `release/0.5.0`, 2026-12-24; chats are grouped by date rather than by folder. What is left is in `docs/next-steps-plan.md`.
 
 ## Phases
 

@@ -15,10 +15,11 @@
 //! no one to approve" — exactly like lib/schedule.ts's toolApproval wrapper.
 
 use crate::agents::{self, AgentDef};
-use crate::config::{window_for, Config, Effort};
+use crate::config::{effective_window, Config, Effort, Mode};
 use crate::context::{is_overflow, message_tokens, tokens, trim_all_tools, trim_step};
+use crate::diff::{shown_path, MAX_DIFF_BYTES};
 use crate::hooks::{self, HookEvent, HookResult};
-use crate::jail::{unsafe_workspace, with_workspace};
+use crate::jail::{self, jail, unsafe_workspace, with_workspace};
 use crate::mcp::{self, McpServer, McpStatus};
 use crate::memory::{self, Embed};
 use crate::plugins;
@@ -33,13 +34,29 @@ use crate::tools::{self, WRITE_TOOLS};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// The approval callback: answers whether one specific tool call may run.
 pub type ApprovalCb = Arc<dyn Fn(ToolCall) -> BoxFuture<Decision> + Send + Sync>;
+
+/// What `ask_user` and `exit_plan_mode` put in front of the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Question {
+    Choice {
+        question: String,
+        options: Vec<String>,
+    },
+    Plan {
+        markdown: String,
+    },
+}
+/// Puts a [`Question`] to the user; `None` = dismissed. A `Choice` takes any
+/// text; a `Plan` is approved only by `tools::PLAN_APPROVED`, after which the
+/// caller saves `Mode::Auto` (the turn itself already runs in it).
+pub type AskCb = Arc<dyn Fn(Question) -> BoxFuture<Option<String>> + Send + Sync>;
 
 /// Turn lifecycle events for a UI (P4a egui chat): tool cards and the
 /// context meter. Text deltas keep flowing through `run_turn`'s `on_text`.
@@ -56,11 +73,30 @@ pub enum Event {
         name: String,
         /// The tool result the model receives (deny reasons included).
         output: String,
-        /// Executed successfully (false = denied, blocked or failed).
-        ok: bool,
+        outcome: ToolOutcome,
     },
     /// One streaming step's provider usage, as reported by the stream.
     Usage { input: u64, output: u64 },
+    /// A `write_file`/`edit_file` that succeeded, sent before its `ToolEnd`.
+    FileChanged {
+        /// Relative to the workspace, `/`-separated.
+        path: String,
+        /// `None`: the file is new.
+        before: Option<Vec<u8>>,
+        after: Vec<u8>,
+        /// Over `diff::MAX_DIFF_BYTES` or unreadable: the file changed, and
+        /// `before` and `after` are both left empty.
+        omitted: bool,
+    },
+}
+/// How a tool call ended, for the card that shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolOutcome {
+    Done,
+    /// It ran, or tried to, and reported an error.
+    Failed,
+    /// The user, a rule or a hook said no, so nothing ran.
+    Denied,
 }
 /// The event sink: `None` in headless runs, a channel sender in the GUI.
 pub type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
@@ -99,18 +135,24 @@ pub struct Prepared {
     pub prior: Vec<Msg>,
     /// UI notifications for this turn (see [`Event`]); `None` headless.
     pub events: Option<EventSink>,
+    /// Who answers this turn's questions. `todo_write`, `ask_user` and
+    /// `exit_plan_mode` are offered only when it is set, and the system prompt
+    /// is written to match, so set it through [`PrepareOpts::ask`].
+    pub ask: Option<AskCb>,
     /// The model's window and the fixed part of every request (system prompt
     /// and tool schemas), in tokens: what `trim_step` fits the turn into.
     pub window: u64,
     pub overhead: u64,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct PrepareOpts {
     pub headless: bool,
     pub chat_id: Option<String>,
     /// A user-invoked skill: grants its `allowed-tools` for this turn.
     pub skill: Option<String>,
+    /// Ignored when `headless`.
+    pub ask: Option<AskCb>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -147,22 +189,21 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
         None => !prompt.is_empty(),
     };
     let session_ctx = if first_turn {
-        hooks::run_hooks(&hooks, HookEvent::SessionStart, &json!({}), ws_path).context
+        off_thread_hooks(&hooks, &c.workspace, HookEvent::SessionStart, json!({}))
+            .await
+            .context
     } else {
         String::new()
     };
     let prompt_hook = if prompt.is_empty() {
         HookResult::default()
     } else {
-        hooks::run_hooks(
-            &hooks,
-            HookEvent::UserPromptSubmit,
-            &json!({ "prompt": prompt }),
-            ws_path,
-        )
+        let payload = json!({ "prompt": prompt });
+        off_thread_hooks(&hooks, &c.workspace, HookEvent::UserPromptSubmit, payload).await
     };
 
-    let mut system = build_system(c);
+    let ask = opts.ask.filter(|_| !opts.headless);
+    let mut system = build_system(c, ask.is_some());
     let listed_skills = skills::list_skills(c);
     let grants: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     if let Some(name) = &opts.skill {
@@ -174,16 +215,30 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
         }
     }
     // Always-on skills capped at 4 KB total so small free models keep room;
-    // make one lazy if it grows.
-    let mut budget = 4000usize;
-    for s in listed_skills.iter().filter(|s| s.always && s.model) {
-        let loaded = skills::load_skill(c, &s.name, "", By::Model);
-        if let Ok(l) = loaded {
-            if !l.text.is_empty() && l.text.len() <= budget {
-                system.push_str(&format!("\n\n# Default skill: {}\n{}", s.name, l.text));
-                budget -= l.text.len();
+    // make one lazy if it grows. Loading one can run shell commands.
+    let always: Vec<String> = listed_skills
+        .iter()
+        .filter(|s| s.always && s.model)
+        .map(|s| s.name.clone())
+        .collect();
+    if !always.is_empty() {
+        let c = c.clone();
+        let text = jail::blocking(move || {
+            let mut budget = 4000usize;
+            let mut out = String::new();
+            for name in always {
+                if let Ok(l) = skills::load_skill(&c, &name, "", By::Model) {
+                    if !l.text.is_empty() && l.text.len() <= budget {
+                        out.push_str(&format!("\n\n# Default skill: {name}\n{}", l.text));
+                        budget -= l.text.len();
+                    }
+                }
             }
-        }
+            out
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        system.push_str(&text);
     }
     let listed: Vec<&skills::Skill> = listed_skills
         .iter()
@@ -215,13 +270,11 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
     let memories = if c.memory == Some(false) {
         String::new()
     } else {
-        memory::recall(
-            prompt,
-            &c.workspace,
-            embed.as_ref().map(|a| a.as_ref()),
-            None,
-        )
-        .unwrap_or_default()
+        let (prompt, ws, embed) = (prompt.to_string(), c.workspace.clone(), embed.clone());
+        jail::blocking(move || memory::recall(&prompt, &ws, embed.as_deref(), None))
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default()
     };
     if !memories.is_empty() {
         system.push_str(&format!(
@@ -297,9 +350,12 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
         }
     }
 
-    let tool_count = tools::tool_defs().len() + dynamic.len();
+    let mut tool_count = tools::tool_defs().len() + dynamic.len();
+    if ask.is_some() {
+        tool_count += tools::question_tool_defs().len();
+    }
     Ok(Prepared {
-        window: window_for(c, &c.model, None),
+        window: effective_window(c, &c.model),
         overhead: tokens(system.len()) + tool_count as u64 * 120,
         system,
         policy: PolicyCtx {
@@ -323,6 +379,7 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
         client: client_slot,
         prior: Vec::new(),
         events: None,
+        ask,
     })
 }
 
@@ -352,7 +409,6 @@ fn skill_tool(c: &Config, grants: Arc<Mutex<Vec<String>>>) -> (ToolDef, DynTool)
             ),
         },
         Arc::new(move |input: Value| {
-            let c = c.clone();
             let grants = Arc::clone(&grants);
             let name = input
                 .get("name")
@@ -364,8 +420,12 @@ fn skill_tool(c: &Config, grants: Arc<Mutex<Vec<String>>>) -> (ToolDef, DynTool)
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            let c = c.clone();
             Box::pin(async move {
-                let loaded = skills::load_skill(&c, &name, &args, By::Model)?;
+                // A skill body can run shell commands while it loads.
+                let loaded = jail::blocking(move || skills::load_skill(&c, &name, &args, By::Model))
+                    .await
+                    .map_err(|e| e.to_string())??;
                 grants
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -617,14 +677,19 @@ fn memory_save_tool(c: &Config, embed: Option<Arc<Embed>>) -> (ToolDef, DynTool)
             let embed = embed.clone();
             let embed_model = embed_model.clone();
             Box::pin(async move {
-                let id = memory::add_memory(
-                    &text,
-                    &kind,
-                    &workspace,
-                    None,
-                    embed.as_deref(),
-                    embed_model.as_deref(),
-                )
+                // Embedding is a blocking request.
+                let id = jail::blocking(move || {
+                    memory::add_memory(
+                        &text,
+                        &kind,
+                        &workspace,
+                        None,
+                        embed.as_deref(),
+                        embed_model.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
                 Ok(format!("Saved memory #{id}"))
             })
@@ -651,8 +716,12 @@ fn memory_search_tool(c: &Config, embed: Option<Arc<Embed>>) -> (ToolDef, DynToo
             let workspace = workspace.clone();
             let embed = embed.clone();
             Box::pin(async move {
-                let rows = memory::search_memory(&query, &workspace, embed.as_deref(), Some(10))
-                    .map_err(|e| e.to_string())?;
+                let rows = jail::blocking(move || {
+                    memory::search_memory(&query, &workspace, embed.as_deref(), Some(10))
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
                 let out = rows
                     .iter()
                     .map(|m| format!("#{} [{}] {}", m.id, m.kind, m.text))
@@ -742,7 +811,12 @@ async fn run_steps(
     // `model` object the same way).
     let _ = prepared.client.get_or_init(|| Arc::new(client.clone()));
     let mut tool_defs = tools::tool_defs();
+    if prepared.ask.is_some() {
+        tool_defs.extend(tools::question_tool_defs());
+    }
     tool_defs.extend(prepared.dynamic.iter().map(|(d, _)| d.clone()));
+    // An approved plan changes it for the calls that follow.
+    let mut mode = prepared.policy.mode;
     let mut messages = prepared.prior.clone();
     messages.push(Msg::User {
         content: prompt.to_string(),
@@ -803,7 +877,7 @@ async fn run_steps(
         seen_ids.extend(step_ids);
         messages.push(assistant_msg(&completion));
         for call in &completion.tool_calls {
-            let content = run_call(call, prepared, approval, &mut used).await;
+            let content = run_call(call, prepared, approval, &mut used, &mut mode).await;
             messages.push(Msg::Tool {
                 tool_call_id: call.id.clone(),
                 content,
@@ -838,6 +912,7 @@ async fn run_call(
     prepared: &Prepared,
     approval: &ApprovalCb,
     used: &mut HashSet<String>,
+    mode: &mut Mode,
 ) -> String {
     emit(
         prepared,
@@ -847,14 +922,14 @@ async fn run_call(
             input: call.arguments.clone(),
         },
     );
-    let (output, ok) = run_call_inner(call, prepared, approval, used).await;
+    let (output, outcome) = run_call_inner(call, prepared, approval, used, mode).await;
     emit(
         prepared,
         Event::ToolEnd {
             id: call.id.clone(),
             name: call.name.clone(),
             output: output.clone(),
-            ok,
+            outcome,
         },
     );
     output
@@ -871,27 +946,31 @@ async fn run_call_inner(
     prepared: &Prepared,
     approval: &ApprovalCb,
     used: &mut HashSet<String>,
-) -> (String, bool) {
+    mode: &mut Mode,
+) -> (String, ToolOutcome) {
+    use ToolOutcome::{Denied, Done, Failed};
     let input: Value = match serde_json::from_str(&call.arguments) {
         Ok(v) => v,
-        Err(e) => return (format!("Invalid tool arguments: {e}"), false),
+        Err(e) => return (format!("Invalid tool arguments: {e}"), Failed),
     };
     // Stop takes effect where the turn yields: give it a chance before every
     // call, so the rest of a batch doesn't run on after it.
     tokio::task::yield_now().await;
 
     // PreToolUse runs before approval: a blocked call is denied, never asked.
-    let pre = tool_hooks(
-        prepared,
+    let pre = off_thread_hooks(
+        &prepared.hooks,
+        &prepared.workspace,
         HookEvent::PreToolUse,
         json!({ "tool_name": call.name, "tool_input": input }),
     )
     .await;
     if let Some(reason) = pre.blocked {
-        return (reason, false);
+        return (reason, Denied);
     }
 
     let mut ctx = prepared.policy.clone();
+    ctx.mode = *mode;
     // #70: an MCP tool is a write unless its (trusted) server declared it
     // read-only — `isWrite` in lib/agent.ts prepareAgent.
     ctx.is_write = WRITE_TOOLS.contains(&call.name.as_str())
@@ -908,55 +987,121 @@ async fn run_call_inner(
     if ctx.headless && decision == Decision::Ask {
         decision = Decision::Denied("Scheduled run: no one to approve".to_string());
     }
-    let result = match decision {
+    let target = write_target(&call.name, &input);
+    match decision {
         // Denied calls never execute — and never reach PostToolUse, like the
         // AI SDK's rejected toolApproval.
-        Decision::Denied(reason) => return (reason, false),
-        Decision::Run => exec(call, prepared, &input).await,
+        Decision::Denied(reason) => return (reason, Denied),
+        Decision::Run => {}
         Decision::Ask => {
             if used.contains(&call.id) {
-                return ("This tool approval was already used.".to_string(), false);
+                return ("This tool approval was already used.".to_string(), Denied);
             }
+            let seen = target.as_deref().map(file_state);
             match approval(call.clone()).await {
-                Decision::Run => {
-                    used.insert(call.id.clone());
-                    exec(call, prepared, &input).await
-                }
-                Decision::Denied(reason) => return (reason, false),
+                Decision::Run => {}
+                Decision::Denied(reason) => return (reason, Denied),
                 // A callback answers yes or no; anything else is not an approval.
-                Decision::Ask => return ("Approval was not answered.".to_string(), false),
+                Decision::Ask => return ("Approval was not answered.".to_string(), Denied),
+            }
+            used.insert(call.id.clone());
+            // The answer was about the file as it was when asked.
+            if target.as_deref().map(file_state) != seen {
+                return (
+                    "The file changed on disk while this call waited for approval, so nothing was written. Read the file again, then retry.".to_string(),
+                    Failed,
+                );
             }
         }
-    };
+    }
+    // Only a listener needs the old content.
+    let watched = target.filter(|_| prepared.events.is_some());
+    let before = watched.as_deref().map(contents);
     // Tool errors land in the result without PostToolUse (the TS wrapper only
     // runs after a successful execute).
+    let result = match (&prepared.ask, call.name.as_str()) {
+        (Some(ask), "todo_write" | "ask_user" | "exit_plan_mode") => {
+            interact(ask, &call.name, &input, mode).await
+        }
+        _ => exec(call, prepared, &input).await,
+    };
     let out = match result {
         Ok(o) => o,
-        Err(e) => return (e, false),
+        Err(e) => return (e, Failed),
     };
 
     // PostToolUse: hook stdout is appended to the tool result.
-    let post = tool_hooks(
-        prepared,
+    let post = off_thread_hooks(
+        &prepared.hooks,
+        &prepared.workspace,
         HookEvent::PostToolUse,
         json!({ "tool_name": call.name, "tool_input": input, "tool_response": out }),
     )
     .await;
+    // Read after the hook, so a formatter's work is part of the change.
+    if let (Some(path), Some(before)) = (&watched, before) {
+        report_change(prepared, path, before);
+    }
     if post.context.is_empty() {
-        (out, true)
+        (out, Done)
     } else {
-        (format!("{out}\n[hook] {}", post.context), true)
+        (format!("{out}\n[hook] {}", post.context), Done)
     }
 }
 
-/// Hooks around a tool call, off the async thread: they can take 30 seconds,
-/// and Stop must not have to wait for them.
-async fn tool_hooks(prepared: &Prepared, event: HookEvent, payload: Value) -> HookResult {
-    if prepared.hooks.get(event).is_empty() {
+/// The file a `write_file`/`edit_file` call is about, inside the jail.
+fn write_target(name: &str, input: &Value) -> Option<PathBuf> {
+    if !matches!(name, "write_file" | "edit_file") {
+        return None;
+    }
+    jail(input.get("path")?.as_str()?).ok()
+}
+
+/// Everything an approval depends on; a missing file is a state too.
+fn file_state(path: &Path) -> Result<Vec<u8>, std::io::ErrorKind> {
+    std::fs::read(path).map_err(|e| e.kind())
+}
+
+/// A file's bytes for [`Event::FileChanged`]: `Some(None)` if there is no file,
+/// `None` if it is too big or can't be read.
+fn contents(path: &Path) -> Option<Option<Vec<u8>>> {
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Ok(m) if m.len() <= MAX_DIFF_BYTES as u64 => std::fs::read(path).ok().map(Some),
+        _ => None,
+    }
+}
+
+fn report_change(prepared: &Prepared, path: &Path, before: Option<Option<Vec<u8>>>) {
+    let (before, after, omitted) = match (before, contents(path)) {
+        (_, Some(None)) => return, // a hook removed it
+        (Some(before), Some(Some(after))) => (before, after, false),
+        _ => (None, Vec::new(), true),
+    };
+    emit(
+        prepared,
+        Event::FileChanged {
+            path: shown_path(path),
+            before,
+            after,
+            omitted,
+        },
+    );
+}
+
+/// Hooks off the async threads: they can take 30 seconds, and neither Stop
+/// nor other chats' turns should have to wait for them.
+async fn off_thread_hooks(
+    hooks: &hooks::Hooks,
+    ws: &str,
+    event: HookEvent,
+    payload: Value,
+) -> HookResult {
+    if hooks.get(event).is_empty() {
         return HookResult::default();
     }
-    let hooks = prepared.hooks.clone();
-    let ws = prepared.workspace.clone();
+    let hooks = hooks.clone();
+    let ws = ws.to_string();
     tokio::task::spawn_blocking(move || hooks::run_hooks(&hooks, event, &payload, Path::new(&ws)))
         .await
         .unwrap_or_else(|e| HookResult {
@@ -964,6 +1109,49 @@ async fn tool_hooks(prepared: &Prepared, event: HookEvent, payload: Value) -> Ho
             blocked: Some(format!("Hook failed: {e}")),
             ..HookResult::default()
         })
+}
+
+/// `todo_write`, `ask_user` and `exit_plan_mode`; on the web the last two are
+/// answered by the page (app/page.tsx).
+async fn interact(
+    ask: &AskCb,
+    name: &str,
+    input: &Value,
+    mode: &mut Mode,
+) -> Result<String, String> {
+    let text = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| format!("Invalid input: {key} must be a non-empty string"))
+    };
+    match name {
+        "ask_user" => {
+            let question = text("question")?;
+            let options: Vec<String> = input
+                .get("options")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .filter(|o: &Vec<String>| (2..=4).contains(&o.len()))
+                .ok_or("Invalid input: options must be 2 to 4 strings")?;
+            let answer = ask(Question::Choice { question, options }).await;
+            Ok(answer
+                .unwrap_or_else(|| "User dismissed the question without answering.".to_string()))
+        }
+        "exit_plan_mode" => {
+            let markdown = text("plan")?;
+            let answer = ask(Question::Plan { markdown })
+                .await
+                .unwrap_or_else(|| tools::PLAN_REJECTED.to_string());
+            if answer == tools::PLAN_APPROVED {
+                *mode = Mode::Auto;
+            }
+            Ok(answer)
+        }
+        _ => tools::todo_result(input),
+    }
 }
 
 async fn exec(call: &ToolCall, prepared: &Prepared, input: &Value) -> Result<String, String> {
@@ -980,6 +1168,7 @@ mod tests {
     use crate::test_support::{env_lock, spawn_mock, text_turn, tool_turn};
     use serde_json::json;
     use std::sync::Mutex;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     /// Scripted approvals: record every question, answer from the queue
@@ -1191,15 +1380,21 @@ mod tests {
         assert_eq!(msgs[2]["content"], "again");
 
         let log = log.lock().unwrap_or_else(|e| e.into_inner());
-        let names: Vec<(&str, bool)> = log
+        let names: Vec<(&str, Option<ToolOutcome>)> = log
             .iter()
             .filter_map(|e| match e {
-                Event::ToolStart { name, .. } => Some((name.as_str(), false)),
-                Event::ToolEnd { name, ok, .. } => Some((name.as_str(), *ok)),
-                Event::Usage { .. } => None,
+                Event::ToolStart { name, .. } => Some((name.as_str(), None)),
+                Event::ToolEnd { name, outcome, .. } => Some((name.as_str(), Some(*outcome))),
+                Event::Usage { .. } | Event::FileChanged { .. } => None,
             })
             .collect();
-        assert_eq!(names, vec![("write_file", false), ("write_file", true)]);
+        assert_eq!(
+            names,
+            vec![
+                ("write_file", None),
+                ("write_file", Some(ToolOutcome::Done))
+            ]
+        );
         assert!(
             log.iter().any(|e| matches!(
                 e,
@@ -1214,6 +1409,48 @@ mod tests {
 
     /// A denial yields the reason as the tool result, nothing executes, and
     /// the loop continues to the text answer.
+    #[tokio::test]
+    async fn outcomes_tell_denied_from_failed() {
+        let ws = workspace();
+        let script = Script::new(vec![Decision::Denied("no".to_string())]);
+        let mock = spawn_mock(Arc::new(|r: &crate::test_support::Record| {
+            let turn = if r.body.contains("\"role\":\"tool\"") {
+                text_turn("done")
+            } else {
+                tool_turn(&[
+                    ("c1", "write_file", json!({ "path": "a", "content": "x" })),
+                    ("c2", "read_file", json!({ "path": "missing" })),
+                ])
+            };
+            (200, "text/event-stream".into(), turn)
+        }));
+        let mut prepared = prepare(&config(&ws), "go", PrepareOpts::default())
+            .await
+            .expect("prepare");
+        let seen: Arc<Mutex<Vec<ToolOutcome>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        prepared.events = Some(Arc::new(move |e| {
+            if let Event::ToolEnd { outcome, .. } = e {
+                sink.lock().unwrap().push(outcome);
+            }
+        }));
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        run_turn(
+            &client,
+            &prepared,
+            "go",
+            Effort::Medium,
+            &script.cb(),
+            &mut |_| {},
+        )
+        .await
+        .expect("turn");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [ToolOutcome::Denied, ToolOutcome::Failed]
+        );
+    }
+
     #[tokio::test]
     async fn denied_write_skips_execution_and_continues() {
         let ws = workspace();
@@ -2307,6 +2544,56 @@ mod tests {
         assert!(!other.path().join("note.txt").exists());
     }
 
+    /// How late a 50 ms timer fires beside `work` on this one thread.
+    async fn timer_beside<T>(work: impl std::future::Future<Output = T>) -> (T, Duration) {
+        let started = std::time::Instant::now();
+        tokio::join!(work, async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            started.elapsed()
+        })
+    }
+
+    /// A shell command that takes about a second.
+    fn slow_command() -> &'static str {
+        if cfg!(windows) {
+            "ping -n 2 127.0.0.1 >NUL"
+        } else {
+            "sleep 1"
+        }
+    }
+
+    /// Other chats share the runtime: a slow hook must not hold its thread.
+    #[tokio::test]
+    async fn slow_prompt_hook_does_not_stall_the_runtime() {
+        let ws = workspace();
+        let mut c = config(&ws);
+        c.hooks.insert(
+            "UserPromptSubmit".into(),
+            vec![json!({"hooks":[{"type":"command","command":slow_command()}]})],
+        );
+        let (p, late) = timer_beside(prepare(&c, "x", PrepareOpts::default())).await;
+        p.expect("prepare");
+        assert!(late < Duration::from_millis(700), "stalled for {late:?}");
+    }
+
+    #[tokio::test]
+    async fn slow_skill_does_not_stall_the_runtime() {
+        let ws = workspace();
+        let dir = ws.path().join(".claude/skills/slow");
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = format!("---\ndescription: slow\n---\n!`{}`\ndone\n", slow_command());
+        std::fs::write(dir.join("SKILL.md"), body).unwrap();
+        let mut c = config(&ws);
+        c.trusted_workspaces = vec![c.workspace.clone()];
+        let p = prepare(&c, "x", PrepareOpts::default())
+            .await
+            .expect("prepare");
+        let skill = p.dynamic.iter().find(|(d, _)| d.name == "skill").unwrap();
+        let (out, late) = timer_beside((skill.1)(json!({"name":"slow"}))).await;
+        assert!(out.expect("skill").contains("done"));
+        assert!(late < Duration::from_millis(700), "stalled for {late:?}");
+    }
+
     #[tokio::test]
     async fn protected_check_uses_prepared_workspace() {
         let (own, other, asked) =
@@ -2436,5 +2723,407 @@ mod tests {
         drop(ws);
         let err = prepare(&cfg, "go", PrepareOpts::default()).await.err();
         assert!(err.unwrap_or_default().contains("no longer exists"));
+    }
+
+    /// The model makes `calls` one per step, then says "done".
+    fn calls_mock(calls: Vec<(&'static str, Value)>) -> crate::test_support::MockServer {
+        spawn_mock(Arc::new(move |r: &crate::test_support::Record| {
+            let body: Value = serde_json::from_str(&r.body).unwrap();
+            let done = body["messages"]
+                .as_array()
+                .map_or(0, |ms| ms.iter().filter(|m| m["role"] == "tool").count());
+            let turn = match calls.get(done) {
+                Some((name, args)) => tool_turn(&[(&format!("call_{done}"), name, args.clone())]),
+                None => text_turn("done"),
+            };
+            (200, "text/event-stream".into(), turn)
+        }))
+    }
+
+    struct Ran {
+        /// Tool results, in call order.
+        results: Vec<String>,
+        /// The `FileChanged` events.
+        changes: Vec<Event>,
+    }
+
+    /// One whole turn of `calls`.
+    async fn run_calls(
+        cfg: &Config,
+        opts: PrepareOpts,
+        script: &Arc<Script>,
+        calls: Vec<(&'static str, Value)>,
+    ) -> Ran {
+        let mock = calls_mock(calls);
+        let mut prepared = prepare(cfg, "go", opts).await.expect("prepare");
+        let changes: Arc<Mutex<Vec<Event>>> = Arc::default();
+        prepared.events = Some(Arc::new({
+            let changes = Arc::clone(&changes);
+            move |e| {
+                if matches!(e, Event::FileChanged { .. }) {
+                    changes.lock().unwrap().push(e);
+                }
+            }
+        }));
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        run_turn(
+            &client,
+            &prepared,
+            "go",
+            Effort::Medium,
+            &script.cb(),
+            &mut |_| {},
+        )
+        .await
+        .expect("turn");
+        let reqs = mock.requests.lock().unwrap();
+        let last: Value = serde_json::from_str(&reqs.last().unwrap().body).unwrap();
+        let results = last["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap().to_string())
+            .collect();
+        let changes = changes.lock().unwrap().clone();
+        Ran { results, changes }
+    }
+
+    fn changed(path: &str, before: Option<&str>, after: &str) -> Event {
+        Event::FileChanged {
+            path: path.into(),
+            before: before.map(|b| b.as_bytes().to_vec()),
+            after: after.as_bytes().to_vec(),
+            omitted: false,
+        }
+    }
+
+    /// Nobody approves one thing and gets another: a file that moved on while
+    /// the question was open is left alone, a missing file counting as a state.
+    #[tokio::test]
+    async fn changed_since_approval() {
+        let ws = workspace();
+        std::fs::write(ws.path().join("a.txt"), "old").unwrap();
+        std::fs::write(ws.path().join("b.txt"), "old").unwrap();
+        let root = ws.path().to_path_buf();
+        let script = Script::new(vec![Decision::Run; 3]).with_hook(Box::new(move |call| {
+            // Someone else edits, creates and deletes while the user reads.
+            match call.id.as_str() {
+                "call_0" => std::fs::write(root.join("a.txt"), "old, theirs").unwrap(),
+                "call_1" => std::fs::write(root.join("new.txt"), "theirs").unwrap(),
+                _ => std::fs::remove_file(root.join("b.txt")).unwrap(),
+            }
+        }));
+        let ran = run_calls(
+            &config(&ws),
+            PrepareOpts::default(),
+            &script,
+            vec![
+                (
+                    "edit_file",
+                    json!({ "path": "a.txt", "old_string": "old", "new_string": "mine" }),
+                ),
+                (
+                    "write_file",
+                    json!({ "path": "new.txt", "content": "mine" }),
+                ),
+                ("write_file", json!({ "path": "b.txt", "content": "mine" })),
+            ],
+        )
+        .await;
+
+        let read = |f: &str| std::fs::read_to_string(ws.path().join(f));
+        assert_eq!(read("a.txt").unwrap(), "old, theirs");
+        assert_eq!(read("new.txt").unwrap(), "theirs");
+        assert!(read("b.txt").is_err(), "a deleted file was written back");
+        assert_eq!(ran.results.len(), 3);
+        for r in &ran.results {
+            assert!(
+                r.contains("nothing was written. Read the file again"),
+                "{r}"
+            );
+        }
+        assert!(ran.changes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn denied_write_reports_no_change() {
+        let ws = workspace();
+        let ran = run_calls(
+            &config(&ws),
+            PrepareOpts::default(),
+            &Script::new(vec![Decision::Denied("no".into())]),
+            vec![
+                ("write_file", json!({ "path": "a.txt", "content": "x" })),
+                // Allowed, but fails: there is nothing to edit.
+                (
+                    "edit_file",
+                    json!({ "path": "a.txt", "old_string": "x", "new_string": "y" }),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(ran.results[0], "no");
+        assert!(ran.changes.is_empty(), "{:?}", ran.changes);
+    }
+
+    #[tokio::test]
+    async fn successful_writes_report_before_and_after() {
+        let ws = workspace();
+        let big = "x".repeat(crate::diff::MAX_DIFF_BYTES + 1);
+        std::fs::write(ws.path().join("big.txt"), &big).unwrap();
+        let cfg = Config {
+            mode: crate::config::Mode::Auto,
+            ..config(&ws)
+        };
+        let ran = run_calls(
+            &cfg,
+            PrepareOpts::default(),
+            &Script::new(vec![]),
+            vec![
+                (
+                    "write_file",
+                    json!({ "path": "./d/a.txt", "content": "one" }),
+                ),
+                (
+                    "edit_file",
+                    json!({ "path": "d/a.txt", "old_string": "one", "new_string": "two" }),
+                ),
+                (
+                    "write_file",
+                    json!({ "path": "big.txt", "content": "small" }),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(
+            ran.changes,
+            vec![
+                changed("d/a.txt", None, "one"),
+                changed("d/a.txt", Some("one"), "two"),
+                Event::FileChanged {
+                    path: "big.txt".into(),
+                    before: None,
+                    after: Vec::new(),
+                    omitted: true,
+                },
+            ]
+        );
+    }
+
+    /// Answers every question with `answer` and records it.
+    fn answering(answer: Option<&'static str>) -> (PrepareOpts, Arc<Mutex<Vec<Question>>>) {
+        let asked: Arc<Mutex<Vec<Question>>> = Arc::default();
+        let log = Arc::clone(&asked);
+        let ask: AskCb = Arc::new(move |q| {
+            log.lock().unwrap().push(q);
+            Box::pin(async move { answer.map(str::to_string) })
+        });
+        let opts = PrepareOpts {
+            ask: Some(ask),
+            ..PrepareOpts::default()
+        };
+        (opts, asked)
+    }
+
+    fn question() -> (&'static str, Value) {
+        (
+            "ask_user",
+            json!({ "question": "Which one?", "options": ["a", "b"] }),
+        )
+    }
+
+    fn write(path: &str) -> (&'static str, Value) {
+        ("write_file", json!({ "path": path, "content": "x" }))
+    }
+
+    fn plan_config(ws: &TempDir) -> Config {
+        Config {
+            mode: crate::config::Mode::Plan,
+            ..config(ws)
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_user_returns_the_answer() {
+        let ws = workspace();
+        let (opts, asked) = answering(Some("b, but smaller"));
+        let script = Script::new(vec![]);
+        let ran = run_calls(&config(&ws), opts, &script, vec![question()]).await;
+        assert_eq!(ran.results, ["b, but smaller"]);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [Question::Choice {
+                question: "Which one?".into(),
+                options: vec!["a".into(), "b".into()],
+            }]
+        );
+        assert!(script.asked.lock().unwrap().is_empty(), "asked to approve");
+    }
+
+    #[tokio::test]
+    async fn dismissed_question_continues() {
+        let ws = workspace();
+        let (opts, _) = answering(None);
+        let ran = run_calls(
+            &config(&ws),
+            opts,
+            &Script::new(vec![]),
+            vec![question(), ("read_file", json!({ "path": "gone" }))],
+        )
+        .await;
+        assert_eq!(ran.results.len(), 2, "the turn went on");
+        assert_eq!(
+            ran.results[0],
+            "User dismissed the question without answering."
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_offers_no_question_tools() {
+        let ws = workspace();
+        let (opts, asked) = answering(Some("a"));
+        for opts in [
+            PrepareOpts::default(),
+            PrepareOpts {
+                headless: true,
+                ..opts
+            },
+        ] {
+            let mock = calls_mock(vec![question()]);
+            let prepared = prepare(&plan_config(&ws), "go", opts)
+                .await
+                .expect("prepare");
+            let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+            run_turn(
+                &client,
+                &prepared,
+                "go",
+                Effort::Medium,
+                &Script::new(vec![]).cb(),
+                &mut |_| {},
+            )
+            .await
+            .expect("turn");
+            let reqs = mock.requests.lock().unwrap();
+            for name in ["todo_write", "ask_user", "exit_plan_mode"] {
+                assert!(!reqs[0].body.contains(name), "{name} offered");
+            }
+            assert!(reqs[1].body.contains("Unknown tool: ask_user"));
+        }
+        assert!(asked.lock().unwrap().is_empty());
+
+        let (opts, _) = answering(Some("a"));
+        let mock = calls_mock(vec![]);
+        let prepared = prepare(&plan_config(&ws), "go", opts)
+            .await
+            .expect("prepare");
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        run_turn(
+            &client,
+            &prepared,
+            "go",
+            Effort::Medium,
+            &Script::new(vec![]).cb(),
+            &mut |_| {},
+        )
+        .await
+        .expect("turn");
+        let body: Value = serde_json::from_str(&mock.requests.lock().unwrap()[0].body).unwrap();
+        let names: Vec<&str> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        for name in ["todo_write", "ask_user", "exit_plan_mode"] {
+            assert!(names.contains(&name), "{name} missing from {names:?}");
+        }
+        assert!(prepared.system.contains("call exit_plan_mode"));
+    }
+
+    #[tokio::test]
+    async fn approved_plan_allows_writes_in_the_same_turn() {
+        let ws = workspace();
+        let (opts, asked) = answering(Some(crate::tools::PLAN_APPROVED));
+        let cfg = Config {
+            deny_rules: Some(vec!["Write(secret.txt)".into()]),
+            ..plan_config(&ws)
+        };
+        let script = Script::new(vec![]);
+        let ran = run_calls(
+            &cfg,
+            opts,
+            &script,
+            vec![
+                write("early.txt"),
+                ("exit_plan_mode", json!({ "plan": "# Do it" })),
+                write("done.txt"),
+                write("secret.txt"),
+                write(".git/config"),
+            ],
+        )
+        .await;
+        assert_eq!(ran.results[0], "Plan mode is read-only");
+        assert_eq!(ran.results[1], crate::tools::PLAN_APPROVED);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [Question::Plan {
+                markdown: "# Do it".into()
+            }]
+        );
+        assert!(ws.path().join("done.txt").exists());
+        assert!(!ws.path().join("early.txt").exists());
+        // Deny rules still win, and protected writes still ask.
+        assert!(ran.results[3].starts_with("Denied by permission rule"));
+        assert!(!ws.path().join("secret.txt").exists());
+        assert_eq!(*script.asked.lock().unwrap(), ["call_4"]);
+        assert!(!ws.path().join(".git").exists());
+    }
+
+    #[tokio::test]
+    async fn rejected_plan_stays_read_only() {
+        for answer in [Some(crate::tools::PLAN_REJECTED), None] {
+            let ws = workspace();
+            let (opts, _) = answering(answer);
+            let ran = run_calls(
+                &plan_config(&ws),
+                opts,
+                &Script::new(vec![]),
+                vec![("exit_plan_mode", json!({ "plan": "p" })), write("a.txt")],
+            )
+            .await;
+            assert_eq!(
+                ran.results,
+                [crate::tools::PLAN_REJECTED, "Plan mode is read-only"]
+            );
+            assert!(!ws.path().join("a.txt").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn todo_counts() {
+        let ws = workspace();
+        let (opts, _) = answering(None);
+        let item = |content: &str, status: &str| json!({ "content": content, "status": status });
+        let ran = run_calls(
+            &plan_config(&ws),
+            opts,
+            &Script::new(vec![]),
+            vec![
+                (
+                    "todo_write",
+                    json!({ "todos": [
+                        item("a", "completed"),
+                        item("b", "in_progress"),
+                        item("c", "pending"),
+                    ] }),
+                ),
+                ("todo_write", json!({ "todos": "all of them" })),
+            ],
+        )
+        .await;
+        assert_eq!(ran.results[0], "Task list updated (1/3 done).");
+        assert!(ran.results[1].contains("todos"), "{}", ran.results[1]);
     }
 }

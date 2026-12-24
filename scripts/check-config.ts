@@ -86,8 +86,24 @@ async function main() {
     await loadConfig();
     assert.strictEqual(damaged(), n, 'restored once, not per load');
   }
+  // Task 34: a restore is reported once, through GET /api/config, and names the damaged copy.
+  const { takeRestoreNotice } = await import('../lib/config');
+  takeRestoreNotice(); // drain what the loop above restored
+  fs.writeFileSync(file, '{"keys":');
+  assert.deepStrictEqual((await loadConfig()).keys.groq, ['gsk_test']);
+  const shown = await (await GET()).json();
+  assert(shown.restored?.startsWith('config.damaged-'), JSON.stringify(shown.restored));
+  assert(fs.existsSync(path.join(dir, shown.restored)), 'the damaged copy is kept');
+  assert.strictEqual((await (await GET()).json()).restored, null, 'reported once');
   fs.writeFileSync(file, '\uFEFF' + fs.readFileSync(file, 'utf8')); // saved by Notepad
   assert.deepStrictEqual((await loadConfig()).keys.groq, ['gsk_test']);
+  // The desktop app up to 0.4.2 saved a custom provider's address as `baseUrl`.
+  const good = fs.readFileSync(file, 'utf8').replace('\uFEFF', '');
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(good), custom: [{ id: 'mine', name: 'mine', baseUrl: 'http://x/v1', keyName: 'K', example: 'mine/x' }] }));
+  assert.deepStrictEqual((await loadConfig()).custom, [{ id: 'mine', name: 'mine', baseURL: 'http://x/v1', keyName: 'K', example: 'mine/x' }]);
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(good), custom: [{ id: 'mine', baseURL: 'http://x/v1', baseUrl: 'http://old' }] }));
+  assert.deepStrictEqual((await loadConfig()).custom, [{ id: 'mine', baseURL: 'http://x/v1' }]);
+  fs.writeFileSync(file, good);
   // No backup either: an error, and the file stays as it is.
   fs.rmSync(file + '.bak');
   fs.writeFileSync(file, '{"keys":');

@@ -1,5 +1,5 @@
 import { unsafeWorkspace } from '@/lib/tools';
-import { loadConfig, saveConfig, mask, ConfigPatch, PROTECTED, isAdmin, PROVIDERS, SEARCH_PROVIDERS, type Config } from '@/lib/config';
+import { loadConfig, saveConfig, takeRestoreNotice, mask, ConfigPatch, PROTECTED, isAdmin, PROVIDERS, SEARCH_PROVIDERS, type Config } from '@/lib/config';
 import type { McpServer } from '@/lib/mcp';
 import { readFile } from 'fs/promises';
 import * as path from 'path';
@@ -44,7 +44,8 @@ export async function GET(req?: Request) {
     for (const k of Object.keys(cfg.mcpServers ?? {})) delete found[k];
     return Response.json(found);
   }
-  try { return Response.json(masked(await loadConfig())); } catch (e) { return Response.json({ error: (e as Error).message }, { status: 500 }); }
+  // `restored`: the damaged copy's name, once, when the last good save was put back (Settings shows it).
+  try { const c = await loadConfig(); return Response.json({ ...masked(c), restored: takeRestoreNotice() }); } catch (e) { return Response.json({ error: (e as Error).message }, { status: 500 }); }
 }
 
 export async function PUT(req: Request) {

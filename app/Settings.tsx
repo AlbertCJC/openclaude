@@ -89,6 +89,10 @@ function ModelTab({ cfg, onSave, groups }: { cfg: Cfg; onSave: Props['onSave']; 
           }} />
       </label>
       <span className="muted">Max input tokens for this model: {win ? win.toLocaleString() : 'unknown'}. Blank resets to the provider&apos;s reported size (or the built-in default); a number overrides it for this model. Run /compact when the context fills.</span>
+      {/* Earlier versions saved an override whenever a model ran out of room, so show the ones for models not in use too. */}
+      {Object.entries(cfg.contextWindows ?? {}).filter(([m]) => m !== model).map(([m, n]) => (
+        <span key={m} className="muted">Override for {m}: {n.toLocaleString()} <button onClick={() => onSave({ contextWindows: Object.fromEntries(Object.entries(cfg.contextWindows ?? {}).filter(([k]) => k !== m)) })}>Clear</button></span>
+      ))}
       <label className="field">Reasoning effort
         <select value={cfg.effort} onChange={e => onSave({ effort: e.target.value as Cfg['effort'] })}>
           {Object.entries(EFFORTS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}

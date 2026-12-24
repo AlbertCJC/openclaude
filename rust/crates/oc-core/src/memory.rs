@@ -237,6 +237,11 @@ pub fn search_memory(
     k: Option<usize>,
 ) -> Result<Vec<Memory>, MemoryError> {
     let k = k.unwrap_or(6);
+    // Before the store is locked: this can be a slow request.
+    let qv = embed
+        .filter(|_| !query.trim().is_empty())
+        .map(|f| f(query))
+        .filter(|v| !v.is_empty());
     with_db(|conn| {
         let mut rrf: BTreeMap<i64, f64> = BTreeMap::new();
 
@@ -252,10 +257,6 @@ pub fn search_memory(
             rrf_add(&mut rrf, ids);
         }
 
-        let qv = embed
-            .filter(|_| !query.trim().is_empty())
-            .map(|f| f(query))
-            .filter(|v| !v.is_empty());
         if let Some(qv) = qv {
             // ponytail: brute-force cosine over every stored vector; fine to
             // ~50k memories, use sqlite-vec beyond that.
@@ -637,6 +638,34 @@ mod tests {
     /// `scripts/check-memory.ts` runs as one script; the store is a
     /// process-global connection, so the port is one test under the env lock.
     /// The embedder is a stub (`fn(&str) -> Vec<f32>`), so it runs offline.
+    /// Chats run side by side: one waiting on an embedding server must not
+    /// hold the store against the others.
+    #[test]
+    fn slow_embedding_does_not_hold_the_store() {
+        let _guard = env_lock();
+        let dir = TempDir::new().expect("tempdir");
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        close();
+        add_memory("runs on port 3000", "fact", "W", None, None, None).expect("add");
+
+        let (inside, entered) = std::sync::mpsc::channel();
+        let search = std::thread::spawn(move || {
+            let slow = move |_: &str| {
+                inside.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                vec![1.0]
+            };
+            search_memory("port", "W", Some(&slow), None).expect("search")
+        });
+        entered.recv().unwrap();
+        let started = std::time::Instant::now();
+        list_memories("W", 10).expect("list");
+        let waited = started.elapsed();
+        assert_eq!(search.join().unwrap().len(), 1);
+        assert!(waited.as_millis() < 500, "waited {waited:?}");
+        close();
+    }
+
     #[test]
     fn memory_parity_port_of_check_memory() {
         let _guard = env_lock();

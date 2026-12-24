@@ -6,16 +6,13 @@
 use crate::app::{App, Bg, View};
 use crate::engine::Cmd;
 use crate::forms;
+use crate::theme::{self, pal};
 use eframe::egui::{self, Align, Layout, RichText};
 use oc_core::config::{self, Config, Effort, Mode, Provider, SearchProvider};
 use oc_core::mcp::McpStatus;
 use oc_core::plugins;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-
-const WARN: egui::Color32 = egui::Color32::from_rgb(196, 140, 30);
-const ERR: egui::Color32 = egui::Color32::from_rgb(196, 70, 70);
-const OK: egui::Color32 = egui::Color32::from_rgb(90, 160, 90);
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum SetTab {
@@ -39,8 +36,7 @@ impl SetTab {
     ];
 }
 
-/// The add/edit form for one MCP server. `env`/`headers` are prefilled with
-/// `forms::mask` values: secrets are never echoed back verbatim.
+/// The add/edit form for one MCP server.
 #[derive(Clone, Default)]
 pub struct McpForm {
     pub name: String,
@@ -48,9 +44,9 @@ pub struct McpForm {
     pub stdio: bool,
     pub command: String,
     pub args: String,
-    pub env: String,
+    pub env: Vec<forms::Pair>,
     pub url: String,
-    pub headers: String,
+    pub headers: Vec<forms::Pair>,
     pub disabled: bool,
 }
 
@@ -218,8 +214,9 @@ impl App {
         match saved {
             Ok(c) => {
                 self.cfg = c;
-                if self.msgs.is_empty() {
-                    self.chat_workspace = self.cfg.workspace.clone();
+                if self.cur().msgs.is_empty() {
+                    self.cur_mut().workspace = self.cfg.workspace.clone();
+                    self.cur_mut().folder_problem = self.missing_folder();
                 }
                 self.st.err = None;
                 if patch.contains_key("keys") {
@@ -307,55 +304,66 @@ impl App {
     // ------------------------------------------------------------ panel
 
     pub fn settings_panel(&mut self, ui: &mut egui::Ui) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
+        egui::Panel::left("settings_tabs")
+            .resizable(false)
+            .exact_size(200.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(pal(ui).bg)
+                    .inner_margin(egui::Margin::symmetric(12, 14)),
+            )
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                self.sidebar_button(ui);
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.heading("Settings");
+                });
+                ui.add_space(10.0);
                 for (label, tab) in SetTab::ALL {
-                    if ui.selectable_label(self.st.tab == tab, label).clicked() {
+                    if theme::nav_row(ui, None, label, self.st.tab == tab).clicked() {
                         self.open_settings(tab);
                     }
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
-                        self.view = View::Chat;
-                    }
+            });
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if theme::icon_button(ui, theme::Icon::Close, "Back to chat (Esc)").clicked() {
+                    self.view = View::Chat;
+                }
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("set_scroll", self.st.tab as u8))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            theme::column(ui, 700.0, |ui| {
+                                ui.add_space(10.0);
+                                if let Some(e) = self.st.err.clone() {
+                                    self.set_banner(ui, &e, pal(ui).err);
+                                }
+                                if let Some(m) = self.st.msg.clone() {
+                                    self.set_banner(ui, &m, pal(ui).ok);
+                                }
+                                match self.st.tab {
+                                    SetTab::Providers => self.tab_providers(ui),
+                                    SetTab::Model => self.tab_model(ui),
+                                    SetTab::Permissions => self.tab_permissions(ui),
+                                    SetTab::Mcp => self.tab_mcp(ui),
+                                    SetTab::Plugins => self.tab_plugins(ui),
+                                    SetTab::General => self.tab_general(ui),
+                                }
+                                ui.add_space(30.0);
+                            });
+                        });
                 });
             });
-            ui.separator();
-            if let Some(e) = self.st.err.clone() {
-                self.set_banner(ui, &e, ERR);
-            }
-            if let Some(m) = self.st.msg.clone() {
-                self.set_banner(ui, &m, OK);
-            }
-            egui::ScrollArea::vertical()
-                .id_salt("set_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| match self.st.tab {
-                    SetTab::Providers => self.tab_providers(ui),
-                    SetTab::Model => self.tab_model(ui),
-                    SetTab::Permissions => self.tab_permissions(ui),
-                    SetTab::Mcp => self.tab_mcp(ui),
-                    SetTab::Plugins => self.tab_plugins(ui),
-                    SetTab::General => self.tab_general(ui),
-                });
         });
     }
 
     fn set_banner(&mut self, ui: &mut egui::Ui, text: &str, color: egui::Color32) {
-        let mut clear = false;
-        egui::Frame::NONE
-            .fill(color.gamma_multiply(0.15))
-            .inner_margin(6.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(text).wrap());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("\u{d7}").clicked() {
-                            clear = true;
-                        }
-                    });
-                });
-            });
+        let clear = theme::banner(ui, text, color);
+        ui.add_space(8.0);
         if clear {
             if self.st.err.as_deref() == Some(text) {
                 self.st.err = None;
@@ -396,7 +404,7 @@ impl App {
         }
 
         ui.separator();
-        ui.strong("Custom provider");
+        theme::section(ui, "Custom provider");
         ui.add_space(2.0);
         let mut add = false;
         ui.horizontal(|ui| {
@@ -637,23 +645,10 @@ impl App {
         }
 
         ui.add_space(6.0);
-        ui.strong("Context window (tokens)");
+        theme::section(ui, "Context window (tokens)");
         let model = self.cfg.model.clone();
-        let (value, source) = if self
-            .cfg
-            .context_windows
-            .as_ref()
-            .is_some_and(|m| m.contains_key(&model))
-        {
-            (
-                self.cfg.context_windows.as_ref().unwrap()[&model],
-                "per-model override",
-            )
-        } else if let Some(g) = self.cfg.context_window {
-            (g, "global default")
-        } else {
-            (config::resolve_window(None, &model), "built-in default")
-        };
+        let (value, source) =
+            forms::window_source(&self.cfg, &model, config::reported_window(&model));
         ui.label(
             RichText::new(format!("Max input tokens for {model}: {value} ({source}).")).weak(),
         );
@@ -701,6 +696,39 @@ impl App {
             }
         }
 
+        // Earlier versions saved an override whenever a model ran out of room,
+        // so list them all: one for a model not in use is otherwise invisible.
+        let others: Vec<(String, u64)> = self
+            .cfg
+            .context_windows
+            .iter()
+            .flatten()
+            .filter(|(m, _)| **m != model)
+            .map(|(m, n)| (m.clone(), *n))
+            .collect();
+        let mut drop_win = None;
+        if !others.is_empty() {
+            ui.label("Overrides for other models");
+        }
+        for (m, n) in &others {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{m}: {n}")).weak());
+                if ui.button("Clear").clicked() {
+                    drop_win = Some(m.clone());
+                }
+            });
+        }
+        if let Some(m) = drop_win {
+            let mut map = self.cfg.context_windows.clone().unwrap_or_default();
+            map.shift_remove(&m);
+            let mut patch = serde_json::Map::new();
+            patch.insert(
+                "contextWindows".into(),
+                serde_json::to_value(&map).unwrap_or_default(),
+            );
+            self.save_patch(patch);
+        }
+
         ui.add_space(4.0);
         let mut set_glob = false;
         let mut clear_glob = false;
@@ -741,7 +769,7 @@ impl App {
         }
 
         ui.add_space(6.0);
-        ui.strong("Embedding model");
+        theme::section(ui, "Embedding model");
         ui.label(
             RichText::new(
                 "\"<provider-id>/<model-id>\" enables vector memory search; blank turns it off.",
@@ -778,7 +806,7 @@ impl App {
         }
 
         ui.add_space(6.0);
-        ui.strong("Reasoning effort");
+        theme::section(ui, "Reasoning effort");
         let mut effort = self.cfg.effort;
         let mut changed = false;
         egui::ComboBox::from_id_salt("set_effort")
@@ -821,7 +849,7 @@ impl App {
     fn tab_permissions(&mut self, ui: &mut egui::Ui) {
         ui.heading("Permissions");
 
-        ui.strong("Default approval mode");
+        theme::section(ui, "Default approval mode");
         ui.label(
             RichText::new(
                 "Manual asks for every write, Auto runs most tools without asking, Plan only \
@@ -956,7 +984,7 @@ impl App {
         ui.label(
             RichText::new(
                 "Toggle to enable/disable a server; Reconnect to retry an errored one. Secret \
-                 values are masked and never echoed back verbatim.",
+                 values stay hidden until you press Show.",
             )
             .weak(),
         );
@@ -987,7 +1015,7 @@ impl App {
             });
         }
         if import {
-            let found = forms::import_claude_mcp(&self.chat_workspace);
+            let found = forms::import_claude_mcp(&self.cur().workspace);
             if found.is_empty() {
                 self.st.err = Some("Nothing to import.".into());
             } else {
@@ -1031,6 +1059,7 @@ impl App {
     fn mcp_form_ui(&mut self, ui: &mut egui::Ui, form: &mut McpForm, close: &mut bool) {
         egui::Frame::NONE
             .fill(ui.visuals().faint_bg_color)
+            .corner_radius(10)
             .inner_margin(8.0)
             .show(ui, |ui| {
                 ui.strong(if form.edit {
@@ -1078,13 +1107,7 @@ impl App {
                             .desired_width(f32::INFINITY)
                             .hint_text("[\"-y\", \"@modelcontextprotocol/server-everything\"]"),
                     );
-                    ui.label("Env (JSON object)");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut form.env)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("{\"API_KEY\": \"…\"}"),
-                    );
+                    pair_rows(ui, "Environment variables", &mut form.env, "API_KEY");
                 } else {
                     ui.horizontal(|ui| {
                         ui.label("URL");
@@ -1094,13 +1117,7 @@ impl App {
                                 .hint_text("https://example.com/mcp"),
                         );
                     });
-                    ui.label("Headers (JSON object)");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut form.headers)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("{\"Authorization\": \"…\"}"),
-                    );
+                    pair_rows(ui, "Headers", &mut form.headers, "Authorization");
                 }
                 ui.checkbox(&mut form.disabled, "Start disabled");
                 ui.add_space(4.0);
@@ -1145,71 +1162,24 @@ impl App {
             .and_then(|v| v.get("trusted"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let mut server = if form.stdio {
+        let server = if form.stdio {
             let args = match parse(&form.args, "args")? {
                 Value::Null => json!([]),
                 Value::Array(a) => Value::Array(a),
                 _ => return Err("Args must be a JSON array.".into()),
             };
-            let env = match parse(&form.env, "env")? {
-                Value::Null => json!({}),
-                Value::Object(o) => {
-                    for (k, v) in &o {
-                        if !v.is_string() {
-                            return Err(format!("Env value for {k} must be a string."));
-                        }
-                    }
-                    Value::Object(o)
-                }
-                _ => return Err("Env must be a JSON object.".into()),
-            };
+            let env = forms::pairs_object(&form.env, "Environment variables")?;
             json!({
                 "command": form.command, "args": args, "env": env,
                 "disabled": form.disabled, "trusted": trusted
             })
         } else {
-            let headers = match parse(&form.headers, "headers")? {
-                Value::Null => json!({}),
-                Value::Object(o) => {
-                    for (k, v) in &o {
-                        if !v.is_string() {
-                            return Err(format!("Header value for {k} must be a string."));
-                        }
-                    }
-                    Value::Object(o)
-                }
-                _ => return Err("Headers must be a JSON object.".into()),
-            };
+            let headers = forms::pairs_object(&form.headers, "Headers")?;
             json!({
                 "url": form.url, "headers": headers,
                 "disabled": form.disabled, "trusted": trusted
             })
         };
-        if form.edit {
-            if let Some(old) = self.cfg.mcp_servers.get(&name).cloned() {
-                // Prefilled secrets came back masked: restore the stored ones.
-                if let (Some(old_env), Some(new_env)) = (
-                    old.get("env").and_then(Value::as_object),
-                    server.get("env").and_then(Value::as_object),
-                ) {
-                    let restored = forms::unmask_vals(new_env, Some(old_env));
-                    server
-                        .as_object_mut()
-                        .expect("server object")
-                        .insert("env".into(), Value::Object(restored));
-                }
-                if let (Some(old_h), Some(new_h)) = (
-                    old.get("headers").and_then(Value::as_object),
-                    server.get("headers").and_then(Value::as_object),
-                ) {
-                    let restored = forms::unmask_vals(new_h, Some(old_h));
-                    server
-                        .as_object_mut()
-                        .expect("server object")
-                        .insert("headers".into(), Value::Object(restored));
-                }
-            }
-        }
         let mut servers = self.cfg.mcp_servers.clone();
         servers.insert(name.clone(), server);
         let mut patch = serde_json::Map::new();
@@ -1240,6 +1210,7 @@ impl App {
 
         egui::Frame::NONE
             .fill(ui.visuals().faint_bg_color)
+            .corner_radius(10)
             .inner_margin(6.0)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -1251,11 +1222,13 @@ impl App {
                                 "connected ({} tools)",
                                 status.as_ref().map_or(0, |s| s.tools.len())
                             ),
-                            OK,
+                            pal(ui).ok,
                         ),
-                        Some(oc_core::mcp::McpState::Error) => ("error".to_string(), ERR),
-                        Some(oc_core::mcp::McpState::Disabled) => ("disabled".to_string(), WARN),
-                        None => ("\u{2014}".to_string(), egui::Color32::GRAY),
+                        Some(oc_core::mcp::McpState::Error) => ("error".to_string(), pal(ui).err),
+                        Some(oc_core::mcp::McpState::Disabled) => {
+                            ("disabled".to_string(), pal(ui).warn)
+                        }
+                        None => ("\u{2014}".to_string(), pal(ui).muted),
                     };
                     ui.colored_label(color, text);
                     if let Some(e) = status.as_ref().and_then(|s| s.error.clone()) {
@@ -1371,10 +1344,10 @@ impl App {
             .weak(),
         );
         if let Some(e) = self.st.plugin_err.clone() {
-            ui.colored_label(ERR, e);
+            ui.colored_label(pal(ui).err, e);
         }
         ui.add_space(4.0);
-        ui.strong("Installed");
+        theme::section(ui, "Installed");
         let data = self.st.plugins.clone();
         let Some(data) = data else {
             ui.horizontal(|ui| {
@@ -1395,7 +1368,7 @@ impl App {
         }
 
         ui.add_space(8.0);
-        ui.strong("Marketplaces");
+        theme::section(ui, "Marketplaces");
         ui.add(
             egui::TextEdit::singleline(&mut self.st.plugin_q)
                 .hint_text("Search plugins")
@@ -1436,6 +1409,7 @@ impl App {
         let mut expand = false;
         egui::Frame::NONE
             .fill(ui.visuals().faint_bg_color)
+            .corner_radius(10)
             .inner_margin(6.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1479,7 +1453,7 @@ impl App {
                 });
                 match &p.error {
                     Some(e) => {
-                        ui.colored_label(ERR, e);
+                        ui.colored_label(pal(ui).err, e);
                     }
                     None => {
                         ui.label(
@@ -1621,7 +1595,7 @@ impl App {
             }
         });
         if let Some(e) = &m.error {
-            ui.colored_label(ERR, e);
+            ui.colored_label(pal(ui).err, e);
         }
         if refresh {
             let source = m.source.clone();
@@ -1707,7 +1681,7 @@ impl App {
     fn tab_general(&mut self, ui: &mut egui::Ui) {
         ui.heading("General");
 
-        ui.strong("Workspace");
+        theme::section(ui, "Workspace");
         ui.horizontal(|ui| {
             ui.monospace(self.cfg.workspace.clone());
             if ui.button("Choose folder\u{2026}").clicked() {
@@ -1730,7 +1704,7 @@ impl App {
         );
 
         ui.add_space(8.0);
-        ui.strong("Long-term memory");
+        theme::section(ui, "Long-term memory");
         let mut mem = self.cfg.memory.unwrap_or(true);
         if ui
             .checkbox(&mut mem, "Save and recall memories across chats")
@@ -1748,7 +1722,7 @@ impl App {
         );
 
         ui.add_space(8.0);
-        ui.strong("Web search");
+        theme::section(ui, "Web search");
         let mut search = self.cfg.search;
         let mut changed = false;
         egui::ComboBox::from_id_salt("set_search")
@@ -1779,7 +1753,7 @@ impl App {
         );
 
         ui.add_space(8.0);
-        ui.strong("Startup");
+        theme::section(ui, "Startup");
         let mut autostart = crate::shell::autostart::enabled();
         if ui
             .checkbox(&mut autostart, "Start OpenClaude when I sign in")
@@ -1790,6 +1764,33 @@ impl App {
         ui.label(
             RichText::new("Adds OpenClaude to Windows startup; the window opens at sign-in.")
                 .weak(),
+        );
+
+        ui.add_space(8.0);
+        theme::section(ui, "Appearance");
+        let now = self.cfg.theme.clone().unwrap_or_else(|| "system".into());
+        ui.horizontal(|ui| {
+            for (label, value) in [("System", "system"), ("Light", "light"), ("Dark", "dark")] {
+                if ui.selectable_label(now == value, label).clicked() {
+                    self.update_cfg(|c| c.theme = Some(value.into()));
+                    theme::set_choice(ui.ctx(), Some(value));
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        theme::section(ui, "Updates");
+        let mut check = self.cfg.check_updates != Some(false);
+        if ui.checkbox(&mut check, "Check for updates").changed() {
+            self.update_cfg(|c| c.check_updates = Some(check));
+        }
+        ui.label(
+            RichText::new(concat!(
+                "This is version ",
+                env!("OC_VERSION"),
+                ". Asks GitHub once a day and shows a link; nothing is downloaded by itself.",
+            ))
+            .weak(),
         );
 
         ui.add_space(8.0);
@@ -1874,32 +1875,56 @@ fn str_list_ui(
     action
 }
 
-/// The edit form for an existing server, secrets masked (TS masks `env` and
-/// `headers` in the config response).
+/// Name and value rows; values are dots until their Show is pressed.
+fn pair_rows(ui: &mut egui::Ui, title: &str, rows: &mut Vec<forms::Pair>, example: &str) {
+    ui.label(title);
+    let mut remove = None;
+    for (i, row) in rows.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut row.name)
+                    .hint_text(example)
+                    .desired_width(150.0),
+            )
+            .on_hover_text("Name");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::icon_button(ui, theme::Icon::Close, "Remove").clicked() {
+                    remove = Some(i);
+                }
+                let toggle = if row.show { "Hide" } else { "Show" };
+                if ui.button(toggle).clicked() {
+                    row.show = !row.show;
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut row.value)
+                        .password(!row.show)
+                        .hint_text("value")
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        });
+    }
+    if let Some(i) = remove {
+        rows.remove(i);
+    }
+    if ui.button("Add row").clicked() {
+        rows.push(forms::Pair::default());
+    }
+    ui.add_space(4.0);
+}
+
 fn prefill_form(name: &str, raw: &Value) -> McpForm {
     let text = |f: &str| raw.get(f).and_then(Value::as_str).unwrap_or("").to_string();
-    let json_of = |f: &str, mask_secrets: bool| -> String {
-        match raw.get(f).and_then(Value::as_object) {
-            None => String::new(),
-            Some(m) => {
-                let v = if mask_secrets {
-                    Value::Object(forms::mask_vals(m))
-                } else {
-                    Value::Object(m.clone())
-                };
-                serde_json::to_string_pretty(&v).unwrap_or_default()
-            }
-        }
-    };
+    let rows = |f: &str| forms::pairs(raw.get(f).and_then(Value::as_object));
     McpForm {
         name: name.to_string(),
         edit: true,
         stdio: raw.get("command").is_some(),
         command: text("command"),
         args: raw.get("args").map(|v| v.to_string()).unwrap_or_default(),
-        env: json_of("env", true),
+        env: rows("env"),
         url: text("url"),
-        headers: json_of("headers", true),
+        headers: rows("headers"),
         disabled: raw
             .get("disabled")
             .and_then(Value::as_bool)

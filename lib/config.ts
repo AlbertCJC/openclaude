@@ -47,7 +47,7 @@ export type Config = {
   plugins: Record<string, Installed>;  // "name@marketplace" -> install dir; enabled = trusted to run its hooks/MCP
   marketplaces: Record<string, { source: string }>; // owner/repo, https git URL or local folder
   contextWindow?: number;              // tokens; default for models not in contextWindows
-  contextWindows?: Record<string, number>; // per model; halved automatically when a model rejects a prompt as too long
+  contextWindows?: Record<string, number>; // per model, set by the user in Settings
   embeddingModel?: string;             // "<provider-id>/<model-id>"; enables vector memory search
   memory?: boolean;                    // long-term memory recall/extraction (default on)
 };
@@ -169,6 +169,8 @@ function parseConfig(text: string): Partial<Config> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('not a JSON object');
   const keys = raw.keys ?? {};
   if (typeof keys !== 'object' || Array.isArray(keys) || !Object.values(keys).every(ks => Array.isArray(ks) && ks.every(k => typeof k === 'string'))) throw new Error('keys are not lists of text');
+  // The desktop app up to 0.4.2 wrote `baseUrl` here.
+  if (Array.isArray(raw.custom)) raw.custom = raw.custom.map(({ baseUrl, ...p }: Partial<Provider> & { baseUrl?: string }) => (baseUrl === undefined ? p : { ...p, baseURL: p.baseURL ?? baseUrl }));
   return raw;
 }
 /** Write so that a crash or a full disk leaves either the old content or the new, never half of it. */
@@ -185,6 +187,15 @@ export async function writeAtomic(file: string, text: string) {
     }
   }
 }
+// The damaged copy's file name after a restore, until GET /api/config has reported it once.
+let restoredFrom: string | null = null;
+/** Returns the damaged copy's name once after a restore, then null. */
+export function takeRestoreNotice() {
+  const name = restoredFrom;
+  restoredFrom = null;
+  return name;
+}
+
 /** The settings on disk. A missing file yields {}; a damaged one is put aside and replaced by the last good save, or is an error without one: saving defaults over it would drop the user's keys. */
 async function readConfig(): Promise<Partial<Config>> {
   let text: string;
@@ -195,7 +206,11 @@ async function readConfig(): Promise<Partial<Config>> {
   try { return parseConfig(text); } catch (e) {
     let good: string, raw: Partial<Config>;
     try { good = await fs.readFile(BACKUP, 'utf8'); raw = parseConfig(good); } catch { throw new Error(`The settings file can't be read: ${(e as Error).message} (${FILE})`); }
-    await fs.writeFile(path.join(DATA, `config.damaged-${Date.now()}.json`), text, { mode: 0o600 });
+    // `wx`: never over an earlier copy, even one from the same millisecond.
+    for (let at = Date.now(); ; at++) {
+      const name = `config.damaged-${at}.json`;
+      try { await fs.writeFile(path.join(DATA, name), text, { mode: 0o600, flag: 'wx' }); restoredFrom = name; break; } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
+    }
     await writeAtomic(FILE, good);
     return raw;
   }
@@ -252,5 +267,31 @@ const knownWindow = (model: string) => {
 export const resolveWindow = (reported: number | undefined, model: string) => reported ?? knownWindow(model) ?? FALLBACK_WINDOW;
 /** Tokens a model accepts: per-model override, then the global default, then what's built in. */
 export const windowFor = (c: Config, model = c.model, reported?: number) => c.contextWindows?.[model] ?? c.contextWindow ?? resolveWindow(reported, model);
+
+// Sizes the providers reported, {"<provider>/<model>": tokens}, shared with the desktop app. Chats never list models, so they read them from here.
+const WINDOWS = path.join(DATA, 'model-windows.json');
+let reportedWindows: Record<string, number> | undefined;
+const readWindows = (): Record<string, number> => {
+  try { const w = JSON.parse(readFileSync(WINDOWS, 'utf8')); return w && typeof w === 'object' && !Array.isArray(w) ? w : {}; } catch { return {}; }
+};
+/** Remember what a model list reported, next to the sizes already known. Implausibly small ones are placeholders, not sizes. */
+let windowSaves: Promise<void> = Promise.resolve(); // one at a time, so none is lost
+export const saveReportedWindows = (found: Record<string, number>) => {
+  const saved = windowSaves.then(() => writeWindows(found));
+  windowSaves = saved.catch(() => {});
+  return saved;
+};
+async function writeWindows(found: Record<string, number>) {
+  const old = readWindows();
+  reportedWindows = { ...old, ...Object.fromEntries(Object.entries(found).filter(([, n]) => Number.isInteger(n) && n >= 1000)) };
+  if (JSON.stringify(old) === JSON.stringify(reportedWindows)) return;
+  await fs.mkdir(DATA, { recursive: true });
+  await writeAtomic(WINDOWS, JSON.stringify(reportedWindows, null, 2));
+}
+/** windowFor with the saved report for this model: what chats are sized by. */
+export const effectiveWindow = (c: Config, model = c.model) => {
+  const n = (reportedWindows ??= readWindows())[model];
+  return windowFor(c, model, Number.isInteger(n) ? n : undefined);
+};
 
 export const mask = (k: string) => (k.length > 8 ? `${k.slice(0, 4)}…${k.slice(-4)}` : '••••');

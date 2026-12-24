@@ -3,9 +3,10 @@
 //! map (brave/tavily fetch + DuckDuckGo HTML parse).
 //!
 //! Known gaps vs lib/tools.ts (see docs/rust-desktop-plan.md):
-//! `notebook_edit`, `diagnostics`, `create_artifact`, `todo_write`, `ask_user`
-//! and `exit_plan_mode` are not ported yet; `WRITE_TOOLS` still names them so
-//! the policy table stays exact. `skill`, `schedule_*` (P2), `task`,
+//! `notebook_edit`, `diagnostics` and `create_artifact` are not ported yet;
+//! `WRITE_TOOLS` still names `notebook_edit` so the policy table stays exact.
+//! `todo_write`, `ask_user` and `exit_plan_mode` are defined here and run by
+//! agent.rs, which holds the way to the user. `skill`, `schedule_*` (P2), `task`,
 //! `memory_*` and `mcp__*` (P3b) live in agent.rs as a dynamic layer over
 //! this registry, not here.
 //! Divergence: walk() sorts each directory's entries (readdir order is
@@ -132,7 +133,17 @@ fn list_files(dir: &str, filter: Option<&str>) -> Result<String, String> {
     }
 }
 
-fn read_file(path: &str) -> Result<String, String> {
+/// A count of at least 1. Models send it as text or `5.0`, and fill in null, 0
+/// or "" for one they mean to leave out.
+fn int(input: &Value, key: &str) -> Option<usize> {
+    let v = input.get(key)?;
+    let n: f64 = v.as_f64().or_else(|| v.as_str()?.trim().parse().ok())?;
+    (n >= 1.0).then_some(n as usize)
+}
+
+/// A whole file when it fits, else as many whole lines as do, ending with how
+/// to read on. `offset` is the 1-based first line.
+fn read_file(path: &str, offset: Option<usize>, limit: Option<usize>) -> Result<String, String> {
     let f = jail::jail(path).map_err(|e| e.to_string())?;
     let bytes = std::fs::read(&f).map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&bytes);
@@ -141,7 +152,55 @@ fn read_file(path: &str) -> Result<String, String> {
     } else {
         text.into_owned()
     };
-    Ok(clip(&out, CLIP))
+    Ok(section(&out, offset.unwrap_or(1).max(1), limit))
+}
+
+fn section(text: &str, first: usize, limit: Option<usize>) -> String {
+    if first == 1 && limit.is_none() && text.chars().count() <= CLIP {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text
+        .strip_suffix('\n')
+        .unwrap_or(text)
+        .split('\n')
+        .collect();
+    let total = lines.len();
+    if first > total {
+        return format!("File has {total} lines.");
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    let mut last = first - 1; // the last line included, 1-based
+    for line in lines[first - 1..]
+        .iter()
+        .take(limit.unwrap_or(total).max(1))
+    {
+        let n = line.chars().count();
+        if used + n > CLIP && last >= first {
+            break;
+        }
+        if last >= first {
+            out.push('\n');
+        }
+        last += 1;
+        if n > CLIP {
+            // Only possible for the first line taken: it can't be split further.
+            out.extend(line.chars().take(CLIP));
+            out.push_str(&format!(
+                "\n…[line {last} is {n} chars; only the first {CLIP} are shown]"
+            ));
+            break;
+        }
+        out.push_str(line);
+        used += n + 1;
+    }
+    if last < total {
+        out.push_str(&format!(
+            "\n…[lines {first}-{last} of {total}; call read_file with offset={} to continue]",
+            last + 1
+        ));
+    }
+    out
 }
 
 fn grep(pattern: &str, dir: &str) -> Result<String, String> {
@@ -178,7 +237,12 @@ fn grep(pattern: &str, dir: &str) -> Result<String, String> {
     }
 }
 
+/// One writer at a time: chats sharing a folder run side by side, and an edit
+/// reads the file before it rewrites it.
+static WRITE: Mutex<()> = Mutex::new(());
+
 fn write_file(path: &str, content: &str) -> Result<String, String> {
+    let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let f = jail::jail(path).map_err(|e| e.to_string())?;
     if let Some(parent) = f.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -189,10 +253,8 @@ fn write_file(path: &str, content: &str) -> Result<String, String> {
 
 /// Exact-string replace: `old_string` must occur exactly once (the TS
 /// `text.split(old_string).length - 1` count, empty needle included).
-fn edit_file(path: &str, old: &str, new: &str) -> Result<String, String> {
-    let f = jail::jail(path).map_err(|e| e.to_string())?;
-    let bytes = std::fs::read(&f).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+pub(crate) fn edited(bytes: &[u8], old: &str, new: &str) -> Result<String, String> {
+    let text = String::from_utf8_lossy(bytes);
     let n = if old.is_empty() {
         text.chars().count()
     } else {
@@ -201,11 +263,113 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String, String> {
     if n != 1 {
         return Err(format!("old_string found {n} times; must be exactly 1"));
     }
-    std::fs::write(&f, text.replacen(old, new, 1)).map_err(|e| e.to_string())?;
+    Ok(text.replacen(old, new, 1))
+}
+
+fn edit_file(path: &str, old: &str, new: &str) -> Result<String, String> {
+    let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let f = jail::jail(path).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&f).map_err(|e| e.to_string())?;
+    std::fs::write(&f, edited(&bytes, old, new)?).map_err(|e| e.to_string())?;
     Ok(format!("Edited {path}"))
 }
 
+// ---- questions, tasks and plans ------------------------------------------
+
+/// `exit_plan_mode`'s two answers (app/page.tsx).
+pub const PLAN_APPROVED: &str = "User approved the plan. Mode is now Auto-edit: implement it.";
+pub const PLAN_REJECTED: &str = "User wants to keep planning. Ask what to change.";
+
+/// The tools that need someone at the screen: offered beside `tool_defs` only
+/// when the turn can ask (descriptions and schemas from lib/tools.ts).
+pub fn question_tool_defs() -> Vec<crate::provider::ToolDef> {
+    use serde_json::json;
+    let def = |name: &'static str, description: &'static str, props: Value, key: &str| {
+        crate::provider::ToolDef {
+            name: name.into(),
+            description: description.into(),
+            parameters: json!({
+                "type": "object",
+                "properties": props,
+                "required": [key],
+                "additionalProperties": false
+            }),
+        }
+    };
+    vec![
+        def(
+            "todo_write",
+            "Write the full task list for multi-step work (replaces the previous list). Keep exactly one item in_progress.",
+            json!({ "todos": { "type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string" },
+                    "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] }
+                },
+                "required": ["content", "status"],
+                "additionalProperties": false
+            } } }),
+            "todos",
+        ),
+        crate::provider::ToolDef {
+            name: "ask_user".into(),
+            description: "Ask the user a multiple-choice question when blocked on their decision. The user may also type a custom answer.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string" },
+                    "options": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 4 }
+                },
+                "required": ["question", "options"],
+                "additionalProperties": false
+            }),
+        },
+        def(
+            "exit_plan_mode",
+            "In plan mode, present the finished plan (markdown) for approval. If approved, mode switches to Auto-edit and you may implement.",
+            json!({ "plan": { "type": "string" } }),
+            "plan",
+        ),
+    ]
+}
+
+/// `todo_write` keeps nothing: the UI shows the list from the call's input.
+pub fn todo_result(input: &Value) -> Result<String, String> {
+    const STATUSES: [&str; 3] = ["pending", "in_progress", "completed"];
+    let todos = input
+        .get("todos")
+        .and_then(Value::as_array)
+        .filter(|list| {
+            list.iter().all(|t| {
+                t.get("content").is_some_and(Value::is_string)
+                    && t.get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| STATUSES.contains(&s))
+            })
+        })
+        .ok_or("Invalid input: todos must be a list of {content, status}")?;
+    let done = todos.iter().filter(|t| t["status"] == "completed").count();
+    Ok(format!("Task list updated ({done}/{} done).", todos.len()))
+}
+
 // ---- bash -----------------------------------------------------------------
+
+/// How long the output pipes may stay open after the shell has ended.
+const PIPE_GRACE: Duration = Duration::from_millis(500);
+
+/// Wait up to `PIPE_GRACE` for the readers to reach the end of their pipes.
+fn drained(readers: &[std::thread::JoinHandle<()>], cancel: &AtomicBool) -> bool {
+    let end = Instant::now() + PIPE_GRACE;
+    loop {
+        if readers.iter().all(|r| r.is_finished()) {
+            return true;
+        }
+        if Instant::now() >= end || cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 
 /// Run a command to completion (or `timeout_ms`): stdout and stderr captured
 /// separately (Node `exec` buffers each), stdout first at composition time.
@@ -215,9 +379,7 @@ fn run_shell(
     timeout_ms: u64,
     cancel: &AtomicBool,
 ) -> Result<(String, String, String), String> {
-    let mut child = jobs::shell_command(command, cwd)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    let (mut child, tree) = jobs::spawn_tree(command, cwd).map_err(|e| e.to_string())?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let out_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
@@ -237,7 +399,7 @@ fn run_shell(
         match child.try_wait() {
             Ok(Some(st)) => break (Some(st.code().unwrap_or(-1)), false),
             Ok(None) if Instant::now() >= deadline || cancel.load(Ordering::Relaxed) => {
-                jobs::kill_tree(&mut child);
+                tree.kill(&mut child);
                 let _ = child.wait();
                 break (None, true);
             }
@@ -245,20 +407,31 @@ fn run_shell(
             Err(_) => break (None, false),
         }
     };
-    for r in readers {
-        let _ = r.join();
+    // A process the command left behind can hold the pipes open for good, so
+    // the readers are never joined. Only Stop and the timeout end it: it may be
+    // an app the command was asked to open.
+    let done = drained(&readers, cancel);
+    let left_running = !done && !timed_out && !cancel.load(Ordering::Relaxed);
+    if done || left_running {
+        tree.release();
+    } else {
+        tree.kill(&mut child);
+        drained(&readers, cancel);
     }
     let out = out_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let err = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     // TS suffix: `[exit N]` for a non-zero code, `[exit error]` when the
     // process was killed (timeout) or died without a code.
-    let suffix = if timed_out || exit.is_none() {
+    let mut suffix = if timed_out || exit.is_none() {
         "\n[exit error]".to_string()
     } else if let Some(0) = exit {
         String::new()
     } else {
         format!("\n[exit {}]", exit.unwrap_or_default())
     };
+    if left_running {
+        suffix.push_str("\n[it left a process running; its later output is not shown. Use run_in_background to follow one]");
+    }
     Ok((out, err, suffix))
 }
 
@@ -411,7 +584,11 @@ pub async fn request_pinned(
 pub async fn fetch_public(url: &str, headers: &[(&str, &str)]) -> Result<String, FetchError> {
     let mut url = url.to_string();
     for _ in 0..6 {
-        let (u, addrs) = jail::resolve_public(&url)?;
+        // A DNS lookup blocks.
+        let target = url.clone();
+        let (u, addrs) = jail::blocking(move || jail::resolve_public(&target))
+            .await
+            .map_err(|e| FetchError::Http(e.to_string()))??;
         let res = request_pinned(&u, &addrs, headers).await?;
         if res.status().is_redirection() {
             if let Some(loc) = res.headers().get(reqwest::header::LOCATION) {
@@ -694,8 +871,15 @@ pub fn tool_defs() -> Vec<crate::provider::ToolDef> {
         },
         crate::provider::ToolDef {
             name: "read_file".into(),
-            description: "Read a text file from the workspace.".into(),
-            parameters: obj(json!({ "path": { "type": "string" } }), &["path"]),
+            description: "Read a text file from the workspace. Large files are returned in sections; use offset and limit to read more.".into(),
+            parameters: obj(
+                json!({
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer", "description": "First line to read, starting at 1" },
+                    "limit": { "type": "integer", "description": "Number of lines to read" }
+                }),
+                &["path"],
+            ),
         },
         crate::provider::ToolDef {
             name: "grep".into(),
@@ -768,30 +952,30 @@ pub fn tool_defs() -> Vec<crate::provider::ToolDef> {
     ]
 }
 
+fn file_tool(name: &str, input: &Value) -> Result<String, String> {
+    let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
+    let dir = || input.get("dir").and_then(Value::as_str).unwrap_or(".");
+    match name {
+        "list_files" => list_files(dir(), input.get("filter").and_then(Value::as_str)),
+        "read_file" => read_file(s("path"), int(input, "offset"), int(input, "limit")),
+        "grep" => grep(s("pattern"), dir()),
+        "write_file" => write_file(s("path"), s("content")),
+        "edit_file" => edit_file(s("path"), s("old_string"), s("new_string")),
+        other => Err(format!("Unknown tool: {other}")),
+    }
+}
+
 /// Execute one tool call. Errors are returned as the tool result text (the
 /// model sees them, like the AI SDK's error results).
 pub async fn execute(name: &str, input: &Value) -> Result<String, String> {
     let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
     match name {
-        "list_files" => {
-            let dir = if input.get("dir").and_then(Value::as_str).is_some() {
-                s("dir")
-            } else {
-                "."
-            };
-            list_files(dir, input.get("filter").and_then(Value::as_str))
+        "list_files" | "read_file" | "grep" | "write_file" | "edit_file" => {
+            let (name, input) = (name.to_string(), input.clone());
+            jail::blocking(move || file_tool(&name, &input))
+                .await
+                .map_err(|e| e.to_string())?
         }
-        "read_file" => read_file(s("path")),
-        "grep" => {
-            let dir = if input.get("dir").and_then(Value::as_str).is_some() {
-                s("dir")
-            } else {
-                "."
-            };
-            grep(s("pattern"), dir)
-        }
-        "write_file" => write_file(s("path"), s("content")),
-        "edit_file" => edit_file(s("path"), s("old_string"), s("new_string")),
         "bash" => {
             let bg = input
                 .get("run_in_background")
@@ -836,6 +1020,29 @@ mod tests {
         dir
     }
 
+    /// Two chats can work in one folder: an edit must not be lost to another
+    /// that read the file at the same time.
+    #[test]
+    fn concurrent_edits_lose_nothing() {
+        let dir = setup();
+        let ws = dir.path().to_string_lossy().into_owned();
+        let marks: String = (0..160).map(|i| format!("<{i}>\n")).collect();
+        std::fs::write(dir.path().join("a.txt"), marks + &"x\n".repeat(20_000)).unwrap();
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let ws = &ws;
+                s.spawn(move || {
+                    jail::set_workspace(ws);
+                    for i in (t..160).step_by(8) {
+                        edit_file("a.txt", &format!("<{i}>"), "done").unwrap();
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(dir.path().join("a.txt")).unwrap();
+        assert_eq!(text.matches("done").count(), 160);
+    }
+
     #[test]
     fn edit_file_requires_a_unique_match() {
         let dir = setup();
@@ -878,11 +1085,11 @@ mod tests {
             write_file("sub/deep/x.txt", hello).unwrap(),
             format!("Wrote {} chars to sub/deep/x.txt", hello.chars().count())
         );
-        assert_eq!(read_file("sub/deep/x.txt").unwrap(), hello);
+        assert_eq!(read_file("sub/deep/x.txt", None, None).unwrap(), hello);
 
         // Overwrite + create parents.
         write_file("sub/deep/x.txt", "new").unwrap();
-        assert_eq!(read_file("sub/deep/x.txt").unwrap(), "new");
+        assert_eq!(read_file("sub/deep/x.txt", None, None).unwrap(), "new");
 
         // clip: 20000 chars, then the TS truncation note.
         let big = "a".repeat(CLIP + 50);
@@ -892,8 +1099,8 @@ mod tests {
             format!("{}\n…[truncated 50 chars]", "a".repeat(CLIP))
         );
         assert_eq!(clip("short", CLIP), "short");
-        assert!(read_file("missing.txt").is_err());
-        assert!(read_file("../escape.txt")
+        assert!(read_file("missing.txt", None, None).is_err());
+        assert!(read_file("../escape.txt", None, None)
             .unwrap_err()
             .contains("outside workspace"));
     }
@@ -1054,6 +1261,58 @@ mod tests {
             &AtomicBool::new(false)
         )
         .is_ok());
+    }
+
+    fn timed(command: &str, timeout_ms: u64) -> (String, Duration) {
+        let start = Instant::now();
+        let never = AtomicBool::new(false);
+        let (out, err, suffix) =
+            run_shell(command, &jail::workspace(), timeout_ms, &never).unwrap();
+        (format!("{out}{err}{suffix}"), start.elapsed())
+    }
+
+    /// A child left holding the output pipe must not hang the tool (#138).
+    #[test]
+    fn a_leftover_child_does_not_hang_the_command() {
+        let _dir = setup();
+        #[cfg(windows)]
+        let command = "start /b ping -n 60 127.0.0.1 & echo done";
+        #[cfg(not(windows))]
+        let command = "sleep 60 & echo done";
+        let (out, took) = timed(command, 30_000);
+        assert!(out.contains("done"), "{out}");
+        assert!(out.contains("run_in_background"), "{out}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    /// The timeout ends the whole tree, so its pipes close.
+    #[test]
+    fn a_timeout_ends_grandchildren() {
+        let _dir = setup();
+        #[cfg(windows)]
+        let command = "start /b ping -n 60 127.0.0.1 & ping -n 60 127.0.0.1 >nul";
+        #[cfg(not(windows))]
+        let command = "sleep 60 & sleep 60";
+        let (out, took) = timed(command, 300);
+        assert!(out.ends_with("[exit error]"), "{out}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    /// It may be an app the command opened, whether or not it kept the pipes.
+    #[cfg(unix)]
+    #[test]
+    fn a_detached_child_outlives_the_command() {
+        let dir = setup();
+        for (i, to) in [">/dev/null 2>&1", ""].into_iter().enumerate() {
+            timed(&format!("(sleep 1; echo x > late{i}) {to} &"), 10_000);
+            let late = jail::workspace().join(format!("late{i}"));
+            let end = Instant::now() + Duration::from_secs(10);
+            while !late.exists() {
+                assert!(Instant::now() < end, "the child was ended");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        drop(dir);
     }
 
     /// fetchPublic #8: private/loopback targets are refused before any dial.
@@ -1263,5 +1522,74 @@ mod tests {
             .is_err());
         tokio::time::sleep(Duration::from_secs(4)).await;
         assert!(!dir.path().join("marker.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn read_file_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        jail::set_workspace(&dir.path().to_string_lossy());
+        let read = |input: Value| async move { execute("read_file", &input).await.unwrap() };
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+
+        write("small.txt", "a\nb\nc\nd\ne\n");
+        assert_eq!(
+            read(serde_json::json!({"path": "small.txt"})).await,
+            "a\nb\nc\nd\ne\n"
+        );
+        assert_eq!(
+            read(serde_json::json!({"path": "small.txt", "offset": 3, "limit": 2})).await,
+            "c\nd\n…[lines 3-4 of 5; call read_file with offset=5 to continue]"
+        );
+        assert_eq!(
+            read(serde_json::json!({"path": "small.txt", "offset": "5"})).await,
+            "e"
+        );
+        assert_eq!(
+            read(serde_json::json!({"path": "small.txt", "offset": 9})).await,
+            "File has 5 lines."
+        );
+
+        // Models fill optional arguments with all sorts.
+        for whole in [
+            serde_json::json!({"path": "small.txt", "offset": null, "limit": null}),
+            serde_json::json!({"path": "small.txt", "offset": 0, "limit": 0}),
+            serde_json::json!({"path": "small.txt", "offset": -1, "limit": ""}),
+        ] {
+            assert_eq!(read(whole).await, "a\nb\nc\nd\ne\n");
+        }
+        assert_eq!(
+            read(serde_json::json!({"path": "small.txt", "offset": 5.0})).await,
+            "e"
+        );
+
+        // Following the offsets reaches every line once.
+        let lines: Vec<String> = (1..=3000).map(|n| format!("line {n} é")).collect();
+        write("big.txt", &lines.join("\n"));
+        let (mut got, mut offset, mut calls) = (Vec::new(), 1, 0);
+        loop {
+            calls += 1;
+            assert!(calls < 20, "never ends");
+            let out = read(serde_json::json!({"path": "big.txt", "offset": offset})).await;
+            assert!(out.chars().count() < 20_200);
+            let (body, next) = match out.split_once("\n…[lines ") {
+                Some((b, note)) => {
+                    let n = note.split("offset=").nth(1).unwrap();
+                    (b.to_string(), n.split(' ').next().unwrap().parse().unwrap())
+                }
+                None => (out, 0),
+            };
+            got.extend(body.split('\n').map(String::from));
+            if next == 0 {
+                break;
+            }
+            offset = next;
+        }
+        assert_eq!(got, lines);
+
+        // One huge line is cut and said so, and the rest stays reachable.
+        write("min.js", &format!("{}\nend", "x".repeat(50_000)));
+        let out = read(serde_json::json!({"path": "min.js"})).await;
+        assert!(out.contains("[line 1 is 50000 chars; only the first 20000 are shown]"));
+        assert!(out.ends_with("offset=2 to continue]"));
     }
 }

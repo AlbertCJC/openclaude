@@ -43,6 +43,22 @@ async function main() {
   const skipped = await loadChat((await listChats()).find(c => c!.id.startsWith('gone-'))!.id);
   assert(JSON.stringify(skipped.messages).includes('Scheduled run skipped: folder not found: '));
 
+  // Task 35: one claim per schedule and minute, whichever runner asks first; the same file names as Rust.
+  const { claimRun } = await import('../lib/schedule');
+  const claims = path.join(dir, 'schedule-claims');
+  const at = 30_000_000 * 60_000 + 5_000; // minute 30000000
+  assert.strictEqual(await claimRun('sched-beef0001', at), true);
+  assert.strictEqual(await claimRun('sched-beef0001', at + 1_000), false, 'the second runner skips');
+  assert.strictEqual(await claimRun('sched-beef0001', at + 60_000), true, 'the next minute is a new run');
+  assert(fs.existsSync(path.join(claims, 'sched-beef0001-30000000')));
+  assert.strictEqual(await claimRun('a b/c', at), true); // ids are sanitized into file names
+  assert(fs.existsSync(path.join(claims, 'a_b_c-30000000')));
+  // A claim from over a day ago is deleted.
+  const old = path.join(claims, `sched-beef0001-${30_000_000 - 1441}`);
+  fs.writeFileSync(old, '');
+  assert.strictEqual(await claimRun('sched-beef0002', at), true);
+  assert(!fs.existsSync(old), 'a stale claim expires');
+
   server.close();
   for (const d of [dir, own, open]) fs.rmSync(d, { recursive: true, force: true });
   console.log('schedule ok');

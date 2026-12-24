@@ -4,6 +4,7 @@
 //! (e.g. a pin toggle) never wipes fields it omits.
 
 use crate::config::data_dir;
+use indexmap::IndexMap;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,6 +36,9 @@ pub struct Chat {
     pub summary_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overhead: Option<i64>,
+    /// Smaller windows learned from overflows in this chat, by model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_caps: Option<IndexMap<String, u64>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -79,6 +83,37 @@ pub fn list_chats() -> Vec<Chat> {
             out.push(c);
         }
     }
+    out.sort_by_key(|c| std::cmp::Reverse(c.updated.unwrap_or(0)));
+    out
+}
+
+/// What a list of chats shows. Reading one skips over the messages instead of
+/// loading them.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct ChatSummary {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub updated: Option<i64>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default, deserialize_with = "null_is_false")]
+    pub pinned: bool,
+}
+
+fn null_is_false<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
+}
+
+pub fn list_summaries() -> Vec<ChatSummary> {
+    let mut out: Vec<ChatSummary> = std::fs::read_dir(chats_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+        .collect();
     out.sort_by_key(|c| std::cmp::Reverse(c.updated.unwrap_or(0)));
     out
 }
@@ -136,6 +171,7 @@ pub fn save_chat(patch: &Chat) -> Result<(), String> {
         summary_up_to,
         summary_at,
         overhead,
+        window_caps,
     );
     let text = serde_json::to_string(&c).map_err(|e| e.to_string())?;
     crate::config::write_atomic(&f, text.as_bytes()).map_err(|e| e.to_string())
@@ -191,6 +227,7 @@ mod tests {
             summary_up_to: Some("a26".into()),
             summary_at: Some(999),
             overhead: Some(42),
+            window_caps: Some(IndexMap::from([("p/m".to_string(), 4000)])),
         };
         save_chat(&chat).expect("save");
         let f = dir.path().join("chats").join("persist1.json");
@@ -341,5 +378,36 @@ mod tests {
             assert_eq!(c.title.as_deref(), Some("new"));
             assert_eq!(c.messages.map(|m| m.len()), Some(1));
         }
+    }
+
+    /// The sidebar's list: same chats and order, without their messages.
+    #[test]
+    fn summaries_match_list_chats() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        for (id, updated) in [("a", 1), ("b", 3), ("c", 2)] {
+            save_chat(&Chat {
+                id: id.into(),
+                title: Some(id.to_uppercase()),
+                updated: Some(updated),
+                workspace: Some("/w".into()),
+                pinned: Some(id == "a"),
+                messages: Some(vec![serde_json::json!({"id": "m", "parts": []})]),
+                ..Chat::default()
+            })
+            .unwrap();
+        }
+        std::fs::write(chats_dir().join("bad.json"), "{nope").unwrap();
+        let full: Vec<String> = list_chats().into_iter().map(|c| c.id).collect();
+        let light = list_summaries();
+        assert_eq!(
+            light.iter().map(|c| &c.id).collect::<Vec<_>>(),
+            ["b", "c", "a"]
+        );
+        assert_eq!(full, ["b", "c", "a"]);
+        assert_eq!(light[2].title.as_deref(), Some("A"));
+        assert_eq!(light[2].workspace.as_deref(), Some("/w"));
+        assert!(light[2].pinned && !light[0].pinned);
     }
 }

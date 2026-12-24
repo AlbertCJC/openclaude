@@ -9,9 +9,10 @@
 //! `memory::StoreSink` — which this module only calls through the trait.
 
 use crate::commands::COMPACT_PROMPT;
-use crate::config::{window_for, Config};
+use crate::config::{effective_window, Config};
 use crate::history::{save_chat, Chat};
 use crate::hooks::{load_hooks, run_hooks, HookEvent};
+use crate::jail;
 use crate::provider::Msg;
 use regex::Regex;
 use serde_json::Value;
@@ -421,7 +422,7 @@ fn measure(
     Measured { view, parts, used }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -434,7 +435,7 @@ fn now_ms() -> i64 {
 /// compaction.
 pub async fn fit_context(o: FitOpts<'_>, sum: &Summarizer, sink: &mut dyn MemorySink) -> Fit {
     let chat = o.chat_id.and_then(|id| crate::history::load_chat(id).ok());
-    let window = window_for(o.cfg, &o.cfg.model, None);
+    let window = chat_window(o.cfg, chat.as_ref());
     let overhead = chat
         .as_ref()
         .and_then(|c| c.overhead)
@@ -467,12 +468,14 @@ pub async fn fit_context(o: FitOpts<'_>, sum: &Summarizer, sink: &mut dyn Memory
         // a hook failure never blocks compaction (sync equivalent of the TS
         // `.catch(() => ({context: ''}))`).
         let hooks = load_hooks(o.cfg);
-        let hook_ctx = run_hooks(
-            &hooks,
-            HookEvent::PreCompact,
-            &serde_json::json!({ "trigger": if o.force { "manual" } else { "auto" } }),
-            Path::new(&o.cfg.workspace),
-        )
+        let hook_ctx = jail::block_here(|| {
+            run_hooks(
+                &hooks,
+                HookEvent::PreCompact,
+                &serde_json::json!({ "trigger": if o.force { "manual" } else { "auto" } }),
+                Path::new(&o.cfg.workspace),
+            )
+        })
         .context;
         for keep in if o.force {
             vec![1]
@@ -511,7 +514,10 @@ pub async fn fit_context(o: FitOpts<'_>, sum: &Summarizer, sink: &mut dyn Memory
                         });
                     }
                     if o.cfg.memory != Some(false) && !facts.is_empty() {
-                        sink.reconcile(&facts, o.cfg.workspace.as_str(), o.chat_id);
+                        // Embedding and the vote are blocking model calls.
+                        jail::block_here(|| {
+                            sink.reconcile(&facts, o.cfg.workspace.as_str(), o.chat_id)
+                        });
                     }
                 }
                 // A failed summary sends the turn uncompacted; if that
@@ -616,18 +622,28 @@ pub fn is_overflow(msg: &str) -> bool {
     .is_match(msg)
 }
 
-/// The model rejected the prompt as too long: remember a smaller window for
-/// it so the next estimate compacts earlier (halving, floor 2000).
-pub fn shrink_window(c: &Config) -> Result<(), String> {
-    let half = (window_for(c, &c.model, None) / 2).max(2000);
-    crate::config::update(|fresh| {
-        fresh
-            .context_windows
-            .get_or_insert_default()
-            .insert(c.model.clone(), half);
-    })
-    .map(drop)
-    .map_err(|e| e.to_string())
+/// The window to fit this chat into: the model's, or less if this chat has
+/// overflowed it before.
+pub fn chat_window(c: &Config, chat: Option<&Chat>) -> u64 {
+    let window = effective_window(c, &c.model);
+    chat.and_then(|c| c.window_caps.as_ref())
+        .and_then(|caps| caps.get(&c.model))
+        .map_or(window, |cap| window.min(*cap))
+}
+
+/// The model rejected the prompt as too long: use a smaller window for it in
+/// this chat, so the next estimate compacts earlier (halving, floor 2000).
+pub fn shrink_window(c: &Config, chat_id: &str) -> Result<u64, String> {
+    let chat = crate::history::load_chat(chat_id).ok();
+    let half = (chat_window(c, chat.as_ref()) / 2).max(2000);
+    let mut caps = chat.and_then(|c| c.window_caps).unwrap_or_default();
+    caps.insert(c.model.clone(), half);
+    save_chat(&Chat {
+        id: chat_id.to_string(),
+        window_caps: Some(caps),
+        ..Chat::default()
+    })?;
+    Ok(half)
 }
 
 /// A summarizer backed by a real (mock) provider: non-tools streaming call,
@@ -858,6 +874,52 @@ mod tests {
             Box::pin(async move { Ok(reply) })
         });
         (sum, st)
+    }
+
+    /// Compaction runs hooks and the memory write on a runtime thread, which
+    /// other chats' tasks share.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn slow_compact_hook_does_not_stall_the_runtime() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        let ws = tempfile::tempdir().expect("ws");
+        let slow = if cfg!(windows) {
+            "ping -n 2 127.0.0.1 >NUL"
+        } else {
+            "sleep 1"
+        };
+        let cfg = Config {
+            workspace: ws.path().to_string_lossy().into_owned(),
+            memory: Some(false),
+            hooks: [("PreCompact".to_string(), vec![json!({"command": slow})])]
+                .into_iter()
+                .collect(),
+            ..Config::default()
+        };
+        let started = std::time::Instant::now();
+        let compact = tokio::spawn(async move {
+            let (sum, _) = scripted("summary");
+            let mut sink = RecordingSink { seen: Vec::new() };
+            let opts = FitOpts {
+                chat_id: None,
+                messages: long_chat(3, 10),
+                cfg: &cfg,
+                system: "",
+                memories: "",
+                tool_count: 0,
+                force: true,
+            };
+            fit_context(opts, &sum, &mut sink).await.stats.compacted_now
+        });
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            started.elapsed()
+        });
+        let late = timer.await.unwrap();
+        assert!(compact.await.unwrap() > 0);
+        assert!(late.as_millis() < 700, "stalled for {late:?}");
     }
 
     // The env lock is held across the compaction awaits on purpose: it must    // serialize whole tests, not single statements.
@@ -1240,8 +1302,10 @@ mod tests {
     }
 
     /// #48: an overflow rejection halves the model's learned window (floor 2000).
+    /// An overflow shrinks the window for the chat it happened in, not for
+    /// the model everywhere.
     #[test]
-    fn window_shrink_learning() {
+    fn shrink_is_per_chat() {
         let _g = env_lock();
         let dir = tempfile::tempdir().expect("tempdir");
         std::env::set_var("OPENCLAUDE_DATA", dir.path());
@@ -1251,29 +1315,32 @@ mod tests {
             ..Config::default()
         };
         crate::config::save(&cfg).unwrap();
-        shrink_window(&cfg).unwrap();
-        let back = crate::config::load().unwrap();
+        let before = std::fs::read(dir.path().join("config.json")).unwrap();
+        assert_eq!(shrink_window(&cfg, "one"), Ok(10_000));
         assert_eq!(
-            back.context_windows
-                .as_ref()
-                .and_then(|m| m.get("oc_test/x")),
-            Some(&10_000),
-            "window halves"
+            shrink_window(&cfg, "one"),
+            Ok(5_000),
+            "shrinks from the cap"
         );
-        // Floor: a 2500-token window halves to 1250 but stores 2000.
-        let small = Config {
-            context_window: Some(2_500),
+        let window = |id: &str| chat_window(&cfg, crate::history::load_chat(id).ok().as_ref());
+        assert_eq!(window("one"), 5_000);
+        assert_eq!(window("two"), 20_000);
+        assert_eq!(
+            std::fs::read(dir.path().join("config.json")).unwrap(),
+            before
+        );
+        // Another model in the same chat starts from its own size.
+        let other = Config {
+            model: "oc_test/y".into(),
             ..cfg.clone()
         };
-        shrink_window(&small).unwrap();
-        let back = crate::config::load().unwrap();
-        assert_eq!(
-            back.context_windows
-                .as_ref()
-                .and_then(|m| m.get("oc_test/x")),
-            Some(&2_000),
-            "floor of 2000"
-        );
+        let chat = crate::history::load_chat("one").unwrap();
+        assert_eq!(chat_window(&other, Some(&chat)), 20_000);
+        let small = Config {
+            context_window: Some(2_500),
+            ..cfg
+        };
+        assert_eq!(shrink_window(&small, "three"), Ok(2_000), "floor");
     }
 
     /// learnOverhead persists the real input count minus the estimate.

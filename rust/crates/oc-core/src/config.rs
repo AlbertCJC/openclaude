@@ -15,6 +15,7 @@ use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +34,9 @@ const ENC2: &str = "enc2:";
 pub struct Provider {
     pub id: String,
     pub name: String,
+    /// The web version's name for it. `parse` accepts `baseUrl` too, which this
+    /// app wrote up to 0.4.2.
+    #[serde(rename = "baseURL")]
     pub base_url: String,
     pub key_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -288,7 +292,7 @@ pub fn resolve_window(reported: Option<u64>, model: &str) -> u64 {
 }
 
 /// Tokens a model accepts (#48): per-model override, then the global default,
-/// then what the provider reported, then the built-in table, then 8k
+/// then what the provider reported, then the built-in table, then 32k
 /// (`windowFor` in lib/config.ts).
 pub fn window_for(c: &Config, model: &str, reported: Option<u64>) -> u64 {
     c.context_windows
@@ -297,6 +301,59 @@ pub fn window_for(c: &Config, model: &str, reported: Option<u64>) -> u64 {
         .copied()
         .or(c.context_window)
         .unwrap_or_else(|| resolve_window(reported, model))
+}
+
+/// `window_for` with what the provider reported for this model when its list
+/// was last fetched: what chats are sized by.
+pub fn effective_window(c: &Config, model: &str) -> u64 {
+    window_for(c, model, reported_window(model))
+}
+
+/// `model-windows.json`: `{"<provider>/<model>": tokens}`, shared with the
+/// web version. Cached, because the window is shown on every frame.
+type Reported = BTreeMap<String, u64>;
+static REPORTED: Mutex<Option<(PathBuf, Reported)>> = Mutex::new(None);
+
+fn with_reported<T>(f: impl FnOnce(&Path, &mut Reported) -> T) -> T {
+    let file = data_dir().join("model-windows.json");
+    let mut cache = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.as_ref().is_none_or(|(p, _)| *p != file) {
+        *cache = Some((file.clone(), read_reported(&file)));
+    }
+    let (_, map) = cache.as_mut().expect("filled above");
+    f(&file, map)
+}
+
+fn read_reported(file: &Path) -> Reported {
+    std::fs::read(file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn reported_window(model: &str) -> Option<u64> {
+    with_reported(|_, map| map.get(model).copied())
+}
+
+/// Remember the sizes a model list reported, next to those already known.
+/// Implausibly small ones are placeholders, not sizes.
+pub fn save_reported_windows(found: &Reported) -> std::io::Result<()> {
+    with_reported(|file, map| {
+        // The web version saves here too.
+        let before = read_reported(file);
+        *map = before.clone();
+        map.extend(
+            found
+                .iter()
+                .filter(|(_, n)| **n >= 1000)
+                .map(|(k, n)| (k.clone(), *n)),
+        );
+        if *map == before {
+            return Ok(());
+        }
+        std::fs::create_dir_all(data_dir())?;
+        write_atomic(file, &serde_json::to_vec_pretty(map)?)
+    })
 }
 
 /// Mirror of the TS `Config` type, field for field. Unknown top-level fields
@@ -346,6 +403,15 @@ pub struct Config {
     pub embedding_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<bool>,
+    /// Desktop only: look for a newer version once a day (on unless `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_updates: Option<bool>,
+    /// Desktop only: every tool card open and in full (Ctrl+O).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_tool_details: Option<bool>,
+    /// Desktop only: `light` or `dark`; otherwise the system's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     /// Unknown fields from the TS side, preserved on save (the TS code spreads raw JSON).
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -397,6 +463,9 @@ impl Default for Config {
             context_windows: None,
             embedding_model: None,
             memory: None,
+            check_updates: None,
+            show_tool_details: None,
+            theme: None,
             extra: Map::new(),
         }
     }
@@ -724,6 +793,12 @@ fn backup_file() -> PathBuf {
 /// A missing file yields DEFAULTS without touching disk; a damaged one is put
 /// aside and replaced by the last good save, or is an error without one.
 pub fn load() -> Result<Config, ConfigError> {
+    load_noting().map(|(c, _)| c)
+}
+
+/// `load`, plus the damaged copy when the backup had to be restored, so the
+/// app can say so once.
+pub fn load_noting() -> Result<(Config, Option<PathBuf>), ConfigError> {
     let _guard = file_lock();
     load_locked()
 }
@@ -732,7 +807,7 @@ pub fn load() -> Result<Config, ConfigError> {
 /// be older than another writer's save.
 pub fn update(f: impl FnOnce(&mut Config)) -> Result<Config, ConfigError> {
     let _guard = file_lock();
-    let mut c = load_locked()?;
+    let (mut c, _) = load_locked()?;
     f(&mut c);
     save_locked(&c)?;
     Ok(c)
@@ -742,42 +817,63 @@ pub fn update(f: impl FnOnce(&mut Config)) -> Result<Config, ConfigError> {
 /// aside so the next load yields defaults.
 pub fn reset_damaged() -> Result<(), ConfigError> {
     let _guard = file_lock();
-    std::fs::rename(config_file(), damaged_file())?;
+    // Fixed since the error was shown (say, in an editor): keep it as it is.
+    if load_locked().is_ok() {
+        return Ok(());
+    }
+    // Copy into the reserved name: rename would not replace it on Windows.
+    let bytes = std::fs::read(config_file())?;
+    write_private(&damaged_file()?, &bytes)?;
+    std::fs::remove_file(config_file())?;
     Ok(())
 }
 
-fn damaged_file() -> PathBuf {
-    let ms = std::time::SystemTime::now()
+/// A new file for the damaged copy. `create_new`: never over an earlier copy,
+/// even one from the same millisecond.
+fn damaged_file() -> Result<PathBuf, std::io::Error> {
+    let mut at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    data_dir().join(format!("config.damaged-{ms}.json"))
+    loop {
+        let path = data_dir().join(format!("config.damaged-{at}.json"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => at += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
-fn load_locked() -> Result<Config, ConfigError> {
+fn load_locked() -> Result<(Config, Option<PathBuf>), ConfigError> {
     let file = config_file();
     let bytes = match std::fs::read(&file) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Config::default(), None)),
         Err(e) => return Err(ConfigError::Unreadable(e.to_string())),
     };
-    let (c, stale) = match parse(&bytes) {
-        Ok(x) => x,
+    let (c, stale, restored) = match parse(&bytes) {
+        Ok((c, stale)) => (c, stale, None),
         // Valid JSON the user can fix: say what's wrong rather than swap in
         // the backup behind their back.
         Err(Bad::Rule(why)) => return Err(ConfigError::Unreadable(why)),
         Err(Bad::Damaged(why)) => {
             let good = std::fs::read(backup_file()).unwrap_or_default();
-            let restored = parse(&good).map_err(|_| ConfigError::Unreadable(why))?;
-            write_private(&damaged_file(), &bytes)?;
+            let (c, stale) = parse(&good).map_err(|_| ConfigError::Unreadable(why))?;
+            let damaged = damaged_file()?;
+            write_private(&damaged, &bytes)?;
             write_atomic(&file, &good)?;
-            restored
+            (c, stale, Some(damaged))
         }
     };
     if stale {
         save_locked(&c)?;
     }
-    Ok(c)
+    Ok((c, restored))
 }
 
 /// Settings that decide what may run. One that can't be understood must not
@@ -822,6 +918,18 @@ fn parse(bytes: &[u8]) -> Result<(Config, bool), Bad> {
     for (k, v) in obj {
         if k != "keys" {
             merged.insert(k.clone(), v.clone());
+        }
+    }
+    for p in merged
+        .get_mut("custom")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(p) = p.as_object_mut() {
+            if let Some(url) = p.shift_remove("baseUrl") {
+                p.entry("baseURL").or_insert(url);
+            }
         }
     }
     // migrate: plaintext -> enc2: on save. No OC_KEY here, so an enc2: that fails
@@ -1068,7 +1176,7 @@ mod tests {
         );
     }
 
-    /// #48 / check-models.ts: override > global > reported > table > 8k.
+    /// #48 / check-models.ts: override > global > reported > table > 32k.
     #[test]
     fn window_for_precedence_chain_48() {
         let base = Config::default();
@@ -1376,6 +1484,41 @@ mod tests {
         assert_eq!(damaged_copies(dir.path()), 1);
     }
 
+    #[test]
+    fn restored_settings_are_reported() {
+        let _guard = env_lock();
+        let dir = saved_twice();
+        std::fs::write(dir.path().join("config.json"), "{\"keys\":").unwrap();
+        let (c, restored) = load_noting().unwrap();
+        assert_eq!(c.keys["groq"], vec!["gsk_test"]);
+        let damaged = restored.expect("the restore is reported");
+        assert!(damaged
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("config.damaged-"));
+        assert_eq!(std::fs::read_to_string(&damaged).unwrap(), "{\"keys\":");
+        // Once per damaged file: the restored file loads quietly.
+        assert!(load_noting().unwrap().1.is_none());
+    }
+
+    #[test]
+    fn reset_rechecks_the_file() {
+        let _guard = env_lock();
+        let dir = saved_twice();
+        let file = dir.path().join("config.json");
+        std::fs::remove_file(dir.path().join("config.json.bak")).unwrap();
+        std::fs::write(&file, "{\"keys\":").unwrap();
+        assert!(load().is_err());
+        // Repaired in the editor before the button was pressed.
+        let good = r#"{"keys":{"groq":["gsk_test"]}}"#;
+        std::fs::write(&file, good).unwrap();
+        reset_damaged().unwrap();
+        assert!(file.exists(), "the repaired file stays where it is");
+        assert_eq!(damaged_copies(dir.path()), 0, "not put aside");
+        assert_eq!(load().unwrap().keys["groq"], vec!["gsk_test"]);
+    }
+
     /// Hand-edited in Notepad (BOM), or written by a version that knows more
     /// values: the rest of the settings still loads.
     #[test]
@@ -1445,5 +1588,103 @@ mod tests {
         let err = load().unwrap_err().to_string();
         assert!(err.contains("denyRules"), "{err}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
+    fn reported(pairs: &[(&str, u64)]) -> BTreeMap<String, u64> {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    /// A chat is sized by what the provider said about its model, below the
+    /// user's own settings and above the built-in table.
+    #[test]
+    fn effective_window_uses_saved_report() {
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        let c = Config::default();
+        assert_eq!(effective_window(&c, "p/new"), FALLBACK_WINDOW);
+        save_reported_windows(&reported(&[("p/new", 200_000), ("p/gpt-4o", 64_000)])).unwrap();
+        assert_eq!(effective_window(&c, "p/new"), 200_000);
+        assert_eq!(effective_window(&c, "p/gpt-4o"), 64_000);
+        // Another provider's list is merged in; nonsense sizes are not.
+        save_reported_windows(&reported(&[("q/m", 9_000), ("p/new", 0)])).unwrap();
+        assert_eq!(effective_window(&c, "q/m"), 9_000);
+        assert_eq!(effective_window(&c, "p/new"), 200_000);
+        let own = Config {
+            context_windows: Some([("p/new".to_string(), 50_000u64)].into_iter().collect()),
+            ..Config::default()
+        };
+        assert_eq!(effective_window(&own, "p/new"), 50_000);
+    }
+
+    #[test]
+    fn bad_window_file_is_ignored() {
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        std::fs::write(dir.path().join("model-windows.json"), "{nope").unwrap();
+        assert_eq!(
+            effective_window(&Config::default(), "p/new"),
+            FALLBACK_WINDOW
+        );
+        save_reported_windows(&reported(&[("p/new", 10_000)])).unwrap();
+        assert_eq!(effective_window(&Config::default(), "p/new"), 10_000);
+    }
+
+    /// Settings the web version saved open here, and are saved back unchanged.
+    #[test]
+    fn web_settings_roundtrip() {
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        let web = serde_json::json!({
+            "keys": {},
+            "custom": [{ "id": "mine", "name": "mine", "baseURL": "http://x/v1",
+                "keyName": "MINE_API_KEY", "example": "mine/<model-id>" }],
+            "model": "mine/m", "workspace": "/w", "mode": "plan", "effort": "xhigh",
+            "mcpServers": { "a": { "url": "http://y", "trusted": true } },
+            "hooks": { "Stop": [{ "command": "x" }] },
+            "trustedWorkspaces": ["/w"], "allowBash": ["ls"],
+            "denyRules": ["Bash(rm *)"], "askRules": ["Edit"],
+            "search": "duckduckgo",
+            "plugins": { "p@m": { "enabled": true, "path": "/p", "marketplace": "m" } },
+            "marketplaces": { "m": { "source": "o/r" } },
+            "contextWindow": 9000, "contextWindows": { "mine/m": 5000 },
+            "embeddingModel": "mine/e", "memory": false
+        });
+        let file = dir.path().join("config.json");
+        std::fs::write(&file, web.to_string()).unwrap();
+        let c = load().unwrap();
+        assert_eq!(c.custom[0].base_url, "http://x/v1");
+        save(&c).unwrap();
+        let back: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(back, web);
+        // Versions up to 0.4.2 saved it under another name.
+        std::fs::write(&file, web.to_string().replace("baseURL", "baseUrl")).unwrap();
+        assert_eq!(load().unwrap().custom[0].base_url, "http://x/v1");
+        // Some people added both, so that both versions would open the file.
+        let both = web
+            .to_string()
+            .replace("\"keyName\"", "\"baseUrl\":\"http://old\",\"keyName\"");
+        std::fs::write(&file, both).unwrap();
+        assert_eq!(load().unwrap().custom[0].base_url, "http://x/v1");
+    }
+
+    /// Another program sharing the folder may have saved sizes meanwhile.
+    #[test]
+    fn reported_windows_keep_what_others_saved() {
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OPENCLAUDE_DATA", dir.path());
+        save_reported_windows(&reported(&[("a/m", 10_000)])).unwrap();
+        let file = dir.path().join("model-windows.json");
+        std::fs::write(&file, r#"{"a/m":10000,"web/m":20000}"#).unwrap();
+        save_reported_windows(&reported(&[("b/m", 30_000)])).unwrap();
+        let saved: Reported = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            reported(&[("a/m", 10_000), ("web/m", 20_000), ("b/m", 30_000)])
+        );
+        assert_eq!(reported_window("web/m"), Some(20_000));
     }
 }

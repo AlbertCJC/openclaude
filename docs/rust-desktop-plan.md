@@ -120,7 +120,7 @@ Next/npx path or is structurally impossible in-process), **cut** (not implemente
 |---|---|
 | check-jail: jail, `bashAutoAllowed`, `touchesProtected`, fetchPublic pinning (#71) | ported-in-Rust-P0 (`oc-core::jail`) |
 | check-keys: enc2 roundtrip, migration, no double-prefix, foreign salt (#72) | ported-in-Rust-P0 (`config::check_keys_port`) |
-| check-config: patch validation, PROTECTED classification, `mask`/`unmask` roundtrip, workspace guard, `catalog`/unknown-field strip | ported-in-Rust-P4b (`oc-gui::forms`; P6 extended `protected_classification` to all 7 fields) |
+| check-config: patch validation, PROTECTED classification, `mask` (the GUI edits MCP values as hidden rows, so it has no `unmask`; web keeps its assertion), workspace guard, `catalog`/unknown-field strip | ported-in-Rust-P4b (`oc-gui::forms`; P6 extended `protected_classification` to all 7 fields) |
 | check-config: HTTP status codes (400/403), `x-oc-admin` timing-safe match, masked `GET /api/config` response | web-only — Next route handlers; the Rust GUI gates the same `PROTECTED` list in-process (`forms::protected_changed` + native confirm) and writes `config.json` directly |
 | selfcheck: approval-policy rows (#9/#28/#29/#75) | ported-in-Rust-P0 (`oc-core::policy`) |
 | check-chat: #20 approval pause/resume, replay-once refusal | ported-in-Rust-P1 (`oc-core::agent`) |
@@ -131,11 +131,16 @@ Next/npx path or is structurally impossible in-process), **cut** (not implemente
 | check-context: SSE `start`-chunk-doesn't-leak assert | web-only — streaming protocol detail of the Next chat route |
 | check-memory: FTS search, workspace isolation, FTS-syntax safety, supersede, RRF fusion, reconcile (NOOP/UPDATE/ADD/duplicate), recall cap, `forgetMemory` | ported-in-Rust-P3 (`memory_parity_port_of_check_memory`) |
 | check-memory: embedding fallback (no embedding model ⇒ keyword-only, embedder off) | ported-in-Rust-P3 (`embedder_is_off_without_an_embedding_model`) |
-| check-models: window precedence chain #48 (override > global > reported > table > 8k) | ported-in-Rust-P6 (`config::window_for_precedence_chain_48`) |
+| check-models: window precedence chain #48 (override > global > reported > table > 32k), and chats sized by the saved report | ported-in-Rust-P6 (`config::window_for_precedence_chain_48`) |
 | check-models: HTTP catalog fetch, 5-min TTL cache / `?refresh` / `?provider` | web-only — `GET /api/models`; the Rust GUI fetches on demand (`Cmd::FetchModels`) with the same per-request window resolution |
+| check-context: an overflow shrinks the window of that chat only | ported (`context::tests::shrink_is_per_chat`) |
+| selfcheck: `read_file` sections (`offset`, `limit`) | ported (`tools::tests::read_file_sections`) |
+| Update notice (`oc-core::update`, `checkUpdates`) | desktop-only: npm tells web users about new versions |
 | selfcheck: cron matrix + `missedTimes` (#15) | ported-in-Rust-P2 (`oc-core::schedule`) |
 | check-schedule: runs in the schedule's own folder, skipped when it is gone | ported (`schedule::tests::scheduled_run_uses_its_folder`) |
 | check-config: damaged `config.json` restores the backup, errors without one | ported (`config::tests::damaged_*`) |
+| check-config: a restored backup is reported once (`load_noting`, `takeRestoreNotice`); `reset_damaged` re-reads the file first | ported (`config::tests::restored_settings_are_reported`, `reset_rechecks_the_file`); web reports it through `GET /api/config` |
+| check-schedule: one claim per schedule and minute, stale claims expire, same claim file names | ported (`schedule::tests::two_runners_claim_once`, `stale_claim_expires`) |
 | selfcheck: jobs (start → read-once → filter → kill) | ported-in-Rust-P2 (`oc-core::jobs`) |
 | selfcheck: hooks contract (#19: file_path bridge, default block message, exit-2 stop, stdout accumulate, timeout) | ported-in-Rust-P2 (`oc-core::hooks`) |
 | selfcheck: skills frontmatter + description folding | ported-in-Rust-P2 (`oc-core::skills`) |
@@ -143,7 +148,8 @@ Next/npx path or is structurally impossible in-process), **cut** (not implemente
 | selfcheck: `list_files` glob filter, `hostInPrompt` | ported-in-Rust-P0/P1 (`jail`, `policy`) |
 | selfcheck: `desktop/auth.js authorized()` (npx token gate) | web-only — the npx/web server path; the Rust desktop never serves HTTP |
 | `notebook_edit` (selfcheck's insert/replace cells) | cut — not ported; `read_file`'s `.ipynb` rendering is ported (`tools::notebook_rendering`) |
-| `create_artifact`, `todo_write`, `ask_user`, `exit_plan_mode`, `diagnostics` | cut — no Rust surface yet (listed as known gaps in the `oc-core::tools` header); transcripts that carry artifact HTML still shrink correctly (`context::shrink`) |
+| `todo_write`, `ask_user`, `exit_plan_mode` (lib/tools.ts, answered in app/page.tsx) | ported (`agent::tests::{ask_user_returns_the_answer, todo_counts, approved_plan_allows_writes_in_the_same_turn, …}`); offered only when `PrepareOpts::ask` is set, so never headless |
+| `create_artifact`, `diagnostics` | cut — no Rust surface yet (listed as known gaps in the `oc-core::tools` header); transcripts that carry artifact HTML still shrink correctly (`context::shrink`) |
 | `window.desktop` bridge (`confirmConfig`, `pickFolder`, `enablePlugin`) | web-only — Tauri-injected shim, gone with `src-tauri/` in P5; the Rust app uses rfd dialogs |
 | `/api/chats` HTTP persistence | web-only — same files through `oc-core::history` (the persistence asserts are ported) |
 
@@ -151,9 +157,9 @@ Next/npx path or is structurally impossible in-process), **cut** (not implemente
 
 - **Live-provider smoke:** all engine tests drive mock SSE servers; one manual turn against a real
   OpenAI-compatible endpoint has not been run in CI.
-- **NSIS first-run verification:** the installer builds in CI (release.yml) but installing on a
-  fresh machine and launching it is a manual step.
-- **Visual polish:** the egui screens are functional ports, not a pixel match of the web UI.
+- **Installer:** CI installs, upgrades and uninstalls the Setup (`rust/installer/smoke.ps1`), but
+  launching the installed app and looking at it is a manual step.
+- **Look:** shared colours with the web version (`oc-gui::theme`, checked against `app/globals.css` by `palette_matches_web`); the layout is the desktop app's own.
 - **macOS/Linux:** untested — CI and the jail checks are Windows-only.
 - **Model catalog:** no TTL cache in `oc-gui` (the web route caches 5 min); it refetches on demand.
 - **Cut tools** in the ledger above (`notebook_edit` and friends) if the desktop grows a surface

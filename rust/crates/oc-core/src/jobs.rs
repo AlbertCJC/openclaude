@@ -187,6 +187,123 @@ pub(crate) fn kill_tree(child: &mut Child) {
     let _ = child.kill(); // already gone after a successful taskkill
 }
 
+/// What a foreground command started, so Stop and the timeout can end all of
+/// it: a process group on Unix, a job object on Windows. Background jobs get
+/// neither, because outliving the reply is what they are for.
+pub(crate) struct Tree {
+    /// `None` when Windows gave us no job: `taskkill` has to do.
+    #[cfg(windows)]
+    job: Option<job::Job>,
+}
+
+/// [`shell_command`], spawned as the root of a [`Tree`].
+pub(crate) fn spawn_tree(command: &str, cwd: &Path) -> std::io::Result<(Child, Tree)> {
+    let mut c = shell_command(command, cwd);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    let child = c.spawn()?;
+    let tree = Tree {
+        #[cfg(windows)]
+        job: job::Job::of(&child),
+    };
+    Ok((child, tree))
+}
+
+impl Tree {
+    /// End everything, whether or not the shell itself has already exited.
+    pub(crate) fn kill(&self, child: &mut Child) {
+        #[cfg(unix)]
+        // SAFETY: no pointers. The group is the one `spawn_tree` made, and an
+        // empty one only returns ESRCH.
+        unsafe {
+            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        if self.job.as_ref().is_some_and(job::Job::terminate) {
+            return;
+        }
+        kill_tree(child);
+    }
+
+    /// The command is over: leave running what it detached. Without this,
+    /// dropping the tree ends it on Windows.
+    pub(crate) fn release(self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.keep_processes();
+        }
+    }
+}
+
+#[cfg(windows)]
+mod job {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    /// An owned job handle. Closing it ends the processes still inside, which
+    /// also covers the app exiting or crashing.
+    pub(super) struct Job(HANDLE);
+
+    impl Job {
+        /// A job holding `child` and whatever it starts from now on.
+        pub(super) fn of(child: &Child) -> Option<Job> {
+            // SAFETY: both arguments are optional; null means default
+            // security and no name.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let job = Job(handle); // closed on every way out
+
+            // Breakaway stays allowed: a program that asks for it would
+            // otherwise fail to start its child at all.
+            let limited =
+                job.limit(JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
+            // SAFETY: both handles are open for as long as this call.
+            let assigned =
+                limited && unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } != 0;
+            assigned.then_some(job)
+        }
+
+        fn limit(&self, flags: JOB_OBJECT_LIMIT) -> bool {
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = flags;
+            // SAFETY: the pointer and size describe `info`, which outlives the
+            // call, and match the information class.
+            unsafe {
+                SetInformationJobObject(
+                    self.0,
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::from_ref(&info).cast(),
+                    std::mem::size_of_val(&info) as u32,
+                ) != 0
+            }
+        }
+
+        pub(super) fn terminate(&self) -> bool {
+            // SAFETY: the handle is open until drop.
+            unsafe { TerminateJobObject(self.0, 1) != 0 }
+        }
+
+        pub(super) fn keep_processes(&self) {
+            self.limit(JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: we own the handle and nothing uses it after this.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
 /// Stop a background job.
 pub fn kill_job(id: &str) -> Result<String, String> {
     let map = lock(jobs());

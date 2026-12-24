@@ -81,11 +81,25 @@ pub enum Fm {
     List(Vec<String>),
 }
 
-/// TS `APP()`: `OPENCLAUDE_APP || process.cwd()`.
+/// Where the bundled `skills/` folder is: `OPENCLAUDE_APP`, else beside the
+/// installed program, else the working directory (a development build).
 pub fn app_dir() -> PathBuf {
-    std::env::var_os("OPENCLAUDE_APP")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+    pick_app_dir(
+        std::env::var_os("OPENCLAUDE_APP").map(PathBuf::from),
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf)),
+        std::env::current_dir().unwrap_or_default(),
+    )
+}
+
+fn pick_app_dir(env: Option<PathBuf>, exe_dir: Option<PathBuf>, cwd: PathBuf) -> PathBuf {
+    env.or_else(|| {
+        exe_dir
+            .map(|d| d.join("openclaude-resources"))
+            .filter(|d| d.join("skills").is_dir())
+    })
+    .unwrap_or(cwd)
 }
 
 fn re(pattern: &str) -> Regex {
@@ -754,5 +768,22 @@ mod tests {
             "arguments never reach the shell: {}",
             trusted.text
         );
+    }
+
+    /// Built-in skills are found beside the installed program, which starts
+    /// in the user's home folder.
+    #[test]
+    fn app_dir_order() {
+        let exe = tempfile::tempdir().unwrap();
+        let exe_dir = || Some(exe.path().to_path_buf());
+        let cwd = PathBuf::from("cwd");
+        // A development build has no skills beside it.
+        assert_eq!(pick_app_dir(None, exe_dir(), cwd.clone()), cwd);
+        assert_eq!(pick_app_dir(None, None, cwd.clone()), cwd);
+        let installed = exe.path().join("openclaude-resources");
+        std::fs::create_dir_all(installed.join("skills")).unwrap();
+        assert_eq!(pick_app_dir(None, exe_dir(), cwd.clone()), installed);
+        let env = PathBuf::from("env");
+        assert_eq!(pick_app_dir(Some(env.clone()), exe_dir(), cwd), env);
     }
 }

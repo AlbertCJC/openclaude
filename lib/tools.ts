@@ -150,6 +150,28 @@ export async function fetchPublic(url: string, init: RequestInit = {}): Promise<
 }
 
 const clip = (s: string, n = 20000) => (s.length > n ? s.slice(0, n) + `\n…[truncated ${s.length - n} chars]` : s);
+/** A count of at least 1. Models send it as text or 5.0, and fill in null, 0 or "" for one they mean to leave out. */
+const count = z.preprocess(v => (Number(v) >= 1 ? Math.floor(Number(v)) : undefined), z.number().int().optional());
+/** A whole file when it fits, else as many whole lines as do, ending with how to read on. `first` is the 1-based first line. */
+function section(text: string, first = 1, limit?: number, max = 20000) {
+  if (first === 1 && limit === undefined && text.length <= max) return text;
+  const lines = text.replace(/\n$/, '').split('\n'), total = lines.length;
+  if (first > total) return `File has ${total} lines.`;
+  const out: string[] = [];
+  let used = 0, last = first - 1;
+  for (const line of lines.slice(first - 1, limit === undefined ? undefined : first - 1 + limit)) {
+    if (used + line.length > max && out.length) break;
+    last++;
+    if (line.length > max) { // only as the first line taken: it can't be split further
+      out.push(line.slice(0, max), `…[line ${last} is ${line.length} chars; only the first ${max} are shown]`);
+      break;
+    }
+    out.push(line);
+    used += line.length + 1;
+  }
+  if (last < total) out.push(`…[lines ${first}-${last} of ${total}; call read_file with offset=${last + 1} to continue]`);
+  return out.join('\n');
+}
 
 type Hit = { title: string; url: string; snippet?: string };
 const json = async (r: Response) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); };
@@ -213,11 +235,15 @@ export const tools = {
     },
   }),
   read_file: tool({
-    description: 'Read a text file from the workspace.',
-    inputSchema: z.object({ path: z.string() }),
-    execute: async ({ path: p }) => {
+    description: 'Read a text file from the workspace. Large files are returned in sections; use offset and limit to read more.',
+    inputSchema: z.object({
+      path: z.string(),
+      offset: count.describe('First line to read, starting at 1'),
+      limit: count.describe('Number of lines to read'),
+    }),
+    execute: async ({ path: p, offset, limit }) => {
       const text = await fs.readFile(jail(p), 'utf8');
-      return clip(p.endsWith('.ipynb') ? renderNotebook(text) : text);
+      return section(p.endsWith('.ipynb') ? renderNotebook(text) : text, offset, limit);
     },
   }),
   grep: tool({

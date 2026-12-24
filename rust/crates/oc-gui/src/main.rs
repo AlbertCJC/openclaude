@@ -1,6 +1,7 @@
 //! OpenClaude native desktop (egui) — chat app plus the P4b settings and
 //! schedules/memory panels. Engine in `oc-core`, bridge in `engine.rs`,
-//! state in `app.rs`, rendering in `views.rs`, settings forms in
+//! state in `app.rs` and per chat in `session.rs`, look in `theme.rs`, screens in `views.rs`, `sidebar.rs`
+//! and `composer.rs`, settings forms in
 //! `settings.rs` (validated by the pure `forms.rs`), panels in `panels.rs`,
 //! headless-tested rules in `logic.rs`, native shell (tray, single-instance,
 //! autostart) in `shell.rs` (docs/rust-desktop-plan.md).
@@ -8,14 +9,24 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod changes_panel;
+mod composer;
+mod diff_view;
 mod engine;
 #[cfg(test)]
 mod engine_tests;
 mod forms;
 mod logic;
+mod onboarding;
 mod panels;
+mod review;
+mod session;
 mod settings;
 mod shell;
+mod shortcuts;
+mod sidebar;
+mod theme;
+mod transcript;
 mod views;
 
 use eframe::egui;

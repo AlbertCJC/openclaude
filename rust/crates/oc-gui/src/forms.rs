@@ -3,7 +3,7 @@
 //! confirm, `mask()` display, the confirm diff, and the small per-field
 //! checks the forms run before anything is written to `config.json`.
 
-use oc_core::config::{Config, Effort, Mode, Provider, SearchProvider};
+use oc_core::config::{self, Config, Effort, Mode, Provider, SearchProvider};
 use oc_core::jail;
 use oc_core::mcp::McpServer;
 use serde_json::{Map, Value};
@@ -24,6 +24,21 @@ fn bad(key: &str, msg: &str) -> String {
     format!("Invalid config: {key}: {msg}")
 }
 
+/// A model's window and which setting it comes from.
+pub fn window_source(c: &Config, model: &str, reported: Option<u64>) -> (u64, &'static str) {
+    let own = c.context_windows.as_ref().and_then(|m| m.get(model));
+    let source = if own.is_some() {
+        "override"
+    } else if c.context_window.is_some() {
+        "global default"
+    } else if reported.is_some() {
+        "reported by provider"
+    } else {
+        "built-in default"
+    };
+    (config::window_for(c, model, reported), source)
+}
+
 // ------------------------------------------------------------------ mask
 
 /// TS `mask`: first 4 + last 4 chars for anything long enough, dots
@@ -39,48 +54,61 @@ pub fn mask(k: &str) -> String {
     }
 }
 
-/// Mask every string value of an MCP `env`/`headers` object.
-pub fn mask_vals(m: &Map<String, Value>) -> Map<String, Value> {
-    m.iter()
-        .map(|(k, v)| {
-            (
-                k.clone(),
-                match v {
-                    Value::String(s) => Value::String(mask(s)),
-                    other => other.clone(),
-                },
-            )
-        })
-        .collect()
+// ------------------------------------------------------------------ pairs
+
+/// One MCP environment variable or header. The value is the stored one, drawn
+/// as dots unless `show`.
+#[derive(Clone, Default)]
+pub struct Pair {
+    pub name: String,
+    pub value: String,
+    pub show: bool,
 }
 
-/// A value that came back equal to `mask(old)` means "unchanged": restore
-/// the stored one (TS `unmaskVals`).
-pub fn unmask_vals(
-    new: &Map<String, Value>,
-    old: Option<&Map<String, Value>>,
-) -> Map<String, Value> {
-    new.iter()
-        .map(|(k, v)| {
-            let stored = old.and_then(|o| o.get(k)).and_then(Value::as_str);
-            let unchanged = stored.is_some_and(|s| v == &Value::String(mask(s)));
-            let restored = if unchanged {
-                stored.map(str::to_string)
-            } else {
-                None
-            };
-            (
-                k.clone(),
-                match restored {
-                    Some(s) => Value::String(s),
-                    None => v.clone(),
-                },
-            )
-        })
-        .collect()
+pub fn pairs(m: Option<&Map<String, Value>>) -> Vec<Pair> {
+    let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+    let rows = m.into_iter().flatten().map(|(k, v)| Pair {
+        name: k.clone(),
+        value: text(v),
+        show: false,
+    });
+    rows.collect()
+}
+
+/// Back to the object the config stores. Rows left empty are dropped.
+pub fn pairs_object(rows: &[Pair], what: &str) -> Result<Map<String, Value>, String> {
+    let mut out = Map::new();
+    for p in rows {
+        let name = p.name.trim();
+        if name.is_empty() {
+            if p.value.is_empty() {
+                continue;
+            }
+            return Err(format!("{what}: a value has no name."));
+        }
+        if out.insert(name.into(), p.value.clone().into()).is_some() {
+            return Err(format!("{what}: {name} is listed twice."));
+        }
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------ diff
+
+/// An MCP server with its variables and headers masked, for display. Compare
+/// first: two secrets can look the same masked.
+fn masked(v: &Value) -> Value {
+    let mut v = v.clone();
+    for key in ["env", "headers"] {
+        let Some(pairs) = v.get_mut(key).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for secret in pairs.values_mut() {
+            *secret = mask(secret.as_str().unwrap_or_default()).into();
+        }
+    }
+    v
+}
 
 /// Only the entries that differ, so a long harmless value can't push the
 /// real change out of view (port of the retired Tauri shell's `diff_lines`).
@@ -105,7 +133,7 @@ pub fn diff_lines(a: &Value, b: &Value) -> Vec<String> {
     let (am, bm) = (a.as_object().unwrap_or(&e), b.as_object().unwrap_or(&e));
     bm.iter()
         .filter(|(k, v)| j(am.get(*k).unwrap_or(&n)) != j(v))
-        .map(|(k, v)| format!("+ {k}: {}", j(v)))
+        .map(|(k, v)| format!("+ {k}: {}", j(&masked(v))))
         .chain(
             am.keys()
                 .filter(|k| !bm.contains_key(*k))
@@ -514,6 +542,23 @@ mod tests {
     }
 
     #[test]
+    fn window_source_follows_the_sizing_order() {
+        let mut c = Config::default();
+        assert_eq!(window_source(&c, "p/x", None), (32_000, "built-in default"));
+        assert_eq!(
+            window_source(&c, "p/x", Some(64_000)),
+            (64_000, "reported by provider")
+        );
+        c.context_window = Some(9_000);
+        assert_eq!(
+            window_source(&c, "p/x", Some(64_000)),
+            (9_000, "global default")
+        );
+        c.context_windows = Some([("p/x".to_string(), 5_000)].into_iter().collect());
+        assert_eq!(window_source(&c, "p/x", Some(64_000)), (5_000, "override"));
+    }
+
+    #[test]
     fn mask_never_shows_the_whole_key() {
         assert_eq!(mask("short"), "\u{2022}\u{2022}\u{2022}\u{2022}");
         let long = "sk-or-v1-abcdef123456";
@@ -527,18 +572,18 @@ mod tests {
     }
 
     #[test]
-    fn mask_vals_and_unmask_roundtrip() {
-        let old = patch(json!({"TOKEN": "supersecretvalue", "OTHER": "keep"}));
-        let shown = mask_vals(&old);
-        assert_eq!(shown["TOKEN"], "supe\u{2026}alue");
-        assert!(!shown["TOKEN"].as_str().unwrap().contains("supersecret"));
-        // Sending the masked value back means "unchanged".
-        let back = unmask_vals(&shown, Some(&old));
-        assert_eq!(back["TOKEN"], "supersecretvalue");
-        assert_eq!(back["OTHER"], "keep");
-        // A genuinely new value stays as typed.
-        let edited = patch(json!({"TOKEN": "brandnewtoken"}));
-        assert_eq!(unmask_vals(&edited, Some(&old))["TOKEN"], "brandnewtoken");
+    fn pairs_keep_the_saved_format() {
+        let saved = json!({"TOKEN": "abcdefghijkl", "DEBUG": "1"});
+        let mut rows = pairs(saved.as_object());
+        assert!(rows.iter().all(|r| !r.show), "hidden until asked");
+        assert_eq!(json!(pairs_object(&rows, "Env").unwrap()), saved);
+        rows.push(Pair::default()); // an untouched new row
+        assert_eq!(json!(pairs_object(&rows, "Env").unwrap()), saved);
+        rows[2].value = "x".into();
+        assert!(pairs_object(&rows, "Env").is_err(), "a value needs a name");
+        rows[2].name = "DEBUG".into();
+        assert!(pairs_object(&rows, "Env").is_err(), "names are unique");
+        assert!(pairs(None).is_empty());
     }
 
     #[test]
@@ -794,5 +839,18 @@ mod tests {
         for (p, id) in cat.iter().zip(oc_core::config::SEARCH_PROVIDERS) {
             assert_eq!(p.id, id);
         }
+    }
+
+    /// The confirm names every variable and header, but not their secrets.
+    #[test]
+    fn confirm_masks_mcp_secrets() {
+        let server = |token: &str| {
+            serde_json::json!({ "git": { "command": "npx", "env": { "TOKEN": token },
+                "headers": { "Authorization": "Bearer abcdefghijkl" } } })
+        };
+        let lines = diff_lines(&server("sk-old-secret-1111"), &server("sk-new-secret-2222"));
+        assert_eq!(lines.len(), 1, "a changed secret still shows as a change");
+        assert!(lines[0].contains("npx") && lines[0].contains("sk-n\u{2026}2222"));
+        assert!(!lines[0].contains("new-secret") && !lines[0].contains("abcdefgh"));
     }
 }
