@@ -216,9 +216,10 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
     }
     // Always-on skills capped at 4 KB total so small free models keep room;
     // make one lazy if it grows. Loading one can run shell commands.
+    // idea-first waits for the user's yes, which a scheduled or CLI run never gets.
     let always: Vec<String> = listed_skills
         .iter()
-        .filter(|s| s.always && s.model)
+        .filter(|s| s.always && s.model && (ask.is_some() || s.name != "idea-first"))
         .map(|s| s.name.clone())
         .collect();
     if !always.is_empty() {
@@ -2228,6 +2229,24 @@ mod tests {
             !prepared.system.contains("- init:"),
             "user-only skill hidden"
         );
+        // idea-first: only where someone can say yes.
+        assert!(
+            !prepared.system.contains("idea-first"),
+            "a run nobody answers must not wait for a yes"
+        );
+        let (ask, _) = answering(None);
+        let chat = prepare(&cfg, "hi", ask.clone()).await.expect("prepare");
+        assert!(
+            chat.system.contains("# Default skill: idea-first")
+                && chat.system.contains("# Default skill: using-skills"),
+            "idea-first fits the always-on budget"
+        );
+        let scheduled = PrepareOpts {
+            headless: true,
+            ..ask
+        };
+        let scheduled = prepare(&cfg, "hi", scheduled).await.expect("prepare");
+        assert!(!scheduled.system.contains("idea-first"));
 
         let defs = crate::agents::list_agents(&cfg);
         assert_eq!(

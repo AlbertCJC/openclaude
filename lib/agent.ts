@@ -202,7 +202,8 @@ export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?
   let system = await buildSystem(c);
   // ponytail: always-on skills capped at 4 KB total so small free models keep room; make one lazy if it grows.
   let budget = 4000;
-  for (const s of skills.filter(x => x.always && x.model)) {
+  // idea-first waits for the user's yes, which a scheduled run never gets.
+  for (const s of skills.filter(x => x.always && x.model && !(opts.headless && x.name === 'idea-first'))) {
     const { text } = await loadSkill(c, s.name).catch(() => ({ text: '' }));
     if (text && text.length <= budget) { system += `\n\n# Default skill: ${s.name}\n${text}`; budget -= text.length; }
   }

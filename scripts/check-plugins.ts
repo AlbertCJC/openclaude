@@ -181,6 +181,10 @@ async function main() {
   // system prompt: always-on skill inlined, user-only skills not offered to the model
   const a = await prepareAgent(c, 'hi');
   assert(a.system.includes('# Default skill: using-skills') && a.system.includes('- fx:hello:') && !a.system.includes('- init:'));
+  // idea-first: in every chat prompt, never where nobody can say yes; a user skill of the same name replaces it.
+  assert(a.system.includes('# Default skill: idea-first'), 'idea-first fits the always-on budget');
+  const scheduled = await prepareAgent(c, 'hi', { headless: true });
+  assert(!scheduled.system.includes('idea-first') && scheduled.system.includes('# Default skill: using-skills'), 'a scheduled run must not wait for a yes');
   // #78: the task tool lists loaded agents, accepts one, and its body becomes the subagent system prompt.
   const taskDesc = String(a.tools.task.description);
   assert(taskDesc.includes('- fx:helper: helps') && taskDesc.includes('- fx:plain: no name'), taskDesc);
