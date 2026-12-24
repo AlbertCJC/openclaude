@@ -95,6 +95,21 @@ pub fn pairs_object(rows: &[Pair], what: &str) -> Result<Map<String, Value>, Str
 
 // ------------------------------------------------------------------ diff
 
+/// An MCP server with its variables and headers masked, for display. Compare
+/// first: two secrets can look the same masked.
+fn masked(v: &Value) -> Value {
+    let mut v = v.clone();
+    for key in ["env", "headers"] {
+        let Some(pairs) = v.get_mut(key).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for secret in pairs.values_mut() {
+            *secret = mask(secret.as_str().unwrap_or_default()).into();
+        }
+    }
+    v
+}
+
 /// Only the entries that differ, so a long harmless value can't push the
 /// real change out of view (port of the retired Tauri shell's `diff_lines`).
 pub fn diff_lines(a: &Value, b: &Value) -> Vec<String> {
@@ -118,7 +133,7 @@ pub fn diff_lines(a: &Value, b: &Value) -> Vec<String> {
     let (am, bm) = (a.as_object().unwrap_or(&e), b.as_object().unwrap_or(&e));
     bm.iter()
         .filter(|(k, v)| j(am.get(*k).unwrap_or(&n)) != j(v))
-        .map(|(k, v)| format!("+ {k}: {}", j(v)))
+        .map(|(k, v)| format!("+ {k}: {}", j(&masked(v))))
         .chain(
             am.keys()
                 .filter(|k| !bm.contains_key(*k))
@@ -824,5 +839,18 @@ mod tests {
         for (p, id) in cat.iter().zip(oc_core::config::SEARCH_PROVIDERS) {
             assert_eq!(p.id, id);
         }
+    }
+
+    /// The confirm names every variable and header, but not their secrets.
+    #[test]
+    fn confirm_masks_mcp_secrets() {
+        let server = |token: &str| {
+            serde_json::json!({ "git": { "command": "npx", "env": { "TOKEN": token },
+                "headers": { "Authorization": "Bearer abcdefghijkl" } } })
+        };
+        let lines = diff_lines(&server("sk-old-secret-1111"), &server("sk-new-secret-2222"));
+        assert_eq!(lines.len(), 1, "a changed secret still shows as a change");
+        assert!(lines[0].contains("npx") && lines[0].contains("sk-n\u{2026}2222"));
+        assert!(!lines[0].contains("new-secret") && !lines[0].contains("abcdefgh"));
     }
 }
