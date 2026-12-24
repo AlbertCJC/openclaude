@@ -24,6 +24,10 @@ use crate::review::PendingQuestion;
 use crate::session::Session;
 use eframe::egui;
 
+/// Time between frames while a reply runs. Each frame lays out the reply
+/// again, so drawing at the screen's own rate kept a processor core busy.
+pub const FRAME: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Idle chats kept in memory besides the one on screen.
 const KEEP_IDLE: usize = 5;
 
@@ -141,7 +145,8 @@ impl App {
         note: Option<String>,
     ) -> Self {
         let ctx = context.clone();
-        let engine = Engine::new(Arc::new(move || ctx.request_repaint()));
+        // A reply arrives in many small pieces; one frame shows several.
+        let engine = Engine::new(Arc::new(move || ctx.request_repaint_after(FRAME)));
         let (bg_tx, bg_rx) = std::sync::mpsc::channel();
         let chat_workspace = cfg.workspace.clone();
         let mut first = Session::new(new_id(), chat_workspace);

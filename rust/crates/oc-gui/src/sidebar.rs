@@ -271,8 +271,7 @@ impl App {
         match status {
             SessionStatus::Idle => {}
             SessionStatus::Working => {
-                let area = egui::Rect::from_center_size(mark.center(), vec2(12.0, 12.0));
-                egui::Spinner::new().color(p.accent).paint_at(ui, area);
+                theme::paint_spinner(ui, mark.center(), 12.0);
             }
             SessionStatus::NeedsYou => {
                 ui.painter().circle_filled(mark.center(), 4.5, p.accent);

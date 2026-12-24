@@ -20,8 +20,7 @@ impl eframe::App for App {
         self.render(ui);
         if self.running() > 0 {
             // Long tool runs emit nothing; keep the spinner alive.
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(50));
+            ui.ctx().request_repaint_after(crate::app::FRAME);
         }
     }
 
@@ -245,7 +244,8 @@ impl App {
             self.question(ui);
         } else if self.cur().busy {
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(15.0).color(pal(ui).accent));
+                let (rect, _) = ui.allocate_exact_size(vec2(15.0, 15.0), egui::Sense::hover());
+                theme::paint_spinner(ui, rect.center(), 15.0);
                 ui.weak(if self.cur().waiting {
                     "Waiting for another chat to finish"
                 } else {
@@ -410,9 +410,10 @@ fn user_bubble(ui: &mut egui::Ui, m: &logic::UiMsg) {
     let font = egui::FontId::proportional(15.0);
     let full = ui.available_width();
     for b in &m.blocks {
-        let Block::Text(t) = b else { continue };
+        let Block::Text(all) = b else { continue };
+        let t = logic::shown_part(all);
         let max = full * 0.8 - 28.0;
-        let galley = ui.fonts_mut(|f| f.layout(t.clone(), font.clone(), p.text, max));
+        let galley = ui.fonts_mut(|f| f.layout(t.to_string(), font.clone(), p.text, max));
         let w = galley.size().x.ceil() + 1.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -426,6 +427,16 @@ fn user_bubble(ui: &mut egui::Ui, m: &logic::UiMsg) {
                     ui.add(egui::Label::new(RichText::new(t).font(font.clone())).wrap());
                 });
         });
+        if t.len() < all.len() {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::icon_button(ui, Icon::Copy, "Copy the whole message").clicked() {
+                        ui.ctx().copy_text(all.clone());
+                    }
+                    ui.small(RichText::new("Only the start of this long message is shown").weak());
+                });
+            });
+        }
     }
 }
 
@@ -458,10 +469,7 @@ fn card_header(ui: &mut egui::Ui, fold: &mut CollapsingState, title: &str, state
     let y = rect.center().y;
     let at = egui::pos2(rect.left() + 18.0, y);
     match state {
-        ToolUi::Running => {
-            let area = egui::Rect::from_center_size(at, vec2(13.0, 13.0));
-            ui.put(area, egui::Spinner::new().size(13.0).color(p.accent));
-        }
+        ToolUi::Running => theme::paint_spinner(ui, at, 13.0),
         ToolUi::Done => theme::paint_icon(ui.painter(), at, Icon::Check, p.ok),
         ToolUi::Stopped => theme::paint_icon(ui.painter(), at, Icon::Stop, p.muted),
         ToolUi::Failed | ToolUi::Denied | ToolUi::Unfinished => {

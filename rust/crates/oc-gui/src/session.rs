@@ -634,6 +634,32 @@ mod tests {
         out.textures_delta.clear();
     }
 
+    /// Every frame lays the reply out again, so a running chat must leave time
+    /// between frames; `App::ui` asks for the next one.
+    #[test]
+    fn a_running_chat_does_not_redraw_nonstop() {
+        let mut r = rig();
+        r.app.setup = None;
+        crate::theme::install(&r.app.ctx);
+        let a = r.send("hi");
+        r.event(&a, Ev::TextDelta("reply".into()));
+        let (id, name, input) = ("c".into(), "bash".into(), "{}".into());
+        r.event(&a, Ev::ToolStart { id, name, input });
+        assert!(r.app.cur().busy);
+        let ctx = r.app.ctx.clone();
+        let mut delay = None;
+        for i in 0..60 {
+            let input = eframe::egui::RawInput {
+                time: Some(f64::from(i) * 0.05),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| r.app.render(ui));
+            out.textures_delta.clear();
+            delay = out.viewport_output.values().map(|v| v.repaint_delay).min();
+        }
+        assert!(delay.is_some_and(|d| !d.is_zero()), "{delay:?}");
+    }
+
     #[test]
     fn failed_retry_shows_the_old_reply_again() {
         let mut r = rig();
