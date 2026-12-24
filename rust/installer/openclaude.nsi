@@ -75,6 +75,7 @@ BrandingText "OpenClaude ${VERSION}"
     retry:
     Call ${un}IsRunning
     ${If} $0 != "0"
+      System::Call 'kernel32::CloseHandle(p r5)' ; after Retry
       Return
     ${EndIf}
     ${If} $3 != "asked"
@@ -85,6 +86,8 @@ BrandingText "OpenClaude ${VERSION}"
     ${EndIf}
     close:
     DetailPrint "Closing OpenClaude..."
+    ; While this is held the app closes without asking about replies under way.
+    System::Call 'kernel32::CreateMutex(p 0, i 0, t "OpenClaudeClosing") p .r5'
     ; Hidden to the tray, it has no window that taskkill would ask.
     FindWindow $4 "Window Class" "OpenClaude"
     ${If} $4 <> 0
@@ -100,6 +103,7 @@ BrandingText "OpenClaude ${VERSION}"
       Call ${un}IsRunning
       ${If} $0 != "0"
         Sleep 500 ; let Windows release the file
+        System::Call 'kernel32::CloseHandle(p r5)'
         Return
       ${EndIf}
       IntOp $2 $2 + 1
