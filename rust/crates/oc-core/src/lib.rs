@@ -7,6 +7,7 @@ pub mod agents;
 pub mod commands;
 pub mod config;
 pub mod context;
+pub mod diff;
 pub mod history;
 pub mod hooks;
 pub mod jail;

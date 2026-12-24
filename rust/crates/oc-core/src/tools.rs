@@ -247,10 +247,8 @@ fn write_file(path: &str, content: &str) -> Result<String, String> {
 
 /// Exact-string replace: `old_string` must occur exactly once (the TS
 /// `text.split(old_string).length - 1` count, empty needle included).
-fn edit_file(path: &str, old: &str, new: &str) -> Result<String, String> {
-    let f = jail::jail(path).map_err(|e| e.to_string())?;
-    let bytes = std::fs::read(&f).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+pub(crate) fn edited(bytes: &[u8], old: &str, new: &str) -> Result<String, String> {
+    let text = String::from_utf8_lossy(bytes);
     let n = if old.is_empty() {
         text.chars().count()
     } else {
@@ -259,7 +257,13 @@ fn edit_file(path: &str, old: &str, new: &str) -> Result<String, String> {
     if n != 1 {
         return Err(format!("old_string found {n} times; must be exactly 1"));
     }
-    std::fs::write(&f, text.replacen(old, new, 1)).map_err(|e| e.to_string())?;
+    Ok(text.replacen(old, new, 1))
+}
+
+fn edit_file(path: &str, old: &str, new: &str) -> Result<String, String> {
+    let f = jail::jail(path).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&f).map_err(|e| e.to_string())?;
+    std::fs::write(&f, edited(&bytes, old, new)?).map_err(|e| e.to_string())?;
     Ok(format!("Edited {path}"))
 }
 

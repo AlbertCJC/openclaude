@@ -28,6 +28,7 @@ rmcp = { version = "=3.12.1", default-features = false, features = [
 ] }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 http = "1"
+similar = "3"
 
 [dev-dependencies]
 tempfile = "3"
