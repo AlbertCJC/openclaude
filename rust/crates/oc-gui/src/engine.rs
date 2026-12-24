@@ -7,7 +7,9 @@
 //! worker task that takes its commands in order, so stopping or deleting one
 //! chat never makes another wait.
 
-use oc_core::agent::{self, ApprovalCb, AskCb, Event, PrepareOpts, Prepared, Question};
+use oc_core::agent::{
+    self, ApprovalCb, AskCb, Event, PrepareOpts, Prepared, Question, ToolOutcome,
+};
 use oc_core::config::{self, Config, Mode};
 use oc_core::context::{self, CtxStats, Entry, FitOpts};
 use oc_core::diff::{self, FileChange};
@@ -26,8 +28,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 use crate::logic::{
-    self, entries_from_history, new_id, pretty_input, title_from, tool_part, transcript,
-    user_value, with_refs, OverflowAction, TurnRec,
+    self, entries_from_history, new_id, pretty_input, take_exchange, title_from, tool_part,
+    transcript, user_value, with_refs, OverflowAction, ToolUi, TurnRec,
 };
 
 /// UI → engine.
@@ -44,6 +46,8 @@ pub enum Cmd {
         files: Vec<String>,
         /// The chat's folder (not necessarily the config's current one).
         workspace: String,
+        /// Replaces the last exchange, whose prompt this repeats.
+        retry: bool,
     },
     /// Stop this chat's turn, running or waiting (pending approvals and
     /// questions dismiss themselves).
@@ -85,10 +89,9 @@ pub enum Ev {
         id: String,
         name: String,
         output: String,
-        ok: bool,
+        outcome: ToolOutcome,
     },
     /// The turn is waiting on the user; `reply` resolves the approval.
-    #[allow(dead_code)] // not every field has a card in the app yet
     Approval {
         id: String,
         tool: String,
@@ -99,14 +102,12 @@ pub enum Ev {
     },
     /// The turn is waiting on an answer; `id` is the asking tool call's.
     /// `None` or a dropped `reply` dismisses the question.
-    #[allow(dead_code)] // not every field has a card in the app yet
     Question {
         id: String,
         question: Question,
         reply: oneshot::Sender<Option<String>>,
     },
     /// A file tool changed a file (see `oc_core::agent::Event::FileChanged`).
-    #[allow(dead_code)] // not every field has a card in the app yet
     FileChanged {
         path: String,
         before: Option<Vec<u8>>,
@@ -285,7 +286,12 @@ impl LiveTurn {
 
 /// Read the chat and save it with this turn's prompt, before anything else
 /// can go wrong.
-fn open_turn(chat_id: &str, prompt: &str, workspace: &str) -> Result<LiveTurn, String> {
+fn open_turn(
+    chat_id: &str,
+    prompt: &str,
+    workspace: &str,
+    retry: bool,
+) -> Result<LiveTurn, String> {
     // A file that exists but can't be read must not be mistaken for a new chat.
     let chat = match history::load_chat(chat_id) {
         Ok(c) => c,
@@ -296,12 +302,15 @@ fn open_turn(chat_id: &str, prompt: &str, workspace: &str) -> Result<LiveTurn, S
             ))
         }
     };
+    let title = chat.title.is_none().then(|| title_from(prompt));
+    let mut base = chat.messages.unwrap_or_default();
+    let repeated = retry.then(|| take_exchange(&mut base, prompt)).flatten();
     let mut turn = LiveTurn {
         chat_id: chat_id.to_string(),
-        title: chat.title.is_none().then(|| title_from(prompt)),
+        title,
         workspace: workspace.to_string(),
-        base: chat.messages.unwrap_or_default(),
-        user: user_value(&new_id(), prompt),
+        base,
+        user: repeated.unwrap_or_else(|| user_value(&new_id(), prompt)),
         rec: TurnRec::default(),
         saved: 0,
     };
@@ -342,6 +351,7 @@ enum JobKind {
         prompt: String,
         skill: Option<(String, String)>,
         files: Vec<String>,
+        retry: bool,
     },
     Compact,
 }
@@ -437,11 +447,13 @@ async fn supervisor(
                 skill,
                 files,
                 workspace,
+                retry,
             } => {
                 let kind = JobKind::Send {
                     prompt,
                     skill,
                     files,
+                    retry,
                 };
                 let job = Job {
                     turn,
@@ -514,11 +526,12 @@ async fn run_job(
     if let JobKind::Send {
         prompt: typed,
         files,
+        retry,
         ..
     } = &job.kind
     {
         prompt = with_refs(typed, files);
-        match open_turn(chat_id, &prompt, &job.workspace) {
+        match open_turn(chat_id, &prompt, &job.workspace, *retry) {
             Ok(turn) => *lock(&live) = Some(turn),
             Err(e) => {
                 emit(&ev, &repaint, Ev::Error(e));
@@ -722,11 +735,14 @@ async fn run_send(
             id,
             name,
             output,
-            ok,
+            outcome,
         } => {
             if let Some(t) = lock(&sink_live).as_mut() {
                 let (_, input) = t.rec.running.remove(&id).unwrap_or_default();
-                t.rec.parts.push(tool_part(&id, &name, &input, &output, ok));
+                let state = ToolUi::from(outcome);
+                t.rec
+                    .parts
+                    .push(tool_part(&id, &name, &input, &output, &state));
                 if !t.rec.text.is_empty() && !t.rec.text.ends_with('\n') {
                     t.rec.text.push_str("\n\n"); // the next step starts a paragraph
                 }
@@ -739,7 +755,7 @@ async fn run_send(
                     id,
                     name,
                     output,
-                    ok,
+                    outcome,
                 },
             );
         }

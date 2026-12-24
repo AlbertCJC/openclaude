@@ -9,6 +9,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod changes_panel;
 mod composer;
 mod diff_view;
 mod engine;
@@ -18,6 +19,7 @@ mod forms;
 mod logic;
 mod onboarding;
 mod panels;
+mod review;
 mod settings;
 mod shell;
 mod shortcuts;

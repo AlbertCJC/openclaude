@@ -42,6 +42,9 @@ impl App {
         if let Some(why) = self.folder_problem.clone() {
             self.folder_banner(ui, &why);
         }
+        if let Some(todos) = crate::review::latest_todos(&self.msgs) {
+            crate::review::task_list(ui, &todos);
+        }
         self.queued(ui);
         self.slash_menu_ui(ui);
 

@@ -406,6 +406,9 @@ pub struct Config {
     /// Desktop only: look for a newer version once a day (on unless `false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_updates: Option<bool>,
+    /// Desktop only: every tool card open and in full (Ctrl+O).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_tool_details: Option<bool>,
     /// Desktop only: `light` or `dark`; otherwise the system's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
@@ -461,6 +464,7 @@ impl Default for Config {
             embedding_model: None,
             memory: None,
             check_updates: None,
+            show_tool_details: None,
             theme: None,
             extra: Map::new(),
         }

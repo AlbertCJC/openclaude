@@ -5,6 +5,7 @@
 use oc_core::commands::{self, Command};
 use oc_core::config::{self, Config, Effort, Mode};
 use oc_core::context::CtxStats;
+use oc_core::diff::FileChange;
 use oc_core::history::{self, Chat, ChatSummary};
 use oc_core::jail;
 use oc_core::memory;
@@ -20,6 +21,7 @@ use crate::logic::{
     Block, ChatFolder, ChatLoads, Queue, QueueItem, Recall, Role, ToolUi, UiMsg, HISTORY_CAP,
     QUEUE_CAP,
 };
+use crate::review::{PendingQuestion, ReviewState};
 use crate::transcript::Heights;
 use eframe::egui;
 use egui_commonmark::CommonMarkCache;
@@ -28,6 +30,9 @@ pub struct PendingApproval {
     pub id: String,
     pub tool: String,
     pub pretty: String,
+    /// The diff to approve, for a write that would succeed.
+    pub change: Option<FileChange>,
+    pub new_file: bool,
     pub reply: oneshot::Sender<Decision>,
 }
 
@@ -87,6 +92,7 @@ pub struct App {
     was_busy: bool,
     drain_local: bool,
     pub pending: Option<PendingApproval>,
+    pub review: ReviewState,
 
     pub note: Option<String>,
     pub error: Option<String>,
@@ -177,6 +183,7 @@ impl App {
             was_busy: false,
             drain_local: false,
             pending: None,
+            review: Default::default(),
             note,
             error: None,
             meter: None,
@@ -215,12 +222,26 @@ impl App {
 
     pub fn poll_engine(&mut self) {
         for marked in self.engine.poll() {
+            // A write happened whether or not its turn is still wanted.
+            if let Ev::FileChanged {
+                path,
+                before,
+                after,
+                omitted,
+            } = marked.ev
+            {
+                if let Some(chat) = &marked.chat_id {
+                    self.review.record(chat, path, before, after, omitted);
+                }
+                continue;
+            }
             // A cancelled/switched-away turn's late events are dropped.
             if marked.turn != 0 && marked.turn != self.turn_seq {
                 continue;
             }
             match marked.ev {
                 // One chat on screen for now: nothing queues behind another.
+                // Recorded above.
                 Ev::Waiting | Ev::Started | Ev::FileChanged { .. } => {}
                 Ev::TextDelta(t) => self.on_text(t),
                 Ev::ToolStart { id, name, input } => self.on_tool_start(id, name, input),
@@ -228,21 +249,27 @@ impl App {
                     id,
                     name,
                     output,
-                    ok,
-                } => self.on_tool_end(id, name, output, ok),
+                    outcome,
+                } => self.on_tool_end(id, name, output, outcome.into()),
                 Ev::Approval {
                     id,
                     tool,
                     pretty_input,
+                    change,
                     reply,
-                    ..
                 } => {
+                    let ws = std::path::Path::new(&self.chat_workspace);
+                    let new_file = change.as_ref().is_some_and(|c| !ws.join(&c.path).exists());
+                    self.review.reason.clear();
+                    self.uncover_chat();
                     // Only one ask at a time; a replaced card drops its
                     // sender, which denies the older ask.
                     self.pending = Some(PendingApproval {
                         id,
                         tool,
                         pretty: pretty_input,
+                        change,
+                        new_file,
                         reply,
                     });
                 }
@@ -257,6 +284,7 @@ impl App {
                     self.live_used = None;
                     self.busy = false;
                     self.pending = None;
+                    self.review.question = None;
                     self.refresh_chats();
                 }
                 Ev::Error(m) => self.error = Some(m),
@@ -265,8 +293,19 @@ impl App {
                     self.meter = Some(stats);
                     self.refresh_chats();
                 }
-                // No card for it yet: dropping the reply dismisses it.
-                Ev::Question { .. } => {}
+                Ev::Question {
+                    id,
+                    question,
+                    reply,
+                } => {
+                    self.review.answer.clear();
+                    self.uncover_chat();
+                    self.review.question = Some(PendingQuestion {
+                        id,
+                        question,
+                        reply,
+                    });
+                }
                 Ev::Saved => {
                     self.refresh_chats();
                     // Reopened before the stopped turn was written: show it.
@@ -394,7 +433,7 @@ impl App {
         });
     }
 
-    fn on_tool_end(&mut self, id: String, name: String, output: String, ok: bool) {
+    fn on_tool_end(&mut self, id: String, name: String, output: String, end: ToolUi) {
         self.ensure_assistant();
         let last = self.msgs.last_mut().expect("assistant message exists");
         if let Some(b) = last
@@ -406,7 +445,7 @@ impl App {
                 state, output: o, ..
             } = b
             {
-                *state = if ok { ToolUi::Done } else { ToolUi::Denied };
+                *state = end;
                 *o = output;
             }
             return;
@@ -415,7 +454,7 @@ impl App {
             call_id: id,
             name,
             input: String::new(),
-            state: if ok { ToolUi::Done } else { ToolUi::Denied },
+            state: end,
             output,
         });
     }
@@ -478,7 +517,38 @@ impl App {
             skill,
             files,
             workspace: self.chat_workspace.clone(),
+            retry: std::mem::take(&mut self.review.retrying),
         });
+    }
+
+    /// Send the last prompt again, in place of its reply.
+    pub fn retry(&mut self) {
+        if self.busy || self.folder_problem.is_some() {
+            return;
+        }
+        let Some(prompt) = logic::retry_prompt(&self.msgs).map(str::to_string) else {
+            return;
+        };
+        let end = self.msgs.len();
+        self.review.retrying = true;
+        if self.deliver(prompt, Vec::new()) {
+            self.msgs.drain(end - 2..end);
+        }
+        self.review.retrying = false;
+    }
+
+    /// A card that needs an answer mustn't wait behind the changes panel.
+    fn uncover_chat(&mut self) {
+        if crate::changes_panel::narrow(&self.ctx) {
+            self.review.panel_open = false;
+        }
+    }
+
+    /// Every tool card open and in full, or one line each.
+    pub fn toggle_tool_details(&mut self) {
+        let on = self.cfg.show_tool_details != Some(true);
+        self.update_cfg(|c| c.show_tool_details = Some(on));
+        self.heights.clear(); // off-screen messages change height too
     }
 
     /// Port of `submit`: queue while busy (#68), else deliver.
@@ -755,7 +825,8 @@ impl App {
         self.busy = false;
         self.queue.pause();
         // Dropped reply = denied; that call never started.
-        let unanswered = self.pending.take().map(|p| p.id);
+        let asked = self.review.question.take().map(|q| q.id);
+        let unanswered = self.pending.take().map(|p| p.id).or(asked);
         for b in self.msgs.iter_mut().flat_map(|m| m.blocks.iter_mut()) {
             if let Block::Tool {
                 call_id,
@@ -765,7 +836,7 @@ impl App {
             } = b
             {
                 if *state == ToolUi::Running {
-                    *state = ToolUi::Denied;
+                    *state = ToolUi::Stopped;
                     let why = if unanswered.as_ref() == Some(call_id) {
                         logic::NOT_RUN_TOOL
                     } else {
@@ -780,6 +851,7 @@ impl App {
 
     pub fn new_chat(&mut self) {
         self.stop();
+        self.review.reset();
         self.chat_id = new_id();
         self.window_caps.clear();
         self.chat_workspace = self.cfg.workspace.clone();
@@ -808,6 +880,7 @@ impl App {
             }
         };
         self.stop();
+        self.review.reset();
         self.queue = Queue::default();
         self.chat_id = c.id.clone();
         let exists = |p: &str| std::path::Path::new(p).is_dir();
@@ -854,6 +927,7 @@ impl App {
         self.engine.send(Cmd::Delete {
             chat_id: id.to_string(),
         });
+        self.review.forget(id);
         self.chat_loads.forget(id);
         self.chats.retain(|c| c.id != id);
         self.regroup();

@@ -217,6 +217,7 @@ impl Rig {
             prompt: prompt.into(),
             skill: None,
             files: vec![],
+            retry: false,
             workspace: folder.to_string_lossy().into_owned(),
         });
     }
@@ -409,6 +410,7 @@ fn turn_runs_in_the_chats_folder() {
         skill: None,
         files: vec![],
         workspace: own_path.clone(),
+        retry: false,
     });
     rig.turn_done();
     assert!(own.path().join("a.txt").exists());
@@ -915,4 +917,33 @@ fn approval_carries_the_diff_and_the_write_is_reported() {
         false,
     );
     assert_eq!(reported, Some(want));
+}
+
+#[test]
+fn retry_does_not_repeat_the_prompt() {
+    let server = serve(|n, _| {
+        text(if n == 1 {
+            "first answer"
+        } else {
+            "second answer"
+        })
+    });
+    let rig = Rig::new(&server);
+    rig.send("go");
+    rig.turn_done();
+    rig.engine.send(Cmd::Send {
+        turn: 2,
+        chat_id: "c1".into(),
+        prompt: "go".into(),
+        skill: None,
+        files: vec![],
+        workspace: rig.ws.path().to_string_lossy().into_owned(),
+        retry: true,
+    });
+    rig.turn_done();
+    let msgs = saved();
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
+    assert_eq!(msgs[1]["parts"][0]["text"], "second answer");
+    let sent = server.seen.lock().unwrap()[1].clone();
+    assert!(!sent.contains("first answer"), "{sent}");
 }

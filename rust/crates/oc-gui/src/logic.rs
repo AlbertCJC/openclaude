@@ -3,12 +3,14 @@
 //! `chats/*.json` UIMessage transcript ⇄ model-message conversion. Every
 //! rule here is unit-tested headlessly.
 
+use oc_core::agent::ToolOutcome;
 use oc_core::commands::Command;
 use oc_core::context::{self, Entry};
 use oc_core::history::ChatSummary;
 use oc_core::provider::{Msg, ToolCall};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::ops::Range;
 
 /// #68: queued messages kept while a turn is busy; the oldest drops first.
 pub const QUEUE_CAP: usize = 5;
@@ -298,15 +300,47 @@ pub fn assistant_value(id: &str, text: &str, tools: &[Value]) -> Value {
 
 /// A `tool-<name>` part in the state the TS transcript uses, so both
 /// engines can read the same chat file.
-pub fn tool_part(call_id: &str, name: &str, input: &str, output: &str, ok: bool) -> Value {
+pub fn tool_part(call_id: &str, name: &str, input: &str, output: &str, state: &ToolUi) -> Value {
     let parsed = serde_json::from_str::<Value>(input).unwrap_or(Value::Null);
-    json!({
+    let done = *state == ToolUi::Done;
+    let mut part = json!({
         "type": format!("tool-{name}"),
         "toolCallId": call_id,
-        "state": if ok { "output-available" } else { "output-denied" },
+        "state": if done { "output-available" } else { "output-denied" },
         "input": parsed,
         "output": output,
-    })
+    });
+    // `state` stays the AI SDK's, which the web reads; why it didn't succeed
+    // rides beside it.
+    let why = match state {
+        ToolUi::Failed => Some("failed"),
+        ToolUi::Denied => Some("denied"),
+        ToolUi::Stopped => Some("stopped"),
+        ToolUi::Running | ToolUi::Done | ToolUi::Unfinished => None,
+    };
+    if let Some(why) = why {
+        part["outcome"] = why.into();
+    }
+    part
+}
+
+/// A stored part's state. Chats saved before `outcome`, and the web's, say less.
+fn part_state(p: &Value) -> ToolUi {
+    let str_of = |k: &str| p.get(k).and_then(Value::as_str);
+    match str_of("state") {
+        Some("output-available") => ToolUi::Done,
+        Some("output-error") => ToolUi::Failed,
+        Some("output-denied") => match str_of("outcome") {
+            Some("failed") => ToolUi::Failed,
+            Some("denied") => ToolUi::Denied,
+            Some("stopped") => ToolUi::Stopped,
+            _ if matches!(str_of("output"), Some(STOPPED_TOOL | NOT_RUN_TOOL)) => ToolUi::Stopped,
+            // The web records an answered approval only for a real no.
+            _ if p.get("approval").is_some() => ToolUi::Denied,
+            _ => ToolUi::Unfinished,
+        },
+        _ => ToolUi::Running,
+    }
 }
 
 /// What a tool call that was cut off mid-run reports: it may have changed
@@ -339,7 +373,7 @@ pub fn transcript(base: &[Value], user: &Value, rec: &TurnRec) -> Vec<Value> {
         } else {
             STOPPED_TOOL
         };
-        tool_part(id, name, input, why, false)
+        tool_part(id, name, input, why, &ToolUi::Stopped)
     }));
     let mut out = base.to_vec();
     out.push(user.clone());
@@ -476,7 +510,24 @@ pub enum Role {
 pub enum ToolUi {
     Running,
     Done,
+    /// It ran, or tried to, and reported an error.
+    Failed,
+    /// The user, a rule or a hook said no.
     Denied,
+    /// Cut off by Stop.
+    Stopped,
+    /// Didn't succeed, in a chat saved before the three were told apart.
+    Unfinished,
+}
+
+impl From<ToolOutcome> for ToolUi {
+    fn from(o: ToolOutcome) -> Self {
+        match o {
+            ToolOutcome::Done => ToolUi::Done,
+            ToolOutcome::Failed => ToolUi::Failed,
+            ToolOutcome::Denied => ToolUi::Denied,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -521,16 +572,12 @@ pub fn ui_from_value(v: &Value) -> Option<UiMsg> {
                 p.get("text").and_then(Value::as_str).unwrap_or("").into(),
             ));
         } else if let Some(name) = ty.strip_prefix("tool-") {
-            let state = match p.get("state").and_then(Value::as_str) {
-                Some("output-available") => ToolUi::Done,
-                Some("output-denied") => ToolUi::Denied,
-                _ => ToolUi::Running,
-            };
+            let state = part_state(p);
             let input = match p.get("input") {
                 Some(v) if !v.is_null() => serde_json::to_string(v).unwrap_or_default(),
                 _ => "{}".to_string(),
             };
-            let output = match p.get("output") {
+            let output = match p.get("output").or_else(|| p.get("errorText")) {
                 Some(Value::String(s)) => s.clone(),
                 Some(v) if !v.is_null() => v.to_string(),
                 _ => String::new(),
@@ -678,6 +725,16 @@ pub fn tool_title(name: &str, input: &str, done: bool) -> String {
         "web_search" => ("Searched the web for", "Search the web for", "query"),
         "web_fetch" => ("Opened", "Open", "url"),
         "skill" => ("Used the skill", "Use the skill", "name"),
+        "ask_user" => ("Asked", "Ask", "question"),
+        "todo_write" => {
+            return if done {
+                "Updated tasks"
+            } else {
+                "Update tasks"
+            }
+            .into()
+        }
+        "exit_plan_mode" => return "Plan".into(),
         "list_files" => return if done { "Listed files" } else { "List files" }.into(),
         _ => ("", "", ""),
     };
@@ -690,13 +747,89 @@ pub fn tool_title(name: &str, input: &str, done: bool) -> String {
     })
 }
 
-/// The label on a card whose tool didn't succeed. It may have been refused,
-/// failed, or stopped halfway, so it must not claim that nothing ran.
+/// The label on a card whose tool didn't succeed. An old chat doesn't say why,
+/// so it must not claim that nothing ran.
 pub fn tool_note(state: &ToolUi) -> &'static str {
     match state {
-        ToolUi::Denied => "Not completed",
+        ToolUi::Failed => "Failed",
+        ToolUi::Denied => "Denied",
+        ToolUi::Stopped => "Stopped",
+        ToolUi::Unfinished => "Not completed",
         ToolUi::Running | ToolUi::Done => "",
     }
+}
+
+/// How a reply's blocks are drawn.
+#[derive(Debug, PartialEq)]
+pub enum BlockGroup {
+    One(usize),
+    /// Two or more reads in a row, under one line.
+    Reads(Range<usize>),
+}
+
+/// Only reads are grouped: writes and commands each stay in view, and so does
+/// a read that didn't succeed.
+pub fn group_tools(blocks: &[Block]) -> Vec<BlockGroup> {
+    let read = |b: &Block| {
+        matches!(b, Block::Tool { name, state, .. }
+            if name == "read_file" && matches!(state, ToolUi::Running | ToolUi::Done))
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < blocks.len() {
+        let n = blocks[i..].iter().take_while(|b| read(b)).count();
+        if n > 1 {
+            out.push(BlockGroup::Reads(i..i + n));
+            i += n;
+        } else {
+            out.push(BlockGroup::One(i));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The prompt Retry would send again: the one before the last reply, and only
+/// if that reply ran no tools, so nothing happens twice.
+pub fn retry_prompt(msgs: &[UiMsg]) -> Option<&str> {
+    let [.., user, reply] = msgs else {
+        return None;
+    };
+    let text_only = reply.blocks.iter().all(|b| matches!(b, Block::Text(_)));
+    if user.role != Role::User || reply.role != Role::Assistant || !text_only {
+        return None;
+    }
+    match user.blocks.first() {
+        Some(Block::Text(t)) => Some(t),
+        _ => None,
+    }
+}
+
+/// For a retry: take the last exchange off a chat's stored messages and hand
+/// back its prompt message, to be saved again rather than twice. A reply that
+/// ran tools stays.
+pub fn take_exchange(messages: &mut Vec<Value>, prompt: &str) -> Option<Value> {
+    let role = |m: &Value| m.get("role").and_then(Value::as_str).map(str::to_string);
+    let parts = |m: &Value| m.get("parts").and_then(Value::as_array).cloned();
+    let mut keep = messages.len();
+    let last = messages.last()?;
+    if role(last).as_deref() == Some("assistant") {
+        let ran_tools = parts(last)?.iter().any(|p| {
+            let ty = p.get("type").and_then(Value::as_str);
+            ty.is_some_and(|t| t.starts_with("tool-"))
+        });
+        if ran_tools {
+            return None;
+        }
+        keep -= 1;
+    }
+    let user = messages.get(keep.checked_sub(1)?)?;
+    if role(user).as_deref() != Some("user") || text_of(&parts(user)?) != prompt {
+        return None;
+    }
+    let user = user.clone();
+    messages.truncate(keep - 1);
+    Some(user)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -921,7 +1054,7 @@ mod tests {
             "bash",
             r#"{"command":"ls"}"#,
             "file.txt",
-            true,
+            &ToolUi::Done,
         )];
         let asst = assistant_value("a1", "done", &tools);
         let msgs = to_model_msgs(&[user, asst]);
@@ -960,8 +1093,8 @@ mod tests {
             "a1",
             "",
             &[
-                tool_part("c1", "bash", "{}", "x", true),
-                tool_part("c2", "bash", "{}", "y", true),
+                tool_part("c1", "bash", "{}", "x", &ToolUi::Done),
+                tool_part("c2", "bash", "{}", "y", &ToolUi::Done),
             ],
         );
         let entries = entries_from_history(&[user_value("u1", "go"), asst.clone()]);
@@ -978,8 +1111,20 @@ mod tests {
             "a1",
             "done",
             &[
-                tool_part("c1", "bash", r#"{"command":"ls"}"#, "file.txt", true),
-                tool_part("c2", "write_file", "{}", "User denied the tool call", false),
+                tool_part(
+                    "c1",
+                    "bash",
+                    r#"{"command":"ls"}"#,
+                    "file.txt",
+                    &ToolUi::Done,
+                ),
+                tool_part(
+                    "c2",
+                    "write_file",
+                    "{}",
+                    "User denied the tool call",
+                    &ToolUi::Denied,
+                ),
             ],
         );
         let u = ui_from_value(&user).unwrap();
@@ -1063,7 +1208,7 @@ mod tests {
 
     #[test]
     fn partial_turn_keeps_tools_and_text() {
-        let part = tool_part("t", "bash", "{}", "out", true);
+        let part = tool_part("t", "bash", "{}", "out", &ToolUi::Done);
         let rec = TurnRec {
             text: "working".into(),
             parts: vec![part.clone()],
@@ -1201,7 +1346,8 @@ mod tests {
 
     #[test]
     fn an_unfinished_tool_does_not_claim_it_never_ran() {
-        assert_eq!(tool_note(&ToolUi::Denied), "Not completed");
+        assert_eq!(tool_note(&ToolUi::Unfinished), "Not completed");
+        assert_eq!(tool_note(&ToolUi::Stopped), "Stopped");
         assert_eq!(tool_note(&ToolUi::Done), "");
     }
 
@@ -1255,5 +1401,111 @@ mod tests {
         q.pause();
         q.remove(0);
         assert!(!q.is_paused(), "an emptied queue starts fresh");
+    }
+
+    fn tool(name: &str, state: ToolUi) -> Block {
+        Block::Tool {
+            call_id: "c".into(),
+            name: name.into(),
+            input: "{}".into(),
+            state,
+            output: String::new(),
+        }
+    }
+
+    #[test]
+    fn consecutive_reads_group() {
+        use BlockGroup::{One, Reads};
+        use ToolUi::{Done, Failed, Running};
+        let read = || tool("read_file", Done);
+        assert_eq!(
+            group_tools(&[read(), read(), tool("read_file", Running)]),
+            [Reads(0..3)]
+        );
+        assert_eq!(
+            group_tools(&[read(), Block::Text("x".into()), read()]),
+            [One(0), One(1), One(2)]
+        );
+        for name in ["write_file", "edit_file", "bash"] {
+            let two = [tool(name, Done), tool(name, Done)];
+            assert_eq!(group_tools(&two), [One(0), One(1)], "{name}");
+        }
+        let with_failure = [read(), read(), tool("read_file", Failed), read()];
+        assert_eq!(group_tools(&with_failure), [Reads(0..2), One(2), One(3)]);
+    }
+
+    #[test]
+    fn saved_outcomes_are_told_apart() {
+        let back = |part: Value| {
+            let v = json!({ "id": "m", "role": "assistant", "parts": [part] });
+            match ui_from_value(&v).unwrap().blocks.remove(0) {
+                Block::Tool { state, output, .. } => (state, output),
+                Block::Text(_) => panic!("text"),
+            }
+        };
+        for state in [
+            ToolUi::Done,
+            ToolUi::Failed,
+            ToolUi::Denied,
+            ToolUi::Stopped,
+        ] {
+            let part = tool_part("c", "bash", "{}", "o", &state);
+            // The web knows these two states only.
+            assert!(matches!(
+                part["state"].as_str(),
+                Some("output-available" | "output-denied")
+            ));
+            assert_eq!(back(part).0, state);
+        }
+        let old = |output: &str| {
+            json!({ "type": "tool-bash", "toolCallId": "c", "state": "output-denied",
+                    "input": {}, "output": output })
+        };
+        assert_eq!(back(old("boom")).0, ToolUi::Unfinished);
+        assert_eq!(back(old(STOPPED_TOOL)).0, ToolUi::Stopped);
+        assert_eq!(back(old(NOT_RUN_TOOL)).0, ToolUi::Stopped);
+        // The web's own chats.
+        let web = json!({ "type": "tool-bash", "toolCallId": "c", "state": "output-error",
+                          "input": {}, "errorText": "bad" });
+        assert_eq!(back(web), (ToolUi::Failed, "bad".to_string()));
+        let web = json!({ "type": "tool-bash", "toolCallId": "c", "state": "output-denied",
+                          "input": {}, "approval": { "id": "a", "approved": false } });
+        assert_eq!(back(web).0, ToolUi::Denied);
+    }
+
+    #[test]
+    fn retry_replaces_the_last_exchange_only() {
+        let user = user_value("u", "hi");
+        let answer = assistant_value("a", "yo", &[]);
+        let earlier = user_value("u0", "hi");
+        let mut msgs = vec![earlier.clone(), user.clone(), answer];
+        assert_eq!(take_exchange(&mut msgs, "hi"), Some(user.clone()));
+        assert_eq!(msgs, std::slice::from_ref(&earlier));
+        // No reply: just the prompt.
+        let mut msgs = vec![earlier.clone(), user.clone()];
+        assert_eq!(take_exchange(&mut msgs, "hi"), Some(user.clone()));
+        assert_eq!(msgs.len(), 1);
+        let ran = tool_part("c", "bash", "{}", "o", &ToolUi::Done);
+        let mut msgs = vec![user.clone(), assistant_value("a", "", &[ran])];
+        assert_eq!(take_exchange(&mut msgs, "hi"), None);
+        assert_eq!(msgs.len(), 2);
+        let mut msgs = vec![user];
+        assert_eq!(take_exchange(&mut msgs, "something else"), None);
+        assert_eq!(msgs.len(), 1);
+    }
+
+    #[test]
+    fn retry_is_offered_only_without_tools() {
+        let msg = |role, blocks| UiMsg {
+            id: "m".into(),
+            role,
+            blocks,
+        };
+        let user = msg(Role::User, vec![Block::Text("hi".into())]);
+        let text = msg(Role::Assistant, vec![Block::Text("yo".into())]);
+        let ran = msg(Role::Assistant, vec![tool("bash", ToolUi::Done)]);
+        assert_eq!(retry_prompt(&[user.clone(), text]), Some("hi"));
+        assert_eq!(retry_prompt(&[user.clone(), ran]), None);
+        assert_eq!(retry_prompt(&[user]), None);
     }
 }
