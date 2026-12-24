@@ -578,7 +578,7 @@ impl App {
         let sent = self.deliver(&id, prompt, Vec::new());
         let s = self.cur_mut();
         if sent {
-            s.review.replaced = s.msgs.drain(end - 2..end).last();
+            s.review.replaced = s.msgs.drain(end - 2..end).next_back();
         }
         s.review.retrying = false;
     }
