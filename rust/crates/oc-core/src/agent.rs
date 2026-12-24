@@ -1,6 +1,6 @@
 //! The agent loop — `prepare` (system prompt + tool registry + policy ctx) and
-//! one turn of stream → approve → execute → continue, capped at 20 steps
-//! (`stopWhen: isStepCount(20)`).
+//! one turn of stream → approve → execute → continue, in rounds of 20 steps
+//! (`roundsDone` in lib/context.ts; see [`Rounds`]).
 //!
 //! Approval design (#20 port): a call that `Ask`s does NOT execute; the caller's
 //! approval callback answers (CLI: y/N on stdin, tests: scripted answers), an
@@ -15,8 +15,11 @@
 //! no one to approve" — exactly like lib/schedule.ts's toolApproval wrapper.
 
 use crate::agents::{self, AgentDef};
-use crate::config::{effective_window, Config, Effort, Mode};
-use crate::context::{is_overflow, message_tokens, tokens, trim_all_tools, trim_step};
+use crate::config::{Config, Effort, Mode};
+use crate::context::{
+    chat_window, first_notice, is_overflow, latest_todos, message_tokens, read_output, tokens,
+    trim_all_tools, trim_step,
+};
 use crate::diff::{shown_path, MAX_DIFF_BYTES};
 use crate::hooks::{self, HookEvent, HookResult};
 use crate::jail::{self, jail, unsafe_workspace, with_workspace};
@@ -24,7 +27,7 @@ use crate::mcp::{self, McpServer, McpStatus};
 use crate::memory::{self, Embed};
 use crate::plugins;
 use crate::policy::{approval_policy, Decision, PolicyCtx};
-use crate::prompt::build_system;
+use crate::prompt::{build_system, DOC_CUT, PROMPT_SIZES};
 use crate::provider::{
     fresh_call_id, ChatClient, Completion, Msg, ProviderError, ToolCall, ToolDef,
 };
@@ -143,6 +146,8 @@ pub struct Prepared {
     /// and tool schemas), in tokens: what `trim_step` fits the turn into.
     pub window: u64,
     pub overhead: u64,
+    /// Something to tell the user about this chat's prompt, once.
+    pub notice: Option<String>,
 }
 
 #[derive(Default, Clone)]
@@ -203,7 +208,6 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
     };
 
     let ask = opts.ask.filter(|_| !opts.headless);
-    let mut system = build_system(c, ask.is_some());
     let listed_skills = skills::list_skills(c);
     let grants: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     if let Some(name) = &opts.skill {
@@ -222,9 +226,10 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
         .filter(|s| s.always && s.model && (ask.is_some() || s.name != "idea-first"))
         .map(|s| s.name.clone())
         .collect();
+    let mut always_text = String::new();
     if !always.is_empty() {
         let c = c.clone();
-        let text = jail::blocking(move || {
+        always_text = jail::blocking(move || {
             let mut budget = 4000usize;
             let mut out = String::new();
             for name in always {
@@ -239,22 +244,43 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
         })
         .await
         .map_err(|e| e.to_string())?;
-        system.push_str(&text);
     }
     let listed: Vec<&skills::Skill> = listed_skills
         .iter()
         .filter(|s| s.model && !s.always)
         .collect();
-    if !listed.is_empty() {
-        system.push_str("\n\n# Skills\nWhen a task matches one of these, call the skill tool with its name (and args) before acting:\n");
-        system.push_str(
-            &listed
-                .iter()
-                .map(|s| format!("- {}: {}", s.name, s.description))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
+    let skill_list = |n: usize| {
+        if listed.is_empty() {
+            return String::new();
+        }
+        let lines: String = listed
+            .iter()
+            .map(|s| match s.description.char_indices().nth(n) {
+                _ if n == 0 => format!("\n- {}", s.name),
+                Some((end, _)) => format!("\n- {}: {}…", s.name, &s.description[..end]),
+                None => format!("\n- {}: {}", s.name, s.description),
+            })
+            .collect();
+        format!("\n\n# Skills\nWhen a task matches one of these, call the skill tool with its name (and args) before acting:{lines}")
+    };
+    // Compaction can't shrink any of this, so it gets a quarter of the window:
+    // window / 4 tokens is about `window` chars.
+    let chat = opts.chat_id.as_deref();
+    let window = chat_window(
+        c,
+        chat.and_then(|id| crate::history::load_chat(id).ok())
+            .as_ref(),
+    );
+    let mut system = String::new();
+    for (desc, docs) in PROMPT_SIZES {
+        system = build_system(c, ask.is_some(), docs) + &always_text + &skill_list(desc);
+        if system.len() as u64 <= window {
+            break;
+        }
     }
+    let notice = (!prompt.is_empty() && system.contains(DOC_CUT))
+        .then(|| format!("This model's context window is small ({window} tokens), so your CLAUDE.md or memory files were shortened to fit. A model with a larger window gets them in full."))
+        .and_then(|n| first_notice(chat, n));
     let hook_ctx = [session_ctx.as_str(), prompt_hook.context.as_str()]
         .into_iter()
         .filter(|s| !s.is_empty())
@@ -345,6 +371,7 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
     ));
     dynamic.push(memory_save_tool(c, embed.clone()));
     dynamic.push(memory_search_tool(c, embed.clone()));
+    dynamic.push(read_output_tool());
     for (full, def) in &mcp.tools {
         if let Some((server, raw)) = split_mcp_name(&servers, full) {
             dynamic.push(mcp_tool(full, def, &server, &raw));
@@ -356,7 +383,8 @@ async fn prepare_scoped(c: &Config, prompt: &str, opts: PrepareOpts) -> Result<P
         tool_count += tools::question_tool_defs().len();
     }
     Ok(Prepared {
-        window: effective_window(c, &c.model),
+        window,
+        notice,
         overhead: tokens(system.len()) + tool_count as u64 * 120,
         system,
         policy: PolicyCtx {
@@ -738,6 +766,29 @@ fn memory_search_tool(c: &Config, embed: Option<Arc<Embed>>) -> (ToolDef, DynToo
     )
 }
 
+/// The `read_output` tool: what `trim_step` and `shrink` cut, on demand.
+fn read_output_tool() -> (ToolDef, DynTool) {
+    (
+        ToolDef {
+            name: "read_output".into(),
+            description: "Read the full version of a text that was trimmed to save context. The id is in the trim note; long texts come in sections, so use offset to read on.".into(),
+            parameters: obj(
+                json!({
+                    "id": { "type": "string" },
+                    "offset": { "type": "integer", "minimum": 0 }
+                }),
+                &["id"],
+            ),
+        },
+        Arc::new(|input: Value| {
+            let id = input.get("id").and_then(Value::as_str).unwrap_or_default();
+            let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let out = read_output(id, offset as usize);
+            Box::pin(async move { Ok(out) })
+        }),
+    )
+}
+
 /// `mcp__<server>__<tool>` -> (config key, raw tool name). The config key is
 /// the cache identity; the longest matching server name wins, so a server
 /// named `fx` never steals `fx__srv`'s tools.
@@ -783,10 +834,55 @@ pub struct TurnResult {
     pub steps: usize,
 }
 
+/// Steps in a round, and rounds in a turn.
 const MAX_STEPS: usize = 20;
+const MAX_ROUNDS: usize = 5;
+
+/// Whether a turn may go on after a round: only while tasks are open and the
+/// round completed one, so a model going in circles still stops at 20 steps.
+#[derive(Default)]
+struct Rounds {
+    /// Tasks already completed when the round began.
+    done: HashSet<String>,
+    /// The round's last task list, if it wrote one.
+    last: Option<Vec<tools::Todo>>,
+    progressed: bool,
+}
+
+impl Rounds {
+    fn new(before: Option<Vec<tools::Todo>>) -> Self {
+        let mut r = Rounds::default();
+        r.begin(before.unwrap_or_default());
+        r
+    }
+
+    fn begin(&mut self, list: Vec<tools::Todo>) {
+        let done = list.into_iter().filter(|t| !t.open());
+        self.done = done.map(|t| t.content).collect();
+        self.last = None;
+        self.progressed = false;
+    }
+
+    fn saw(&mut self, list: Vec<tools::Todo>) {
+        self.progressed |= list
+            .iter()
+            .any(|t| !t.open() && !self.done.contains(&t.content));
+        self.last = Some(list);
+    }
+
+    /// Ends the round; true starts the next.
+    fn go_on(&mut self) -> bool {
+        let Some(list) = self.last.take() else {
+            return false;
+        };
+        let more = self.progressed && list.iter().any(tools::Todo::open);
+        self.begin(list);
+        more
+    }
+}
 
 /// One user turn: stream, run/approve/execute tool calls, repeat until the
-/// model answers with text only or the step cap hits. Stop (#76) fires when
+/// model answers with text only or its rounds are used up. Stop (#76) fires when
 /// the turn finishes (fire and forget).
 pub async fn run_turn(
     client: &ChatClient,
@@ -830,8 +926,10 @@ async fn run_steps(
     let mut text = String::new();
     let mut steps = 0;
     let mut window = prepared.window;
+    let mut rounds = Rounds::new(latest_todos(prepared.prior.iter()));
 
-    for _ in 0..MAX_STEPS {
+    while steps == 0 || steps % MAX_STEPS != 0 || (steps < MAX_STEPS * MAX_ROUNDS && rounds.go_on())
+    {
         steps += 1;
         // Only what is sent gets trimmed; `messages` keeps the full results.
         let trimmed = trim_step(window, prepared.overhead, &messages);
@@ -879,11 +977,26 @@ async fn run_steps(
         messages.push(assistant_msg(&completion));
         for call in &completion.tool_calls {
             let content = run_call(call, prepared, approval, &mut used, &mut mode).await;
+            if call.name == "todo_write" {
+                let input = serde_json::from_str(&call.arguments).unwrap_or_default();
+                if let Some(list) = tools::todo_list(&input) {
+                    rounds.saw(list);
+                }
+            }
             messages.push(Msg::Tool {
                 tool_call_id: call.id.clone(),
                 content,
             });
         }
+    }
+    // Scheduled and command-line runs have no one to send "continue".
+    if prepared.ask.is_some() {
+        let note = format!(
+            "Stopped after {steps} steps, so this may be unfinished. Send \"continue\" to go on."
+        );
+        let gap = if text.is_empty() { "" } else { "\n\n" };
+        on_text(&format!("{gap}{note}"));
+        text = format!("{text}{gap}{note}");
     }
     fire_stop(prepared);
     Ok(TurnResult { text, steps })
@@ -2238,8 +2351,9 @@ mod tests {
         let chat = prepare(&cfg, "hi", ask.clone()).await.expect("prepare");
         assert!(
             chat.system.contains("# Default skill: idea-first")
-                && chat.system.contains("# Default skill: using-skills"),
-            "idea-first fits the always-on budget"
+                && chat.system.contains("# Default skill: using-skills")
+                && chat.system.contains("# Default skill: working-rules"),
+            "the bundled always-on skills fit the budget together"
         );
         let scheduled = PrepareOpts {
             headless: true,
@@ -2674,8 +2788,12 @@ mod tests {
     async fn overflow_mid_turn_resumes_the_step() {
         let ws = workspace();
         std::fs::write(ws.path().join("big.txt"), "z".repeat(18_000)).unwrap();
+        let prepared = prepare(&config(&ws), "go", PrepareOpts::default())
+            .await
+            .unwrap();
+        // Room for the prompt and tools, not for the 18,000 chars read on top.
         let mock = capped_mock(
-            22_000,
+            prepared.system.len() + 20_000,
             vec![
                 tool_turn(&[
                     (
@@ -2688,9 +2806,6 @@ mod tests {
                 text_turn("done"),
             ],
         );
-        let prepared = prepare(&config(&ws), "go", PrepareOpts::default())
-            .await
-            .unwrap();
         let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
         let script = Script::new(vec![Decision::Run]);
         let out = run_turn(
@@ -3118,6 +3233,104 @@ mod tests {
             );
             assert!(!ws.path().join("a.txt").exists());
         }
+    }
+
+    /// A turn of up to 200 calls by `call(n)`, n from 1: the steps it took and
+    /// what it said.
+    async fn run_rounds(call: impl Fn(usize) -> Option<(&'static str, Value)>) -> TurnResult {
+        let ws = workspace();
+        let (opts, _) = answering(None);
+        let mock = calls_mock((1..200).map_while(call).collect());
+        let prepared = prepare(&config(&ws), "go", opts).await.expect("prepare");
+        let client = ChatClient::new(mock.base_url.clone(), vec![], true, "x");
+        let cb = Script::new(vec![]).cb();
+        let mut said = String::new();
+        let mut on_text = |t: &str| said.push_str(t);
+        let turn = run_turn(&client, &prepared, "go", Effort::Medium, &cb, &mut on_text)
+            .await
+            .expect("turn");
+        assert_eq!(said, turn.text, "what is shown is what is saved");
+        assert_eq!(mock.requests.lock().unwrap().len(), turn.steps);
+        turn
+    }
+
+    /// Nine tasks, the first `done` completed.
+    fn nine(done: usize) -> (&'static str, Value) {
+        let todos: Vec<Value> = (0..9)
+            .map(|i| {
+                let status = if i < done { "completed" } else { "pending" };
+                json!({ "content": format!("t{i}"), "status": status })
+            })
+            .collect();
+        ("todo_write", json!({ "todos": todos }))
+    }
+
+    /// check-context.ts 7: past 20 steps only while tasks get completed, 100
+    /// steps at most, and a turn a limit ended says so.
+    #[tokio::test]
+    async fn rounds_go_on_only_with_progress() {
+        let look = || ("list_files", json!({}));
+        let working = |n: usize| {
+            if n % 20 == 10 {
+                nine(n.div_ceil(20))
+            } else {
+                look()
+            }
+        };
+        let finished = run_rounds(move |n| (n <= 45).then(|| working(n))).await;
+        assert_eq!((finished.steps, finished.text.as_str()), (46, "done"));
+        let endless = run_rounds(move |n| Some(working(n))).await;
+        assert_eq!(endless.steps, MAX_STEPS * MAX_ROUNDS);
+        assert!(endless.text.contains("Stopped after 100 steps"));
+        // Writing the same list again is not progress.
+        let stuck = run_rounds(move |n| Some(if n % 20 == 10 { nine(1) } else { look() })).await;
+        assert_eq!(stuck.steps, 2 * MAX_STEPS);
+        let idle = run_rounds(move |n| Some(if n == 1 { nine(0) } else { look() })).await;
+        assert_eq!(idle.steps, MAX_STEPS);
+        let all_done = run_rounds(move |n| Some(if n == 1 { nine(9) } else { look() })).await;
+        assert_eq!(all_done.steps, MAX_STEPS);
+
+        // Tasks completed in an earlier turn don't count for this one.
+        let list = |n: usize| tools::todo_list(&nine(n).1);
+        let mut rounds = Rounds::new(list(2));
+        rounds.saw(list(2).unwrap());
+        assert!(!rounds.go_on());
+        rounds.saw(list(3).unwrap());
+        assert!(rounds.go_on() && !rounds.go_on());
+    }
+
+    /// check-context.ts 9: a small window gets short files and bare skill names,
+    /// and the chat is told once.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn fixed_prompt_fits_the_window() {
+        let _g = env_lock();
+        std::env::set_var("OPENCLAUDE_APP", repo_app());
+        let ws = workspace();
+        std::fs::write(ws.path().join("CLAUDE.md"), "R".repeat(15_000)).unwrap();
+        let get = |window: u64| {
+            let cfg = Config {
+                context_window: Some(window),
+                ..config(&ws)
+            };
+            let opts = PrepareOpts {
+                chat_id: Some("cap-test".into()),
+                ..PrepareOpts::default()
+            };
+            async move { prepare(&cfg, "hi", opts).await.expect("prepare") }
+        };
+        let wide = get(400_000).await;
+        assert!(wide.system.contains(&"R".repeat(15_000)));
+        assert!(wide.notice.is_none());
+        let tiny = get(8_000).await;
+        assert_eq!(tiny.window, 8_000);
+        assert!(!tiny.system.contains(&"R".repeat(1_001)));
+        assert!(tiny.system.contains("read_file CLAUDE.md has the rest"));
+        assert!(tiny.system.contains("# Instruction boundary"));
+        assert!(tiny.system.contains("# Default skill: working-rules"));
+        assert!(tiny.system.lines().any(|l| l == "- pdf"), "names only");
+        assert!(tiny.notice.expect("told").contains("8000 tokens"));
+        assert!(get(8_000).await.notice.is_none(), "told once");
     }
 
     #[tokio::test]

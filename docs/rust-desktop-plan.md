@@ -128,6 +128,9 @@ Next/npx path or is structurally impossible in-process), **cut** (not implemente
 | check-chat: HMAC-signed approval parts — forged signature / edited-input refusal | web-only (structural divergence) — Rust approvals are in-process callbacks; there is no signed payload to forge and the executed input is the pending call's own (documented in the `agent.rs` header) |
 | check-context: split/shrink/facts/trim units, compaction, summary reuse on the next turn, force-compact, PreCompact hook flow (#19), overflow halving, `learn_overhead` | ported-in-Rust-P1/P2 (`oc-core::context`) |
 | check-context: overflow retry once, then `/compact` user copy instead of the provider's raw error (#48) | ported-in-Rust-P4a (`oc-gui::logic`; P6 added the copy asserts) |
+| check-context: `read_output` ids and sections, old tool inputs shortened last, open tasks kept through compaction, bounded rounds | ported (`oc-core::context`, `agent::tests::rounds_go_on_only_with_progress`) |
+| check-context: fixed prompt sized to the window, compaction on the room left | ported (`agent::tests::fixed_prompt_fits_the_window`, `context::tests::compaction_counts_the_room_left`) |
+| check-context: Stop aborts the server's remaining steps, `lastStepAsksUser` | web-only — the desktop runs the turn in-process and Stop drops it |
 | check-context: SSE `start`-chunk-doesn't-leak assert | web-only — streaming protocol detail of the Next chat route |
 | check-memory: FTS search, workspace isolation, FTS-syntax safety, supersede, RRF fusion, reconcile (NOOP/UPDATE/ADD/duplicate), recall cap, `forgetMemory` | ported-in-Rust-P3 (`memory_parity_port_of_check_memory`) |
 | check-memory: embedding fallback (no embedding model ⇒ keyword-only, embedder off) | ported-in-Rust-P3 (`embedder_is_off_without_an_embedding_model`) |

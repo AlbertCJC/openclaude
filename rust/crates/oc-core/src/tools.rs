@@ -333,22 +333,31 @@ pub fn question_tool_defs() -> Vec<crate::provider::ToolDef> {
     ]
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Todo {
+    pub content: String,
+    pub status: String,
+}
+
+impl Todo {
+    pub fn open(&self) -> bool {
+        self.status != "completed"
+    }
+}
+
+/// A `todo_write` call's list; `None` if the input is not one.
+pub fn todo_list(input: &Value) -> Option<Vec<Todo>> {
+    const STATUSES: [&str; 3] = ["pending", "in_progress", "completed"];
+    serde_json::from_value(input.get("todos")?.clone())
+        .ok()
+        .filter(|l: &Vec<Todo>| l.iter().all(|t| STATUSES.contains(&t.status.as_str())))
+}
+
 /// `todo_write` keeps nothing: the UI shows the list from the call's input.
 pub fn todo_result(input: &Value) -> Result<String, String> {
-    const STATUSES: [&str; 3] = ["pending", "in_progress", "completed"];
-    let todos = input
-        .get("todos")
-        .and_then(Value::as_array)
-        .filter(|list| {
-            list.iter().all(|t| {
-                t.get("content").is_some_and(Value::is_string)
-                    && t.get("status")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| STATUSES.contains(&s))
-            })
-        })
-        .ok_or("Invalid input: todos must be a list of {content, status}")?;
-    let done = todos.iter().filter(|t| t["status"] == "completed").count();
+    let todos =
+        todo_list(input).ok_or("Invalid input: todos must be a list of {content, status}")?;
+    let done = todos.iter().filter(|t| !t.open()).count();
     Ok(format!("Task list updated ({done}/{} done).", todos.len()))
 }
 

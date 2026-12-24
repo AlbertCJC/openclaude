@@ -56,12 +56,44 @@ pub(crate) fn home_dir() -> PathBuf {
         .unwrap_or_default()
 }
 
+/// Prompt sizes to try, largest first: (chars per skill description, chars per
+/// instruction file).
+pub const PROMPT_SIZES: [(usize, usize); 7] = [
+    (usize::MAX, 20_000),
+    (120, 20_000),
+    (120, 10_000),
+    (120, 5_000),
+    (120, 2_500),
+    (120, 1_000),
+    (0, 1_000),
+];
+pub const DOC_CUT: &str = "chars trimmed to fit the context window";
+
+fn cut(s: String, n: usize, rest: &str) -> String {
+    match s.char_indices().nth(n) {
+        Some((end, _)) => format!(
+            "{}\n…[{} {DOC_CUT}; {rest}]",
+            &s[..end],
+            s[end..].chars().count()
+        ),
+        None => s,
+    }
+}
+
+/// `doc_chars`: how much of each instruction file fits (see [`PROMPT_SIZES`]).
 /// `questions`: this turn offers `todo_write`, `ask_user` and `exit_plan_mode`.
-pub fn build_system(c: &Config, questions: bool) -> String {
+pub fn build_system(c: &Config, questions: bool, doc_chars: usize) -> String {
     let ws = Path::new(&c.workspace);
     let global_md = read20k(&home_dir().join(".claude").join("CLAUDE.md"));
     let project_md = read20k(&ws.join("CLAUDE.md"));
     let memory = read20k(&ws.join(".openclaude").join("MEMORY.md"));
+    let global_md = cut(global_md, doc_chars, "the rest is not shown");
+    let project_md = cut(project_md, doc_chars, "read_file CLAUDE.md has the rest");
+    let memory = cut(
+        memory,
+        doc_chars,
+        "read_file .openclaude/MEMORY.md has the rest",
+    );
     let is_git = ws.join(".git").exists();
     let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
 
@@ -126,7 +158,7 @@ mod tests {
             model: "groq/llama-3.3-70b-versatile".into(),
             ..Config::default()
         };
-        let sys = build_system(&c, false);
+        let sys = build_system(&c, false, 20_000);
         assert!(sys.starts_with("You are OpenClaude, an agentic coding assistant"));
         for needle in [
             "# Environment",
@@ -145,7 +177,7 @@ mod tests {
 
         // Plan mode appends its section after the fixed parts.
         c.mode = Mode::Plan;
-        let plan = build_system(&c, false);
+        let plan = build_system(&c, false, 20_000);
         assert!(plan.contains("# Plan mode (active)"));
         assert!(plan.find("# Plan mode").unwrap() > plan.find("# Output").unwrap());
         for unported in [
@@ -162,7 +194,7 @@ mod tests {
             );
         }
 
-        let plan = build_system(&c, true);
+        let plan = build_system(&c, true, 20_000);
         for offered in [
             "Use todo_write",
             "Use ask_user",

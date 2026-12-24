@@ -880,6 +880,12 @@ async fn run_send(
             stats,
             estimate_no_overhead,
         } = fit;
+        for n in [prepared.notice.take(), stats.notice.clone()]
+            .into_iter()
+            .flatten()
+        {
+            emit(ev, repaint, Ev::Note(n));
+        }
         prepared.system = match &summary {
             Some(s) => format!(
                 "{base_system}\n\n# Earlier conversation (summary; older messages were compacted)\n{s}"

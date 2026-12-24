@@ -14,11 +14,13 @@ use crate::history::{save_chat, Chat};
 use crate::hooks::{load_hooks, run_hooks, HookEvent};
 use crate::jail;
 use crate::provider::Msg;
+use crate::tools;
 use regex::Regex;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::agent::BoxFuture;
@@ -90,6 +92,77 @@ fn re(pattern: &str) -> Regex {
 /// `tokens`: chars/4; the learned per-chat overhead absorbs the error.
 pub fn tokens(chars: usize) -> u64 {
     chars.div_ceil(4) as u64
+}
+
+/// Full text of everything `stash` has shortened, oldest first, for the
+/// `read_output` tool. Every request shortens again from the full transcript,
+/// which refreshes the entries, so nothing needs to be on disk.
+static OUTPUTS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+const OUTPUT_BYTES: usize = 64_000_000;
+/// Characters `read_output` returns at a time.
+const SECTION: usize = 6000;
+
+/// `clip` for what the model sees, with an id it can reopen. Text that already
+/// carries a note is left alone: its id names the original.
+fn stash(s: &str, why: &str) -> String {
+    static NOTE: OnceLock<Regex> = OnceLock::new();
+    static SEED: OnceLock<RandomState> = OnceLock::new();
+    let note = NOTE.get_or_init(|| {
+        re(r"\n…\[\d+ chars trimmed[^\]]*; full text: read_output id=[0-9a-f]{16}\]$")
+    });
+    if s.len() <= OLD_TOOL_CHARS || (s.len() < OLD_TOOL_CHARS + 200 && note.is_match(s)) {
+        return s.to_string();
+    }
+    let id = format!("{:016x}", SEED.get_or_init(RandomState::new).hash_one(s));
+    let mut kept = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = match kept.iter().position(|(k, _)| *k == id) {
+        Some(i) => kept.remove(i),
+        None => (id.clone(), s.to_string()),
+    };
+    kept.push(entry);
+    let mut held: usize = kept.iter().map(|(_, v)| v.len()).sum();
+    while held > OUTPUT_BYTES && kept.len() > 1 {
+        held -= kept.remove(0).1.len();
+    }
+    clip(
+        s,
+        OLD_TOOL_CHARS,
+        &format!("{why}; full text: read_output id={id}"),
+    )
+}
+
+/// The `read_output` tool: one section of a shortened text.
+pub fn read_output(id: &str, offset: usize) -> String {
+    let kept = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((_, s)) = kept.iter().find(|(k, _)| k == id.trim()) else {
+        return "No saved output with this id. Run the original tool again.".to_string();
+    };
+    let total = s.chars().count();
+    if offset >= total {
+        return format!("Nothing at offset {offset}: the text has {total} chars.");
+    }
+    let mut out: String = s.chars().skip(offset).take(SECTION).collect();
+    let end = offset + SECTION;
+    if end < total {
+        out.push_str(&format!(
+            "\n…[chars {offset}-{end} of {total}; use offset {end} for more]"
+        ));
+    }
+    out
+}
+
+/// The task list as the last `todo_write` in these messages left it.
+pub fn latest_todos<'a>(
+    messages: impl DoubleEndedIterator<Item = &'a Msg>,
+) -> Option<Vec<tools::Todo>> {
+    messages.rev().find_map(|m| match m {
+        Msg::Assistant { tool_calls, .. } => tool_calls
+            .iter()
+            .rev()
+            .filter(|c| c.name == "todo_write")
+            .find_map(|c| tools::todo_list(&serde_json::from_str(&c.arguments).ok()?)),
+        _ => None,
+    })
 }
 
 fn clip(s: &str, n: usize, why: &str) -> String {
@@ -179,7 +252,7 @@ pub fn shrink(entries: &[Entry]) -> Vec<Entry> {
         .into_iter()
         .map(|(id, out)| {
             let new = if out.len() > OLD_TOOL_CHARS {
-                clip(out, OLD_TOOL_CHARS, " from an earlier turn")
+                stash(out, " from an earlier turn")
             } else {
                 out.to_string()
             };
@@ -369,6 +442,8 @@ pub struct CtxStats {
     pub compacted_now: usize,
     /// The provider's real input count (set by the caller at finish).
     pub real: Option<bool>,
+    /// Something to tell the user about this chat's window, once.
+    pub notice: Option<String>,
 }
 
 pub struct FitOpts<'a> {
@@ -429,6 +504,14 @@ pub(crate) fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// The notice, the first time this chat gets it; `None` after that.
+pub(crate) fn first_notice(chat_id: Option<&str>, text: String) -> Option<String> {
+    static SEEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let key = format!("{}:{text}", chat_id.unwrap_or_default());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.insert(key).then_some(text)
+}
+
 /// `fitContext`: shapes what the model sees, compacting older turns when the
 /// estimate passes 75% of the window (or on `force`). PreCompact (#76) runs
 /// first; its stdout reaches the summarizer, a hook failure never blocks
@@ -463,7 +546,20 @@ pub async fn fit_context(o: FitOpts<'_>, sum: &Summarizer, sink: &mut dyn Memory
     let mut rest: &[Entry] = &o.messages[start..];
     let mut m = measure(rest, o.system, o.memories, summary.as_deref(), overhead);
     let mut compacted_now = 0usize;
-    if o.force || (m.used as f64) > COMPACT_AT * (window as f64) {
+    // Summarizing only frees what messages take. When instructions and tools
+    // leave little room, wait until half of that is used instead of summarizing
+    // every turn; when they leave none, it can't help at all.
+    let fixed = m.parts.system + m.parts.tool_defs;
+    let at_75 = COMPACT_AT * (window as f64);
+    let limit = if fixed >= window {
+        f64::INFINITY
+    } else {
+        at_75.max((fixed + window) as f64 / 2.0)
+    };
+    let notice = (!o.force && fixed as f64 > at_75)
+        .then(|| format!("Instructions and tools take about {fixed} of this model's {window}-token context window, which leaves little room to work. Use a model with a larger window, or correct the size in Settings → Model."))
+        .and_then(|n| first_notice(o.chat_id, n));
+    if o.force || m.used as f64 > limit {
         // PreCompact (#76): stdout goes to the summarizer as extra context;
         // a hook failure never blocks compaction (sync equivalent of the TS
         // `.catch(() => ({context: ''}))`).
@@ -524,8 +620,25 @@ pub async fn fit_context(o: FitOpts<'_>, sum: &Summarizer, sink: &mut dyn Memory
                 // overflows, the caller forces a retry.
                 Err(_) => break,
             }
-            if (m.used as f64) <= COMPACT_AT * (window as f64) {
+            if m.used as f64 <= limit {
                 break;
+            }
+        }
+    }
+
+    // Open tasks must survive summarizing word for word.
+    if let Some(s) = &mut summary {
+        if latest_todos(rest.iter().map(|e| &e.msg)).is_none() {
+            let open: String = latest_todos(o.messages[..start].iter().map(|e| &e.msg))
+                .unwrap_or_default()
+                .iter()
+                .filter(|t| t.open())
+                .map(|t| format!("\n- [{}] {}", t.status, t.content))
+                .collect();
+            if !open.is_empty() {
+                s.push_str(&format!(
+                    "\n\n## Open tasks (last task list, verbatim){open}"
+                ));
             }
         }
     }
@@ -541,6 +654,7 @@ pub async fn fit_context(o: FitOpts<'_>, sum: &Summarizer, sink: &mut dyn Memory
             summary_at: at,
             compacted_now,
             real: None,
+            notice,
         },
         estimate_no_overhead: m.used as i64 - overhead as i64,
     }
@@ -565,28 +679,43 @@ pub fn message_tokens(messages: &[Msg]) -> u64 {
 }
 
 /// `prepareStep`: if one turn's own tool calls push the payload past 90%,
-/// clip tool results older than the last two messages.
+/// shorten tool results older than the last two messages, then, if that is not
+/// enough, the long texts those calls were given (a written file's content).
 pub fn trim_step(window: u64, overhead: u64, messages: &[Msg]) -> Option<Vec<Msg>> {
-    if ((message_tokens(messages) + overhead) as f64) < 0.9 * (window as f64) {
+    let full = |m: &[Msg]| (message_tokens(m) + overhead) as f64 >= 0.9 * (window as f64);
+    if !full(messages) {
         return None;
     }
-    let n = messages.len();
-    Some(
-        messages
-            .iter()
-            .enumerate()
-            .map(|(i, msg)| match msg {
-                Msg::Tool {
-                    tool_call_id,
-                    content,
-                } if i + 2 < n && content.len() > OLD_TOOL_CHARS => Msg::Tool {
-                    tool_call_id: tool_call_id.clone(),
-                    content: clip(content, OLD_TOOL_CHARS, " to fit the context window"),
-                },
-                other => other.clone(),
-            })
-            .collect(),
-    )
+    let mut out = messages.to_vec();
+    let old = messages.len().saturating_sub(2);
+    for msg in &mut out[..old] {
+        if let Msg::Tool { content, .. } = msg {
+            *content = stash(content, " to fit the context window");
+        }
+    }
+    if full(&out) {
+        for msg in &mut out[..old] {
+            if let Msg::Assistant { tool_calls, .. } = msg {
+                for call in tool_calls {
+                    call.arguments = shrink_args(&call.arguments);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Shorten a call's long string arguments; the JSON stays valid.
+fn shrink_args(args: &str) -> String {
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(args) else {
+        return args.to_string();
+    };
+    for v in map.values_mut() {
+        if let Value::String(s) = v {
+            *s = stash(s, " to fit the context window");
+        }
+    }
+    Value::Object(map).to_string()
 }
 
 /// The last resort when a request in the middle of a turn is still rejected
@@ -600,11 +729,12 @@ pub fn trim_all_tools(messages: &[Msg]) -> Option<Vec<Msg>> {
             Msg::Tool {
                 tool_call_id,
                 content,
-            } if content.len() > OLD_TOOL_CHARS => {
-                clipped = true;
+            } => {
+                let short = stash(content, " to fit the context window");
+                clipped |= short != *content;
                 Msg::Tool {
                     tool_call_id: tool_call_id.clone(),
-                    content: clip(content, OLD_TOOL_CHARS, " to fit the context window"),
+                    content: short,
                 }
             }
             other => other.clone(),
@@ -821,6 +951,157 @@ mod tests {
             Msg::Tool { content, .. } => assert_eq!(content.len(), 40_000, "last two stay whole"),
             _ => panic!(),
         }
+    }
+
+    fn id_of(s: &str) -> String {
+        let (_, id) = s.rsplit_once("read_output id=").expect("a trim note");
+        id.trim_end_matches(']').to_string()
+    }
+
+    /// A trim note's id gives back the original in sections, and trimming a
+    /// trimmed text again keeps that id.
+    #[test]
+    fn read_output_returns_the_original() {
+        let orig: String = (0..9000)
+            .map(|i| if i % 10 == 0 { 'é' } else { 'x' })
+            .collect();
+        let once = stash(&orig, " to fit the context window");
+        assert!(once.len() < 1700, "{}", once.len());
+        assert_eq!(stash(&once, " to fit the context window"), once);
+        let chars = |a: usize, n: usize| orig.chars().skip(a).take(n).collect::<String>();
+        let id = id_of(&once);
+        assert_eq!(
+            read_output(&id, 0),
+            format!(
+                "{}\n…[chars 0-6000 of 9000; use offset 6000 for more]",
+                chars(0, 6000)
+            )
+        );
+        assert_eq!(read_output(&id, 6000), chars(6000, 3000));
+        assert!(read_output(&id, 9000).starts_with("Nothing at offset"));
+        assert!(read_output("nope", 0).starts_with("No saved output"));
+    }
+
+    /// Long tool inputs go only when shortening outputs was not enough.
+    #[test]
+    fn trim_step_shortens_old_inputs_last() {
+        let body = "w".repeat(9000);
+        let write = |output: &str| {
+            vec![
+                Msg::Assistant {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "w".into(),
+                        name: "write_file".into(),
+                        arguments: json!({ "path": "a.txt", "content": body }).to_string(),
+                    }],
+                },
+                Msg::Tool {
+                    tool_call_id: "w".into(),
+                    content: output.to_string(),
+                },
+                Msg::User {
+                    content: "hi".into(),
+                },
+                Msg::User {
+                    content: "hi".into(),
+                },
+            ]
+        };
+        let args = |m: &[Msg]| match &m[0] {
+            Msg::Assistant { tool_calls, .. } => {
+                serde_json::from_str::<Value>(&tool_calls[0].arguments).expect("valid JSON")
+            }
+            _ => panic!(),
+        };
+        let outputs_only = trim_step(5_000, 0, &write(&"z".repeat(40_000))).expect("trims");
+        assert_eq!(args(&outputs_only)["content"], body);
+        let both = args(&trim_step(1_000, 0, &write("ok")).expect("trims"));
+        assert_eq!(both["path"], "a.txt");
+        let short = both["content"].as_str().unwrap();
+        assert!(short.len() < 1700);
+        assert_eq!(read_output(&id_of(short), 6000), "w".repeat(3000));
+    }
+
+    /// Open tasks from the summarized part reach the model word for word.
+    #[tokio::test]
+    async fn open_tasks_survive_compaction() {
+        let mut messages = long_chat(6, 10);
+        messages[1].msg = Msg::Assistant {
+            content: None,
+            tool_calls: vec![ToolCall {
+                id: "td".into(),
+                name: "todo_write".into(),
+                arguments: json!({ "todos": [
+                    { "content": "Ship the quokka page", "status": "in_progress" },
+                    { "content": "Old step", "status": "completed" },
+                ] })
+                .to_string(),
+            }],
+        };
+        let cfg = Config {
+            memory: Some(false),
+            ..Config::default()
+        };
+        let (sum, _) = scripted("summary");
+        let opts = FitOpts {
+            chat_id: None,
+            messages,
+            cfg: &cfg,
+            system: "",
+            memories: "",
+            tool_count: 0,
+            force: true,
+        };
+        let fit = fit_context(opts, &sum, &mut NoopSink).await;
+        assert_eq!(
+            fit.summary.as_deref(),
+            Some("summary\n\n## Open tasks (last task list, verbatim)\n- [in_progress] Ship the quokka page")
+        );
+    }
+
+    /// check-context.ts 10: compaction runs on the room messages have, not on
+    /// what it can't shrink.
+    #[tokio::test]
+    async fn compaction_counts_the_room_left() {
+        let cfg = Config {
+            memory: Some(false),
+            context_window: Some(8_000),
+            ..Config::default()
+        };
+        let fit = |system_tokens: usize, size: usize| {
+            let cfg = cfg.clone();
+            async move {
+                let (sum, _) = scripted("summary");
+                let system = "s".repeat(system_tokens * 4);
+                let opts = FitOpts {
+                    chat_id: None,
+                    messages: long_chat(6, size),
+                    cfg: &cfg,
+                    system: &system,
+                    memories: "",
+                    tool_count: 0,
+                    force: false,
+                };
+                fit_context(opts, &sum, &mut NoopSink).await.stats
+            }
+        };
+        let little = fit(7_000, 10).await;
+        assert!(little
+            .notice
+            .expect("told")
+            .contains("7000 of this model's 8000"));
+        assert_eq!(little.compacted_now, 0);
+        assert_eq!(fit(8_000, 1_000).await.compacted_now, 0, "can't help");
+        let roomy = fit(1_000, 2_500).await;
+        assert!(
+            roomy.compacted_now > 0 && roomy.notice.is_none(),
+            "75% rule"
+        );
+        assert!(
+            fit(6_500, 400).await.compacted_now > 0,
+            "half the room used"
+        );
     }
 
     #[test]
