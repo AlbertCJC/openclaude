@@ -211,6 +211,20 @@ pub enum Icon {
     Copy,
 }
 
+/// Like `egui::Spinner`, which asks for the next frame at once. This one turns
+/// with the frames a running chat asks for (`app::FRAME`).
+pub fn paint_spinner(ui: &egui::Ui, center: egui::Pos2, size: f32) {
+    let turn = ui.input(|i| i.time).fract() as f32;
+    let arc = (0..=12)
+        .map(|i| {
+            let a = std::f32::consts::TAU * (turn + 0.7 * i as f32 / 12.0);
+            center + (size * 0.5 - 2.0) * egui::vec2(a.cos(), a.sin())
+        })
+        .collect();
+    ui.painter()
+        .line(arc, egui::Stroke::new(2.0, pal(ui).accent));
+}
+
 /// Drawn, not a font glyph, so they look the same everywhere.
 pub fn paint_icon(painter: &Painter, center: egui::Pos2, icon: Icon, color: Color32) {
     let s = Stroke::new(1.5, color);

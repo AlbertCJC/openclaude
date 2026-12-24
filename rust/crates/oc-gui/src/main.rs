@@ -30,6 +30,7 @@ mod transcript;
 mod views;
 
 use eframe::egui;
+use eframe::egui_wgpu::{wgpu::PowerPreference, WgpuSetup};
 
 fn main() -> eframe::Result {
     let _ = oc_core::config::migrate_legacy_if_default();
@@ -43,13 +44,18 @@ fn main() -> eframe::Result {
     }
     let _instance = instance; // hold the lock for the process lifetime
 
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 780.0])
             .with_min_inner_size([760.0, 520.0])
             .with_title("OpenClaude"),
         ..Default::default()
     };
+    // Text needs no fast graphics chip, and on a laptop a game may be using it.
+    // `WGPU_POWER_PREF` still decides when it is set.
+    if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        setup.power_preference = PowerPreference::from_env().unwrap_or(PowerPreference::LowPower);
+    }
     let result = eframe::run_native(
         "OpenClaude",
         options,

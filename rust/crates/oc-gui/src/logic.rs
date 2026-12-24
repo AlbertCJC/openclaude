@@ -151,12 +151,28 @@ pub fn recall(
     ))
 }
 
+/// Laying out a pasted file of a few megabytes froze the window for seconds.
+const SHOWN_MAX: usize = 20_000;
+
+/// The start of a message, as much of it as is drawn.
+pub fn shown_part(text: &str) -> &str {
+    if text.len() <= SHOWN_MAX {
+        return text;
+    }
+    let end = (0..=SHOWN_MAX).rev().find(|i| text.is_char_boundary(*i));
+    &text[..end.unwrap_or(0)]
+}
+
 // ------------------------------------------------------------- slash menu
 
-/// The menu while the composer holds `/word` with no space yet (TS
-/// `slashQuery`): prefix matches on the name, or on the part after `:`.
+/// Whether the composer holds `/word` with no space yet (TS `slashQuery`).
+pub fn slash_open(input: &str) -> bool {
+    input.starts_with('/') && !input.contains(char::is_whitespace)
+}
+
+/// The menu's rows: prefix matches on the name, or on the part after `:`.
 pub fn slash_matches(input: &str, cmds: &[Command]) -> Vec<usize> {
-    if !input.starts_with('/') || input.contains(char::is_whitespace) {
+    if !slash_open(input) {
         return Vec::new();
     }
     let q = &input[1..];
@@ -1041,6 +1057,17 @@ mod tests {
         let hit = slash_matches("/rev", &with_colon);
         assert_eq!(hit.len(), 1);
         assert_eq!(with_colon[hit[0]].name, "agent:review");
+    }
+
+    #[test]
+    fn shown_part_cuts_only_long_text_and_between_characters() {
+        assert_eq!(shown_part("short"), "short");
+        let exact = "a".repeat(SHOWN_MAX);
+        assert_eq!(shown_part(&exact), exact);
+        let wide = format!("a{}", "\u{20ac}".repeat(SHOWN_MAX)); // 3 bytes each
+        let cut = shown_part(&wide);
+        assert!(cut.len() <= SHOWN_MAX && cut.len() > SHOWN_MAX - 3);
+        assert!(wide.starts_with(cut));
     }
 
     #[test]

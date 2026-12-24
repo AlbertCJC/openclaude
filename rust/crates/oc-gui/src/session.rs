@@ -341,6 +341,26 @@ mod tests {
 
     const DONE: Ev = Ev::TurnDone { stats: None };
 
+    /// The menu is asked for on every frame, so it must not read the disk each
+    /// time: that made the whole window stutter.
+    #[test]
+    fn slash_menu_reads_the_commands_once_while_open() {
+        let mut r = rig();
+        let dir = std::path::Path::new(&r.app.cur().workspace).join(".claude/commands");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("zz-one.md"), "One").unwrap();
+        r.app.cur_mut().composer = "/zz-".into();
+        assert_eq!(r.app.slash_menu().len(), 1);
+        std::fs::write(dir.join("zz-two.md"), "Two").unwrap();
+        assert_eq!(r.app.slash_menu().len(), 1, "read again while open");
+
+        // Closing it forgets the list, so new commands show up next time.
+        r.app.cur_mut().composer = "hello".into();
+        assert!(r.app.slash_menu().is_empty());
+        r.app.cur_mut().composer = "/zz-".into();
+        assert_eq!(r.app.slash_menu().len(), 2);
+    }
+
     #[test]
     fn event_goes_to_its_own_session() {
         let mut r = rig();
@@ -612,6 +632,32 @@ mod tests {
         let ctx = eframe::egui::Context::default();
         let mut out = ctx.run_ui(Default::default(), |ui| r.app.conversation(ui));
         out.textures_delta.clear();
+    }
+
+    /// Every frame lays the reply out again, so a running chat must leave time
+    /// between frames; `App::ui` asks for the next one.
+    #[test]
+    fn a_running_chat_does_not_redraw_nonstop() {
+        let mut r = rig();
+        r.app.setup = None;
+        crate::theme::install(&r.app.ctx);
+        let a = r.send("hi");
+        r.event(&a, Ev::TextDelta("reply".into()));
+        let (id, name, input) = ("c".into(), "bash".into(), "{}".into());
+        r.event(&a, Ev::ToolStart { id, name, input });
+        assert!(r.app.cur().busy);
+        let ctx = r.app.ctx.clone();
+        let mut delay = None;
+        for i in 0..60 {
+            let input = eframe::egui::RawInput {
+                time: Some(f64::from(i) * 0.05),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| r.app.render(ui));
+            out.textures_delta.clear();
+            delay = out.viewport_output.values().map(|v| v.repaint_delay).min();
+        }
+        assert!(delay.is_some_and(|d| !d.is_zero()), "{delay:?}");
     }
 
     #[test]
