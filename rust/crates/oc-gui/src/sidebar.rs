@@ -209,7 +209,7 @@ impl App {
         }
 
         let title = c.title.as_deref().unwrap_or("Untitled");
-        let current = self.view == View::Chat && c.id == self.chat_id;
+        let current = self.view == View::Chat && c.id == self.cur().id;
         let size = vec2(ui.available_width(), 32.0);
         let (rect, row) = ui.allocate_exact_size(size, egui::Sense::click());
         if !ui.is_rect_visible(rect) {

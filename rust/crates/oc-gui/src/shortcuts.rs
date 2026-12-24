@@ -119,7 +119,7 @@ impl App {
             Action::NextChat | Action::PreviousChat => {
                 let rows = self.groups.iter().flat_map(|g| &g.rows);
                 let order: Vec<&str> = rows.map(|&i| self.chats[i].id.as_str()).collect();
-                let next = step(&order, &self.chat_id, action == Action::NextChat);
+                let next = step(&order, &self.cur().id, action == Action::NextChat);
                 if let Some(id) = next.map(str::to_string) {
                     self.open_chat(&id);
                 }
@@ -136,15 +136,17 @@ impl App {
                 ctx.memory_mut(|m| m.stop_text_input());
                 self.focus_composer = !self.show_shortcuts;
             }
-            Action::Escape => match esc_target(menu, slash, self.view != View::Chat, self.busy) {
-                EscTarget::Settings => {
-                    self.view = View::Chat;
-                    self.focus_composer = true;
+            Action::Escape => {
+                match esc_target(menu, slash, self.view != View::Chat, self.cur().busy) {
+                    EscTarget::Settings => {
+                        self.view = View::Chat;
+                        self.focus_composer = true;
+                    }
+                    EscTarget::StopReply => self.stop(),
+                    // The menu closes itself.
+                    EscTarget::Menu | EscTarget::SlashMenu | EscTarget::None => {}
                 }
-                EscTarget::StopReply => self.stop(),
-                // The menu closes itself.
-                EscTarget::Menu | EscTarget::SlashMenu | EscTarget::None => {}
-            },
+            }
         }
     }
 

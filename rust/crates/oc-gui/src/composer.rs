@@ -29,17 +29,17 @@ impl App {
         if let Some((pname, kname)) = self.needs_key() {
             self.key_banner(ui, &pname, &kname);
         }
-        if let Some(e) = self.error.clone() {
+        if let Some(e) = self.cur().error.clone() {
             if theme::banner(ui, &e, p.err) {
-                self.error = None;
+                self.cur_mut().error = None;
             }
         }
-        if let Some(n) = self.note.clone() {
+        if let Some(n) = self.cur().note.clone() {
             if theme::banner(ui, &n, p.muted) {
-                self.note = None;
+                self.cur_mut().note = None;
             }
         }
-        if let Some(why) = self.folder_problem.clone() {
+        if let Some(why) = self.cur().folder_problem.clone() {
             self.folder_banner(ui, &why);
         }
         self.queued(ui);
@@ -74,7 +74,7 @@ impl App {
                     if theme::chip(ui, Some(Icon::Folder), &folder, false)
                         .on_hover_text(format!(
                             "{}\nClick to work in another folder",
-                            self.chat_workspace
+                            self.cur().workspace
                         ))
                         .clicked()
                     {
@@ -93,30 +93,30 @@ impl App {
     }
 
     fn send_or_stop(&mut self, ui: &mut egui::Ui) {
-        let empty = self.composer.trim().is_empty() && self.attachments.is_empty();
-        if self.busy && empty {
+        let empty = self.cur().composer.trim().is_empty() && self.cur().attachments.is_empty();
+        if self.cur().busy && empty {
             if theme::send_button(ui, Icon::Stop, "Stop (Esc)", true).clicked() {
                 self.stop();
             }
             return;
         }
-        let tip = if self.busy {
+        let tip = if self.cur().busy {
             "Send when the reply finishes (Enter)"
         } else {
             "Send (Enter)"
         };
-        let ready = !empty && self.folder_problem.is_none();
+        let ready = !empty && self.cur().folder_problem.is_none();
         if theme::send_button(ui, Icon::Up, tip, ready).clicked() {
             self.submit();
         }
     }
 
     fn queued(&mut self, ui: &mut egui::Ui) {
-        if self.queue.is_empty() {
+        if self.cur().queue.is_empty() {
             return;
         }
         let mut send = false;
-        if self.queue.is_paused() {
+        if self.cur().queue.is_paused() {
             ui.horizontal(|ui| {
                 ui.small(RichText::new("Paused by Stop").weak());
                 send = ui.small_button("Send now").clicked();
@@ -125,7 +125,7 @@ impl App {
             ui.small(RichText::new("Sends when the reply finishes").weak());
         }
         let mut remove = None;
-        for (i, item) in self.queue.iter().enumerate() {
+        for (i, item) in self.cur().queue.iter().enumerate() {
             ui.horizontal(|ui| {
                 if theme::icon_button(ui, Icon::Close, "Don't send").clicked() {
                     remove = Some(i);
@@ -134,7 +134,7 @@ impl App {
             });
         }
         if let Some(i) = remove {
-            self.queue.remove(i);
+            self.cur_mut().queue.remove(i);
         }
         if send {
             self.send_queued();
@@ -142,12 +142,12 @@ impl App {
     }
 
     fn attached(&mut self, ui: &mut egui::Ui) {
-        if self.attachments.is_empty() {
+        if self.cur().attachments.is_empty() {
             return;
         }
         let mut remove = None;
         ui.horizontal_wrapped(|ui| {
-            for (i, f) in self.attachments.iter().enumerate() {
+            for (i, f) in self.cur().attachments.iter().enumerate() {
                 let name = f.rsplit(['/', '\\']).next().unwrap_or(f);
                 if ui
                     .button(RichText::new(format!("{name}  \u{d7}")).small())
@@ -159,7 +159,7 @@ impl App {
             }
         });
         if let Some(i) = remove {
-            self.attachments.remove(i);
+            self.cur_mut().attachments.remove(i);
         }
         ui.add_space(4.0);
     }
@@ -357,7 +357,7 @@ impl App {
             .show(|ui| {
                 ui.label(RichText::new("Context window").font(theme::bold(14.0)));
                 ui.label(&text);
-                if let Some(s) = &self.meter {
+                if let Some(s) = &self.cur().meter {
                     ui.add_space(4.0);
                     for (name, n) in [
                         ("Messages", s.parts.messages),
@@ -383,7 +383,7 @@ impl App {
                     RichText::new("Older messages are summarized automatically at 75%.").weak(),
                 );
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("Summarize now"))
+                    .add_enabled(!self.cur().busy, egui::Button::new("Summarize now"))
                     .clicked()
                 {
                     compact = true;
@@ -453,7 +453,7 @@ impl App {
     fn composer_input(&mut self, ui: &mut egui::Ui) {
         let menu = self.slash_menu();
         let menu_open = !menu.is_empty();
-        let single_line = !self.composer.contains('\n');
+        let single_line = !self.cur().composer.contains('\n');
         let focused = self.composer_focused;
         let mut send = false;
         let mut nav = (false, false); // down, up
@@ -499,14 +499,14 @@ impl App {
         if menu_open {
             let n = menu.len();
             if nav.0 {
-                self.slash_idx = (self.slash_idx + 1) % n;
+                self.cur_mut().slash_idx = (self.cur().slash_idx + 1) % n;
             }
             if nav.1 {
-                self.slash_idx = (self.slash_idx + n - 1) % n;
+                self.cur_mut().slash_idx = (self.cur().slash_idx + n - 1) % n;
             }
             if escape {
-                self.composer.clear();
-                self.slash_idx = 0;
+                self.cur_mut().composer.clear();
+                self.cur_mut().slash_idx = 0;
             }
             if tab {
                 self.slash_pick(false);
@@ -526,7 +526,7 @@ impl App {
             }
         }
 
-        let hint = if self.msgs.is_empty() {
+        let hint = if self.cur().msgs.is_empty() {
             "Describe a task or ask a question"
         } else {
             "Reply\u{2026}"
@@ -535,7 +535,7 @@ impl App {
             .id_salt("composer_scroll")
             .max_height(220.0)
             .show(ui, |ui| {
-                egui::TextEdit::multiline(&mut self.composer)
+                egui::TextEdit::multiline(&mut self.cur_mut().composer)
                     .id(composer_id())
                     .hint_text(hint)
                     .font(egui::FontId::proportional(15.0))
@@ -553,12 +553,12 @@ impl App {
         if resp.response.changed() {
             // Programmatic sets (recall/slash insert) must not reset the
             // cursor; only a real keystroke does (TS onChange).
-            if self.last_programmatic.as_deref() != Some(self.composer.as_str()) {
-                self.slash_idx = 0;
-                self.recall = logic::Recall::default();
+            if self.cur().last_programmatic.as_deref() != Some(self.cur().composer.as_str()) {
+                self.cur_mut().slash_idx = 0;
+                self.cur_mut().recall = logic::Recall::default();
             }
         }
-        self.last_programmatic = None;
+        self.cur_mut().last_programmatic = None;
     }
 
     fn slash_menu_ui(&mut self, ui: &mut egui::Ui) {
@@ -567,7 +567,7 @@ impl App {
             return;
         }
         let cmds = oc_core::commands::slash_commands(&self.cfg);
-        let idx = self.slash_idx % menu.len();
+        let idx = self.cur().slash_idx % menu.len();
         let mut pick = false;
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -579,7 +579,7 @@ impl App {
                         let args = c.args.as_ref().map(|a| format!(" {a}"));
                         let text = format!("/{}{}", c.name, args.unwrap_or_default());
                         if theme::slash_row(ui, &text, &c.desc, row == idx) {
-                            self.slash_idx = row;
+                            self.cur_mut().slash_idx = row;
                             pick = true;
                         }
                     }

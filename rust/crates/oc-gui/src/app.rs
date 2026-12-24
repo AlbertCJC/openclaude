@@ -4,7 +4,6 @@
 
 use oc_core::commands::{self, Command};
 use oc_core::config::{self, Config, Effort, Mode};
-use oc_core::context::CtxStats;
 use oc_core::history::{self, Chat, ChatSummary};
 use oc_core::jail;
 use oc_core::memory;
@@ -20,9 +19,8 @@ use crate::logic::{
     Block, ChatFolder, ChatLoads, Queue, QueueItem, Recall, Role, ToolUi, UiMsg, HISTORY_CAP,
     QUEUE_CAP,
 };
-use crate::transcript::Heights;
+use crate::session::Session;
 use eframe::egui;
-use egui_commonmark::CommonMarkCache;
 
 pub struct PendingApproval {
     pub id: String,
@@ -57,13 +55,9 @@ pub struct App {
     /// Startup: inline single-field key entry (P4b owns the full forms).
     pub key_input: String,
 
-    pub chat_id: String,
-    pub title: String,
-    /// The folder this chat works in; `cfg.workspace` is where new chats start.
-    pub chat_workspace: String,
-    /// Why this chat can't run: its folder is gone or too broad.
-    pub folder_problem: Option<String>,
-    pub msgs: Vec<UiMsg>,
+    /// The chats in memory, by id, and the one on screen.
+    pub sessions: HashMap<String, Session>,
+    pub active: String,
     pub chats: Vec<ChatSummary>,
     pub chat_loads: ChatLoads,
     pub chat_q: String,
@@ -75,35 +69,14 @@ pub struct App {
     /// Put the cursor in the message box on the next frame.
     pub focus_composer: bool,
 
-    pub composer: String,
     pub composer_focused: bool,
-    pub recall: Recall,
-    pub sent: Vec<String>,
-    pub queue: Queue,
-    pub attachments: Vec<String>,
-    pub slash_idx: usize,
-
-    pub busy: bool,
-    was_busy: bool,
-    drain_local: bool,
-    pub pending: Option<PendingApproval>,
-
-    pub note: Option<String>,
-    pub error: Option<String>,
-    pub meter: Option<CtxStats>,
-    pub live_used: Option<u64>,
     pub models: Option<Vec<ModelGroup>>,
     models_requested: bool,
     /// A newer version that is out, e.g. `0.5.0`.
     pub update: Option<String>,
-    /// Smaller windows this chat learned from overflows, by model.
-    window_caps: indexmap::IndexMap<String, u64>,
 
     pub renaming: Option<(String, String)>,
     pub confirm_del: Option<String>,
-    pub md_caches: HashMap<String, CommonMarkCache>,
-    /// Heights of the messages that needn't be laid out every frame.
-    pub heights: Heights,
     /// The guided first start, while it is on screen.
     pub setup: Option<crate::onboarding::Setup>,
     /// A menu asked for by its shortcut, until the message box opens it.
@@ -118,11 +91,6 @@ pub struct App {
     pub mem: crate::panels::MemUi,
     pub bg_tx: std::sync::mpsc::Sender<Bg>,
     bg_rx: std::sync::mpsc::Receiver<Bg>,
-    /// Text the app wrote into the composer this frame (recall/slash), so
-    /// the TextEdit's `changed` can tell keystrokes from programmatic sets.
-    pub last_programmatic: Option<String>,
-    /// Monotonic turn id: events from older (cancelled) turns are dropped.
-    turn_seq: u64,
 }
 
 impl App {
@@ -148,16 +116,15 @@ impl App {
         // #15: record runs missed while the app was closed, then tick.
         oc_core::schedule::ensure_scheduler();
         let chat_workspace = cfg.workspace.clone();
+        let mut first = Session::new(new_id(), chat_workspace);
+        first.note = note;
         let mut app = App {
+            active: first.id.clone(),
+            sessions: HashMap::from([(first.id.clone(), first)]),
             engine,
             cfg,
             cfg_error,
             key_input: String::new(),
-            chat_id: new_id(),
-            title: String::new(),
-            chat_workspace,
-            folder_problem: None,
-            msgs: Vec::new(),
             chats: Vec::new(),
             chat_loads: Default::default(),
             chat_q: String::new(),
@@ -166,35 +133,16 @@ impl App {
             sidebar_open: true,
             model_q: String::new(),
             focus_composer: true,
-            composer: String::new(),
             composer_focused: false,
-            recall: Recall::default(),
-            sent: Vec::new(),
-            queue: Queue::default(),
-            attachments: Vec::new(),
-            slash_idx: 0,
-            busy: false,
-            was_busy: false,
-            drain_local: false,
-            pending: None,
-            note,
-            error: None,
-            meter: None,
-            live_used: None,
             models: None,
             models_requested: false,
             update: None,
-            window_caps: Default::default(),
             renaming: None,
             confirm_del: None,
-            md_caches: HashMap::new(),
-            heights: Default::default(),
             setup: None,
             menu_key: None,
             show_shortcuts: false,
             ctx: cc.egui_ctx.clone(),
-            last_programmatic: None,
-            turn_seq: 0,
             view: View::Chat,
             st: Default::default(),
             sched: Default::default(),
@@ -211,12 +159,33 @@ impl App {
         app
     }
 
+    // ------------------------------------------------------------ sessions
+
+    /// The chat on screen.
+    pub fn cur(&self) -> &Session {
+        &self.sessions[&self.active]
+    }
+
+    pub fn cur_mut(&mut self) -> &mut Session {
+        self.sessions
+            .get_mut(&self.active)
+            .expect("the chat on screen is in memory")
+    }
+
+    /// Give the chat on screen another id.
+    fn rekey(&mut self, id: String) {
+        let mut session = self.sessions.remove(&self.active).expect("active chat");
+        session.id = id.clone();
+        self.sessions.insert(id.clone(), session);
+        self.active = id;
+    }
+
     // ------------------------------------------------------------ engine I/O
 
     pub fn poll_engine(&mut self) {
         for marked in self.engine.poll() {
             // A cancelled/switched-away turn's late events are dropped.
-            if marked.turn != 0 && marked.turn != self.turn_seq {
+            if marked.turn != 0 && marked.turn != self.cur().turn {
                 continue;
             }
             match marked.ev {
@@ -239,7 +208,7 @@ impl App {
                 } => {
                     // Only one ask at a time; a replaced card drops its
                     // sender, which denies the older ask.
-                    self.pending = Some(PendingApproval {
+                    self.cur_mut().pending = Some(PendingApproval {
                         id,
                         tool,
                         pretty: pretty_input,
@@ -247,22 +216,22 @@ impl App {
                     });
                 }
                 Ev::Usage { input, output } => {
-                    self.live_used = Some(input + output);
+                    self.cur_mut().live_used = Some(input + output);
                 }
                 Ev::TurnDone { stats, .. } => {
                     if let Some(s) = stats {
-                        self.meter = Some(s);
+                        self.cur_mut().meter = Some(s);
                     }
                     self.reload_window_caps();
-                    self.live_used = None;
-                    self.busy = false;
-                    self.pending = None;
+                    self.cur_mut().live_used = None;
+                    self.cur_mut().busy = false;
+                    self.cur_mut().pending = None;
                     self.refresh_chats();
                 }
-                Ev::Error(m) => self.error = Some(m),
-                Ev::Note(n) => self.note = Some(n),
+                Ev::Error(m) => self.cur_mut().error = Some(m),
+                Ev::Note(n) => self.cur_mut().note = Some(n),
                 Ev::Compacted { stats } => {
-                    self.meter = Some(stats);
+                    self.cur_mut().meter = Some(stats);
                     self.refresh_chats();
                 }
                 // No card for it yet: dropping the reply dismisses it.
@@ -270,7 +239,7 @@ impl App {
                 Ev::Saved => {
                     self.refresh_chats();
                     // Reopened before the stopped turn was written: show it.
-                    if marked.chat_id.as_ref() == Some(&self.chat_id) && !self.busy {
+                    if marked.chat_id.as_ref() == Some(&self.cur().id) && !self.cur().busy {
                         self.reload_messages();
                     }
                 }
@@ -324,21 +293,26 @@ impl App {
     /// #68: on each busy→idle transition send exactly one queued message;
     /// keep draining while the last deliver was a local slash command.
     pub fn drain_queue(&mut self) {
-        let became_idle = self.was_busy && !self.busy;
-        self.was_busy = self.busy;
-        if logic::should_drain(self.busy, became_idle, self.queue.len(), self.drain_local) {
-            if let Some(item) = self.queue.pop() {
-                self.drain_local = !self.deliver(item.text, item.files);
+        let became_idle = self.cur().was_busy && !self.cur().busy;
+        self.cur_mut().was_busy = self.cur().busy;
+        if logic::should_drain(
+            self.cur().busy,
+            became_idle,
+            self.cur().queue.len(),
+            self.cur().drain_local,
+        ) {
+            if let Some(item) = self.cur_mut().queue.pop() {
+                self.cur_mut().drain_local = !self.deliver(item.text, item.files);
             }
         }
     }
 
     /// "Send now" on a queue that Stop paused.
     pub fn send_queued(&mut self) {
-        self.queue.resume();
-        if !self.busy {
-            if let Some(item) = self.queue.pop() {
-                self.drain_local = !self.deliver(item.text, item.files);
+        self.cur_mut().queue.resume();
+        if !self.cur().busy {
+            if let Some(item) = self.cur_mut().queue.pop() {
+                self.cur_mut().drain_local = !self.deliver(item.text, item.files);
             }
         }
     }
@@ -348,18 +322,20 @@ impl App {
         for f in dropped {
             let path = f.path().to_path_buf();
             if path.as_os_str().is_empty() {
-                self.note = Some(
+                self.cur_mut().note = Some(
                     "A dropped file had no path on disk; attach it with the paperclip instead."
                         .into(),
                 );
             } else {
-                self.attachments.push(path.to_string_lossy().into_owned());
+                self.cur_mut()
+                    .attachments
+                    .push(path.to_string_lossy().into_owned());
             }
         }
     }
 
     fn on_text(&mut self, t: String) {
-        if let Some(last) = self.msgs.last_mut() {
+        if let Some(last) = self.cur_mut().msgs.last_mut() {
             if last.role == Role::Assistant {
                 match last.blocks.last_mut() {
                     Some(Block::Text(s)) => s.push_str(&t),
@@ -368,7 +344,7 @@ impl App {
                 return;
             }
         }
-        self.msgs.push(UiMsg {
+        self.cur_mut().msgs.push(UiMsg {
             id: new_id(),
             role: Role::Assistant,
             blocks: vec![Block::Text(t)],
@@ -377,7 +353,11 @@ impl App {
 
     fn on_tool_start(&mut self, id: String, name: String, input: String) {
         self.ensure_assistant();
-        let last = self.msgs.last_mut().expect("assistant message exists");
+        let last = self
+            .cur_mut()
+            .msgs
+            .last_mut()
+            .expect("assistant message exists");
         if last
             .blocks
             .iter()
@@ -396,7 +376,11 @@ impl App {
 
     fn on_tool_end(&mut self, id: String, name: String, output: String, ok: bool) {
         self.ensure_assistant();
-        let last = self.msgs.last_mut().expect("assistant message exists");
+        let last = self
+            .cur_mut()
+            .msgs
+            .last_mut()
+            .expect("assistant message exists");
         if let Some(b) = last
             .blocks
             .iter_mut()
@@ -421,9 +405,9 @@ impl App {
     }
 
     fn ensure_assistant(&mut self) {
-        let needs = !matches!(self.msgs.last(), Some(m) if m.role == Role::Assistant);
+        let needs = !matches!(self.cur().msgs.last(), Some(m) if m.role == Role::Assistant);
         if needs {
-            self.msgs.push(UiMsg {
+            self.cur_mut().msgs.push(UiMsg {
                 id: new_id(),
                 role: Role::Assistant,
                 blocks: Vec::new(),
@@ -450,7 +434,7 @@ impl App {
                     true
                 }
                 Err(e) => {
-                    self.note = Some(e);
+                    self.cur_mut().note = Some(e);
                     false
                 }
             };
@@ -462,69 +446,69 @@ impl App {
     fn start_turn(&mut self, text: String, skill: Option<(String, String)>, files: Vec<String>) {
         self.refresh_cfg();
         let display = with_refs(&text, &files);
-        self.msgs.push(UiMsg {
+        self.cur_mut().msgs.push(UiMsg {
             id: new_id(),
             role: Role::User,
             blocks: vec![Block::Text(display)],
         });
-        self.error = None;
-        self.note = None;
-        self.busy = true;
-        self.turn_seq += 1;
+        self.cur_mut().error = None;
+        self.cur_mut().note = None;
+        self.cur_mut().busy = true;
+        self.cur_mut().turn += 1;
         self.engine.send(Cmd::Send {
-            turn: self.turn_seq,
-            chat_id: self.chat_id.clone(),
+            turn: self.cur().turn,
+            chat_id: self.cur().id.clone(),
             prompt: text,
             skill,
             files,
-            workspace: self.chat_workspace.clone(),
+            workspace: self.cur().workspace.clone(),
         });
     }
 
     /// Port of `submit`: queue while busy (#68), else deliver.
     pub fn submit(&mut self) {
-        if self.composer.trim().is_empty() && self.attachments.is_empty() {
+        if self.cur().composer.trim().is_empty() && self.cur().attachments.is_empty() {
             return;
         }
-        if self.folder_problem.is_some() {
+        if self.cur().folder_problem.is_some() {
             return; // the banner says why, and the text stays in the box
         }
-        let text = std::mem::take(&mut self.composer);
-        let files = std::mem::take(&mut self.attachments);
+        let text = std::mem::take(&mut self.cur_mut().composer);
+        let files = std::mem::take(&mut self.cur_mut().attachments);
         let cmds = commands::slash_commands(&self.chat_cfg());
         let local = commands::parse_command(&text, &cmds)
             .is_some_and(|(name, _)| commands::builtin_commands().iter().any(|c| c.name == name));
-        if self.busy && !local {
-            let dropped = self.queue.push(QueueItem {
+        if self.cur().busy && !local {
+            let dropped = self.cur_mut().queue.push(QueueItem {
                 text: text.clone(),
                 files,
             });
             if dropped {
-                self.note = Some(format!(
+                self.cur_mut().note = Some(format!(
                     "Queue full ({QUEUE_CAP}): dropped the oldest queued message."
                 ));
             }
         } else if self.deliver(text.clone(), files) {
-            self.queue.resume(); // a new message takes the queue along
+            self.cur_mut().queue.resume(); // a new message takes the queue along
         }
         if !text.trim().is_empty() {
             // Recall source: dedupe, newest last, capped (TS localStorage).
-            self.sent.retain(|x| *x != text);
-            self.sent.push(text);
-            if self.sent.len() > HISTORY_CAP {
-                let over = self.sent.len() - HISTORY_CAP;
-                self.sent.drain(..over);
+            self.cur_mut().sent.retain(|x| *x != text);
+            self.cur_mut().sent.push(text);
+            if self.cur().sent.len() > HISTORY_CAP {
+                let over = self.cur().sent.len() - HISTORY_CAP;
+                self.cur_mut().sent.drain(..over);
             }
         }
-        self.recall = Recall::default();
-        self.slash_idx = 0;
+        self.cur_mut().recall = Recall::default();
+        self.cur_mut().slash_idx = 0;
     }
 
     /// #50: walk sent messages; source = session history then this chat's
     /// user messages (first occurrence wins, like the TS Set).
     pub fn do_recall(&mut self, up: bool) {
-        let mut source = self.sent.clone();
-        for m in &self.msgs {
+        let mut source = self.cur().sent.clone();
+        for m in &self.cur().msgs {
             if m.role != Role::User {
                 continue;
             }
@@ -534,36 +518,39 @@ impl App {
                 }
             }
         }
-        let value = self.composer.clone();
+        let value = self.cur().composer.clone();
         // Single-line composer: the caret is always at both edges.
-        let at_edge = !self.composer.contains('\n');
+        let at_edge = !self.cur().composer.contains('\n');
         if let Some((state, text)) =
-            logic::recall(&source, self.recall.clone(), up, &value, at_edge)
+            logic::recall(&source, self.cur().recall.clone(), up, &value, at_edge)
         {
-            self.recall = state;
-            self.last_programmatic = Some(text.clone());
-            self.composer = text;
+            self.cur_mut().recall = state;
+            self.cur_mut().last_programmatic = Some(text.clone());
+            self.cur_mut().composer = text;
         }
     }
 
     /// The slash menu's rows for the current input (empty = closed).
     pub fn slash_menu(&self) -> Vec<usize> {
-        slash_matches(&self.composer, &commands::slash_commands(&self.chat_cfg()))
+        slash_matches(
+            &self.cur().composer,
+            &commands::slash_commands(&self.chat_cfg()),
+        )
     }
 
     /// Enter/Tab on the highlighted slash row: replace the composer, or
     /// submit when the input already is exactly `/name`.
     pub fn slash_pick(&mut self, submit_instead: bool) {
         let cmds = commands::slash_commands(&self.chat_cfg());
-        let matches = slash_matches(&self.composer, &cmds);
+        let matches = slash_matches(&self.cur().composer, &cmds);
         if matches.is_empty() {
             return;
         }
-        let cmd: &Command = &cmds[matches[self.slash_idx % matches.len()]];
-        match slash_insert(&self.composer, cmd) {
+        let cmd: &Command = &cmds[matches[self.cur().slash_idx % matches.len()]];
+        match slash_insert(&self.cur().composer, cmd) {
             Some(insert) => {
-                self.last_programmatic = Some(insert.clone());
-                self.composer = insert;
+                self.cur_mut().last_programmatic = Some(insert.clone());
+                self.cur_mut().composer = insert;
             }
             None if submit_instead => self.submit(),
             None => {}
@@ -573,7 +560,9 @@ impl App {
     pub fn attach_files(&mut self) {
         if let Some(files) = rfd::FileDialog::new().pick_files() {
             for f in files {
-                self.attachments.push(f.to_string_lossy().into_owned());
+                self.cur_mut()
+                    .attachments
+                    .push(f.to_string_lossy().into_owned());
             }
         }
     }
@@ -592,7 +581,7 @@ impl App {
             }
             "model" => {
                 if arg.is_empty() {
-                    self.note = Some(format!(
+                    self.cur_mut().note = Some(format!(
                         "Model: {}. Usage: /model <provider/model>",
                         self.cfg.model
                     ));
@@ -611,7 +600,7 @@ impl App {
                     };
                     self.update_cfg(|c| c.effort = effort);
                 }
-                _ => self.note = Some("Usage: /effort low|medium|high|xhigh|max".into()),
+                _ => self.cur_mut().note = Some("Usage: /effort low|medium|high|xhigh|max".into()),
             },
             "clear" => self.new_chat(),
             "help" => {
@@ -627,43 +616,46 @@ impl App {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                self.note = Some(list);
+                self.cur_mut().note = Some(list);
             }
             "resume" => {
-                self.note = Some("Open a previous conversation from the sidebar.".into());
+                self.cur_mut().note = Some("Open a previous conversation from the sidebar.".into());
             }
             "rename" => {
                 if arg.is_empty() {
-                    self.note = Some("Usage: /rename <title>".into());
+                    self.cur_mut().note = Some("Usage: /rename <title>".into());
                 } else {
-                    self.title = arg.to_string();
-                    if !self.msgs.is_empty() {
+                    self.cur_mut().title = arg.to_string();
+                    if !self.cur().msgs.is_empty() {
                         let _ = history::save_chat(&Chat {
-                            id: self.chat_id.clone(),
+                            id: self.cur().id.clone(),
                             title: Some(arg.to_string()),
                             updated: Some(now_ms()),
                             ..Chat::default()
                         });
-                        let id = self.chat_id.clone();
+                        let id = self.cur().id.clone();
                         self.edit_row(&id, |c| c.title = Some(arg.to_string()));
                         self.refresh_chats();
                     }
                 }
             }
-            "cost" => match history::load_chat(&self.chat_id) {
+            "cost" => match history::load_chat(&self.cur().id) {
                 Ok(c) => {
                     let u = c.usage.unwrap_or_default();
-                    self.note = Some(format!(
+                    self.cur_mut().note = Some(format!(
                         "This conversation: {} input + {} output tokens.",
                         u.input, u.output
                     ));
                 }
-                Err(_) => self.note = Some("This conversation: 0 input + 0 output tokens.".into()),
+                Err(_) => {
+                    self.cur_mut().note =
+                        Some("This conversation: 0 input + 0 output tokens.".into())
+                }
             },
             "compact" => self.compact_now(),
-            "context" => match &self.meter {
+            "context" => match &self.cur().meter {
                 Some(s) => {
-                    self.note = Some(format!(
+                    self.cur_mut().note = Some(format!(
                         "{}/{} tokens ({:.0}%){}",
                         s.used,
                         s.window,
@@ -676,7 +668,8 @@ impl App {
                     ))
                 }
                 None => {
-                    self.note = Some("No context usage yet: send a message first.".into());
+                    self.cur_mut().note =
+                        Some("No context usage yet: send a message first.".into());
                 }
             },
             "memory" => self.memory_cmd(arg),
@@ -686,8 +679,10 @@ impl App {
             "permissions" => self.open_settings(crate::settings::SetTab::Permissions),
             "schedule" => self.open_schedules(),
             "trust" => self.trust_workspace(),
-            "tasks" => self.note = Some("Background jobs arrive with a later phase.".into()),
-            _ => self.note = Some(format!("Unknown command /{name}")),
+            "tasks" => {
+                self.cur_mut().note = Some("Background jobs arrive with a later phase.".into())
+            }
+            _ => self.cur_mut().note = Some(format!("Unknown command /{name}")),
         }
     }
 
@@ -695,21 +690,21 @@ impl App {
         let forget = arg.strip_prefix("forget ").map(str::trim);
         if let Some(id) = forget.and_then(|s| s.parse::<i64>().ok()) {
             match memory::forget_memory(id) {
-                Ok(true) => self.note = Some(format!("Forgot memory #{id}.")),
-                Ok(false) => self.note = Some(format!("No memory #{id}.")),
-                Err(e) => self.note = Some(format!("Forget failed: {e}")),
+                Ok(true) => self.cur_mut().note = Some(format!("Forgot memory #{id}.")),
+                Ok(false) => self.cur_mut().note = Some(format!("No memory #{id}.")),
+                Err(e) => self.cur_mut().note = Some(format!("Forget failed: {e}")),
             }
             return;
         }
         let rows = if arg.is_empty() {
-            memory::list_memories(&self.chat_workspace, 50)
+            memory::list_memories(&self.cur().workspace, 50)
         } else {
             let embed = memory::embedder(&self.cfg);
-            memory::search_memory(arg, &self.chat_workspace, embed.as_deref(), Some(20))
+            memory::search_memory(arg, &self.cur().workspace, embed.as_deref(), Some(20))
         };
         match rows {
             Ok(list) if !list.is_empty() => {
-                self.note = Some(
+                self.cur_mut().note = Some(
                     list.iter()
                         .map(|m| format!("#{} [{}] {}", m.id, m.kind, m.text))
                         .collect::<Vec<_>>()
@@ -717,31 +712,36 @@ impl App {
                 );
             }
             Ok(_) if arg.is_empty() => {
-                self.note = Some(
+                self.cur_mut().note = Some(
                     "No memories yet. They are saved from compacted chats, or when you ask me to remember something."
                         .into(),
                 );
             }
-            Ok(_) => self.note = Some("No matching memories.".into()),
-            Err(e) => self.note = Some(format!("Memory error: {e}")),
+            Ok(_) => self.cur_mut().note = Some("No matching memories.".into()),
+            Err(e) => self.cur_mut().note = Some(format!("Memory error: {e}")),
         }
     }
 
     pub fn compact_now(&mut self) {
-        if self.busy {
-            self.note = Some("Wait for the reply to finish, then compact.".into());
+        if self.cur().busy {
+            self.cur_mut().note = Some("Wait for the reply to finish, then compact.".into());
             return;
         }
-        let users = self.msgs.iter().filter(|m| m.role == Role::User).count();
+        let users = self
+            .cur()
+            .msgs
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .count();
         if users < 2 {
-            self.note = Some("Nothing to compact yet.".into());
+            self.cur_mut().note = Some("Nothing to compact yet.".into());
             return;
         }
-        self.turn_seq += 1;
+        self.cur_mut().turn += 1;
         self.engine.send(Cmd::Compact {
-            turn: self.turn_seq,
-            chat_id: self.chat_id.clone(),
-            workspace: self.chat_workspace.clone(),
+            turn: self.cur().turn,
+            chat_id: self.cur().id.clone(),
+            workspace: self.cur().workspace.clone(),
         });
     }
 
@@ -749,14 +749,19 @@ impl App {
 
     pub fn stop(&mut self) {
         self.engine.send(Cmd::Cancel {
-            chat_id: self.chat_id.clone(),
+            chat_id: self.cur().id.clone(),
         });
-        self.turn_seq += 1; // invalidate the dying turn's late events
-        self.busy = false;
-        self.queue.pause();
+        self.cur_mut().turn += 1; // invalidate the dying turn's late events
+        self.cur_mut().busy = false;
+        self.cur_mut().queue.pause();
         // Dropped reply = denied; that call never started.
-        let unanswered = self.pending.take().map(|p| p.id);
-        for b in self.msgs.iter_mut().flat_map(|m| m.blocks.iter_mut()) {
+        let unanswered = self.cur_mut().pending.take().map(|p| p.id);
+        for b in self
+            .cur_mut()
+            .msgs
+            .iter_mut()
+            .flat_map(|m| m.blocks.iter_mut())
+        {
             if let Block::Tool {
                 call_id,
                 state,
@@ -775,41 +780,41 @@ impl App {
                 }
             }
         }
-        self.live_used = None;
+        self.cur_mut().live_used = None;
     }
 
     pub fn new_chat(&mut self) {
         self.stop();
-        self.chat_id = new_id();
-        self.window_caps.clear();
-        self.chat_workspace = self.cfg.workspace.clone();
-        self.folder_problem = self.missing_folder();
-        self.title.clear();
-        self.msgs.clear();
-        self.queue = Queue::default();
-        self.recall = Recall::default();
-        self.meter = None;
-        self.error = None;
-        self.note = None;
+        self.rekey(new_id());
+        self.cur_mut().window_caps.clear();
+        self.cur_mut().workspace = self.cfg.workspace.clone();
+        self.cur_mut().folder_problem = self.missing_folder();
+        self.cur_mut().title.clear();
+        self.cur_mut().msgs.clear();
+        self.cur_mut().queue = Queue::default();
+        self.cur_mut().recall = Recall::default();
+        self.cur_mut().meter = None;
+        self.cur_mut().error = None;
+        self.cur_mut().note = None;
         self.view = View::Chat;
         self.focus_composer = true;
         self.renaming = None;
         self.confirm_del = None;
-        self.md_caches.clear();
-        self.heights.clear();
+        self.cur_mut().md_caches.clear();
+        self.cur_mut().heights.clear();
     }
 
     pub fn open_chat(&mut self, id: &str) {
         let c = match history::load_chat(id) {
             Ok(c) => c,
             Err(e) => {
-                self.note = Some(format!("Conversation not found: {e}"));
+                self.cur_mut().note = Some(format!("Conversation not found: {e}"));
                 return;
             }
         };
         self.stop();
-        self.queue = Queue::default();
-        self.chat_id = c.id.clone();
+        self.cur_mut().queue = Queue::default();
+        self.rekey(c.id.clone());
         let exists = |p: &str| std::path::Path::new(p).is_dir();
         let (folder, problem) =
             match logic::chat_folder(c.workspace.as_deref(), &self.cfg.workspace, exists) {
@@ -824,28 +829,28 @@ impl App {
                     (ws, Some(why))
                 }
             };
-        self.chat_workspace = folder;
-        self.folder_problem = problem;
+        self.cur_mut().workspace = folder;
+        self.cur_mut().folder_problem = problem;
         self.view = View::Chat;
         self.focus_composer = true;
-        self.title = c.title.clone().unwrap_or_default();
-        self.msgs = ui_msgs(&c);
-        self.window_caps = c.window_caps.unwrap_or_default();
-        self.meter = None;
-        self.error = None;
-        self.note = None;
+        self.cur_mut().title = c.title.clone().unwrap_or_default();
+        self.cur_mut().msgs = ui_msgs(&c);
+        self.cur_mut().window_caps = c.window_caps.unwrap_or_default();
+        self.cur_mut().meter = None;
+        self.cur_mut().error = None;
+        self.cur_mut().note = None;
         self.renaming = None;
         self.confirm_del = None;
-        self.recall = Recall::default(); // cursor pointed into the old chat
-        self.md_caches.clear();
-        self.heights.clear();
+        self.cur_mut().recall = Recall::default(); // cursor pointed into the old chat
+        self.cur_mut().md_caches.clear();
+        self.cur_mut().heights.clear();
     }
 
     fn reload_messages(&mut self) {
-        if let Ok(c) = history::load_chat(&self.chat_id) {
-            self.msgs = ui_msgs(&c);
-            self.md_caches.clear();
-            self.heights.clear();
+        if let Ok(c) = history::load_chat(&self.cur().id) {
+            self.cur_mut().msgs = ui_msgs(&c);
+            self.cur_mut().md_caches.clear();
+            self.cur_mut().heights.clear();
         }
     }
 
@@ -858,7 +863,7 @@ impl App {
         self.chats.retain(|c| c.id != id);
         self.regroup();
         self.confirm_del = None;
-        if id == self.chat_id {
+        if id == self.cur().id {
             self.new_chat();
         }
     }
@@ -870,11 +875,11 @@ impl App {
             ..Chat::default()
         });
         if let Err(e) = saved {
-            self.note = Some(format!("Not renamed: {e}"));
+            self.cur_mut().note = Some(format!("Not renamed: {e}"));
             return;
         }
-        if id == self.chat_id {
-            self.title = title.to_string();
+        if id == self.cur().id {
+            self.cur_mut().title = title.to_string();
         }
         self.renaming = None;
         self.edit_row(id, |c| c.title = Some(title.to_string()));
@@ -889,7 +894,7 @@ impl App {
         });
         match saved {
             Ok(()) => self.edit_row(id, |c| c.pinned = on),
-            Err(e) => self.note = Some(format!("Not pinned: {e}")),
+            Err(e) => self.cur_mut().note = Some(format!("Not pinned: {e}")),
         }
         self.refresh_chats();
     }
@@ -933,7 +938,7 @@ impl App {
                 true
             }
             Err(e) => {
-                self.note = Some(format!("Settings not saved: {e}"));
+                self.cur_mut().note = Some(format!("Settings not saved: {e}"));
                 false
             }
         }
@@ -965,13 +970,13 @@ impl App {
     /// `/trust`: allow this folder's `.claude/settings.json` hooks to run.
     /// PROTECTED, so the native confirm guards it like any other patch.
     pub fn trust_workspace(&mut self) {
-        let ws = self.chat_workspace.clone();
+        let ws = self.cur().workspace.clone();
         if ws.is_empty() {
-            self.note = Some("Open a project folder first.".into());
+            self.cur_mut().note = Some("Open a project folder first.".into());
             return;
         }
         if self.cfg.trusted_workspaces.contains(&ws) {
-            self.note = Some("This folder is already trusted.".into());
+            self.cur_mut().note = Some("This folder is already trusted.".into());
             return;
         }
         let mut list = self.cfg.trusted_workspaces.clone();
@@ -984,9 +989,9 @@ impl App {
         self.save_patch(patch);
         // Chat-initiated saves surface in the composer banner.
         if let Some(e) = self.st.err.take() {
-            self.note = Some(e);
+            self.cur_mut().note = Some(e);
         } else {
-            self.note = Some("Workspace trusted: its .claude hooks can run.".into());
+            self.cur_mut().note = Some("Workspace trusted: its .claude hooks can run.".into());
         }
     }
 
@@ -1026,7 +1031,7 @@ impl App {
         }
         let pid = self.cfg.model.split('/').next().unwrap_or("").to_string();
         if !config::all_providers(&self.cfg).iter().any(|p| p.id == pid) {
-            self.note = Some(format!(
+            self.cur_mut().note = Some(format!(
                 "Unknown provider in model \"{}\". Use /model <provider/model>.",
                 self.cfg.model
             ));
@@ -1036,7 +1041,7 @@ impl App {
             return; // the note says why; the key stays in the box
         }
         self.key_input.clear();
-        self.note = Some("Key saved.".into());
+        self.cur_mut().note = Some("Key saved.".into());
         self.reset_models();
     }
 
@@ -1049,28 +1054,28 @@ impl App {
         };
         let dir = dir.to_string_lossy().into_owned();
         if jail::unsafe_workspace(&dir) {
-            self.note = Some(
+            self.cur_mut().note = Some(
                 "Your home folder or a drive root is too broad to work in. Choose a project folder."
                     .into(),
             );
             return;
         }
-        if self.folder_problem.is_some() && !self.msgs.is_empty() {
+        if self.cur().folder_problem.is_some() && !self.cur().msgs.is_empty() {
             let _ = history::save_chat(&Chat {
-                id: self.chat_id.clone(),
+                id: self.cur().id.clone(),
                 workspace: Some(dir.clone()),
                 ..Chat::default()
             });
-            self.chat_workspace = dir;
-            self.folder_problem = None;
+            self.cur_mut().workspace = dir;
+            self.cur_mut().folder_problem = None;
             return;
         }
         if !self.update_cfg(|c| c.workspace = dir) {
             return;
         }
-        if self.msgs.is_empty() {
-            self.chat_workspace = self.cfg.workspace.clone();
-            self.folder_problem = None;
+        if self.cur().msgs.is_empty() {
+            self.cur_mut().workspace = self.cfg.workspace.clone();
+            self.cur_mut().folder_problem = None;
         } else {
             self.new_chat();
         }
@@ -1079,14 +1084,14 @@ impl App {
     /// The config as this chat sees it: same settings, its own folder.
     fn chat_cfg(&self) -> Config {
         Config {
-            workspace: self.chat_workspace.clone(),
+            workspace: self.cur().workspace.clone(),
             ..self.cfg.clone()
         }
     }
 
     pub fn set_model(&mut self, id: String) {
         self.update_cfg(|c| c.model = id);
-        self.meter = None; // window belongs to the old model
+        self.cur_mut().meter = None; // window belongs to the old model
     }
 
     pub fn request_models(&mut self) {
@@ -1111,7 +1116,7 @@ impl App {
     }
 
     pub fn workspace_label(&self) -> String {
-        let name = folder_name(&self.chat_workspace);
+        let name = folder_name(&self.cur().workspace);
         if name.is_empty() {
             "Open folder".to_string()
         } else {
@@ -1122,10 +1127,10 @@ impl App {
     /// The context chip's numbers: the last turn's stats, or the live
     /// step usage while a turn runs.
     pub fn meter_used(&self) -> Option<u64> {
-        if let Some(u) = self.live_used {
+        if let Some(u) = self.cur().live_used {
             return Some(u);
         }
-        self.meter.as_ref().map(|s| s.used)
+        self.cur().meter.as_ref().map(|s| s.used)
     }
 
     pub fn window(&self) -> u64 {
@@ -1134,12 +1139,12 @@ impl App {
 
     /// The window this chat is fitted into (`context::chat_window`).
     pub fn chat_window(&self) -> u64 {
-        let cap = self.window_caps.get(&self.cfg.model);
+        let cap = self.cur().window_caps.get(&self.cfg.model);
         cap.map_or(self.window(), |cap| self.window().min(*cap))
     }
 
     fn reload_window_caps(&mut self) {
-        self.window_caps = history::load_chat(&self.chat_id)
+        self.cur_mut().window_caps = history::load_chat(&self.cur().id)
             .ok()
             .and_then(|c| c.window_caps)
             .unwrap_or_default();
@@ -1148,10 +1153,11 @@ impl App {
     /// TS `shortModel`-style title for the current chat before the engine
     /// saves one: first user text, 60 chars.
     pub fn display_title(&self) -> String {
-        if !self.title.is_empty() {
-            return self.title.clone();
+        if !self.cur().title.is_empty() {
+            return self.cur().title.clone();
         }
-        self.msgs
+        self.cur()
+            .msgs
             .iter()
             .find(|m| m.role == Role::User)
             .and_then(|m| m.blocks.first())

@@ -17,6 +17,7 @@ mod forms;
 mod logic;
 mod onboarding;
 mod panels;
+mod session;
 mod settings;
 mod shell;
 mod shortcuts;
