@@ -36,8 +36,7 @@ impl SetTab {
     ];
 }
 
-/// The add/edit form for one MCP server. `env`/`headers` are prefilled with
-/// `forms::mask` values: secrets are never echoed back verbatim.
+/// The add/edit form for one MCP server.
 #[derive(Clone, Default)]
 pub struct McpForm {
     pub name: String,
@@ -45,9 +44,9 @@ pub struct McpForm {
     pub stdio: bool,
     pub command: String,
     pub args: String,
-    pub env: String,
+    pub env: Vec<forms::Pair>,
     pub url: String,
-    pub headers: String,
+    pub headers: Vec<forms::Pair>,
     pub disabled: bool,
 }
 
@@ -217,6 +216,7 @@ impl App {
                 self.cfg = c;
                 if self.msgs.is_empty() {
                     self.chat_workspace = self.cfg.workspace.clone();
+                    self.folder_problem = self.missing_folder();
                 }
                 self.st.err = None;
                 if patch.contains_key("keys") {
@@ -984,7 +984,7 @@ impl App {
         ui.label(
             RichText::new(
                 "Toggle to enable/disable a server; Reconnect to retry an errored one. Secret \
-                 values are masked and never echoed back verbatim.",
+                 values stay hidden until you press Show.",
             )
             .weak(),
         );
@@ -1107,13 +1107,7 @@ impl App {
                             .desired_width(f32::INFINITY)
                             .hint_text("[\"-y\", \"@modelcontextprotocol/server-everything\"]"),
                     );
-                    ui.label("Env (JSON object)");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut form.env)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("{\"API_KEY\": \"…\"}"),
-                    );
+                    pair_rows(ui, "Environment variables", &mut form.env, "API_KEY");
                 } else {
                     ui.horizontal(|ui| {
                         ui.label("URL");
@@ -1123,13 +1117,7 @@ impl App {
                                 .hint_text("https://example.com/mcp"),
                         );
                     });
-                    ui.label("Headers (JSON object)");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut form.headers)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("{\"Authorization\": \"…\"}"),
-                    );
+                    pair_rows(ui, "Headers", &mut form.headers, "Authorization");
                 }
                 ui.checkbox(&mut form.disabled, "Start disabled");
                 ui.add_space(4.0);
@@ -1174,71 +1162,24 @@ impl App {
             .and_then(|v| v.get("trusted"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let mut server = if form.stdio {
+        let server = if form.stdio {
             let args = match parse(&form.args, "args")? {
                 Value::Null => json!([]),
                 Value::Array(a) => Value::Array(a),
                 _ => return Err("Args must be a JSON array.".into()),
             };
-            let env = match parse(&form.env, "env")? {
-                Value::Null => json!({}),
-                Value::Object(o) => {
-                    for (k, v) in &o {
-                        if !v.is_string() {
-                            return Err(format!("Env value for {k} must be a string."));
-                        }
-                    }
-                    Value::Object(o)
-                }
-                _ => return Err("Env must be a JSON object.".into()),
-            };
+            let env = forms::pairs_object(&form.env, "Environment variables")?;
             json!({
                 "command": form.command, "args": args, "env": env,
                 "disabled": form.disabled, "trusted": trusted
             })
         } else {
-            let headers = match parse(&form.headers, "headers")? {
-                Value::Null => json!({}),
-                Value::Object(o) => {
-                    for (k, v) in &o {
-                        if !v.is_string() {
-                            return Err(format!("Header value for {k} must be a string."));
-                        }
-                    }
-                    Value::Object(o)
-                }
-                _ => return Err("Headers must be a JSON object.".into()),
-            };
+            let headers = forms::pairs_object(&form.headers, "Headers")?;
             json!({
                 "url": form.url, "headers": headers,
                 "disabled": form.disabled, "trusted": trusted
             })
         };
-        if form.edit {
-            if let Some(old) = self.cfg.mcp_servers.get(&name).cloned() {
-                // Prefilled secrets came back masked: restore the stored ones.
-                if let (Some(old_env), Some(new_env)) = (
-                    old.get("env").and_then(Value::as_object),
-                    server.get("env").and_then(Value::as_object),
-                ) {
-                    let restored = forms::unmask_vals(new_env, Some(old_env));
-                    server
-                        .as_object_mut()
-                        .expect("server object")
-                        .insert("env".into(), Value::Object(restored));
-                }
-                if let (Some(old_h), Some(new_h)) = (
-                    old.get("headers").and_then(Value::as_object),
-                    server.get("headers").and_then(Value::as_object),
-                ) {
-                    let restored = forms::unmask_vals(new_h, Some(old_h));
-                    server
-                        .as_object_mut()
-                        .expect("server object")
-                        .insert("headers".into(), Value::Object(restored));
-                }
-            }
-        }
         let mut servers = self.cfg.mcp_servers.clone();
         servers.insert(name.clone(), server);
         let mut patch = serde_json::Map::new();
@@ -1934,32 +1875,56 @@ fn str_list_ui(
     action
 }
 
-/// The edit form for an existing server, secrets masked (TS masks `env` and
-/// `headers` in the config response).
+/// Name and value rows; values are dots until their Show is pressed.
+fn pair_rows(ui: &mut egui::Ui, title: &str, rows: &mut Vec<forms::Pair>, example: &str) {
+    ui.label(title);
+    let mut remove = None;
+    for (i, row) in rows.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut row.name)
+                    .hint_text(example)
+                    .desired_width(150.0),
+            )
+            .on_hover_text("Name");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::icon_button(ui, theme::Icon::Close, "Remove").clicked() {
+                    remove = Some(i);
+                }
+                let toggle = if row.show { "Hide" } else { "Show" };
+                if ui.button(toggle).clicked() {
+                    row.show = !row.show;
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut row.value)
+                        .password(!row.show)
+                        .hint_text("value")
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        });
+    }
+    if let Some(i) = remove {
+        rows.remove(i);
+    }
+    if ui.button("Add row").clicked() {
+        rows.push(forms::Pair::default());
+    }
+    ui.add_space(4.0);
+}
+
 fn prefill_form(name: &str, raw: &Value) -> McpForm {
     let text = |f: &str| raw.get(f).and_then(Value::as_str).unwrap_or("").to_string();
-    let json_of = |f: &str, mask_secrets: bool| -> String {
-        match raw.get(f).and_then(Value::as_object) {
-            None => String::new(),
-            Some(m) => {
-                let v = if mask_secrets {
-                    Value::Object(forms::mask_vals(m))
-                } else {
-                    Value::Object(m.clone())
-                };
-                serde_json::to_string_pretty(&v).unwrap_or_default()
-            }
-        }
-    };
+    let rows = |f: &str| forms::pairs(raw.get(f).and_then(Value::as_object));
     McpForm {
         name: name.to_string(),
         edit: true,
         stdio: raw.get("command").is_some(),
         command: text("command"),
         args: raw.get("args").map(|v| v.to_string()).unwrap_or_default(),
-        env: json_of("env", true),
+        env: rows("env"),
         url: text("url"),
-        headers: json_of("headers", true),
+        headers: rows("headers"),
         disabled: raw
             .get("disabled")
             .and_then(Value::as_bool)

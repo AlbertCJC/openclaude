@@ -15,11 +15,14 @@ mod engine;
 mod engine_tests;
 mod forms;
 mod logic;
+mod onboarding;
 mod panels;
 mod settings;
 mod shell;
+mod shortcuts;
 mod sidebar;
 mod theme;
+mod transcript;
 mod views;
 
 use eframe::egui;

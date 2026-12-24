@@ -54,45 +54,43 @@ pub fn mask(k: &str) -> String {
     }
 }
 
-/// Mask every string value of an MCP `env`/`headers` object.
-pub fn mask_vals(m: &Map<String, Value>) -> Map<String, Value> {
-    m.iter()
-        .map(|(k, v)| {
-            (
-                k.clone(),
-                match v {
-                    Value::String(s) => Value::String(mask(s)),
-                    other => other.clone(),
-                },
-            )
-        })
-        .collect()
+// ------------------------------------------------------------------ pairs
+
+/// One MCP environment variable or header. The value is the stored one, drawn
+/// as dots unless `show`.
+#[derive(Clone, Default)]
+pub struct Pair {
+    pub name: String,
+    pub value: String,
+    pub show: bool,
 }
 
-/// A value that came back equal to `mask(old)` means "unchanged": restore
-/// the stored one (TS `unmaskVals`).
-pub fn unmask_vals(
-    new: &Map<String, Value>,
-    old: Option<&Map<String, Value>>,
-) -> Map<String, Value> {
-    new.iter()
-        .map(|(k, v)| {
-            let stored = old.and_then(|o| o.get(k)).and_then(Value::as_str);
-            let unchanged = stored.is_some_and(|s| v == &Value::String(mask(s)));
-            let restored = if unchanged {
-                stored.map(str::to_string)
-            } else {
-                None
-            };
-            (
-                k.clone(),
-                match restored {
-                    Some(s) => Value::String(s),
-                    None => v.clone(),
-                },
-            )
-        })
-        .collect()
+pub fn pairs(m: Option<&Map<String, Value>>) -> Vec<Pair> {
+    let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+    let rows = m.into_iter().flatten().map(|(k, v)| Pair {
+        name: k.clone(),
+        value: text(v),
+        show: false,
+    });
+    rows.collect()
+}
+
+/// Back to the object the config stores. Rows left empty are dropped.
+pub fn pairs_object(rows: &[Pair], what: &str) -> Result<Map<String, Value>, String> {
+    let mut out = Map::new();
+    for p in rows {
+        let name = p.name.trim();
+        if name.is_empty() {
+            if p.value.is_empty() {
+                continue;
+            }
+            return Err(format!("{what}: a value has no name."));
+        }
+        if out.insert(name.into(), p.value.clone().into()).is_some() {
+            return Err(format!("{what}: {name} is listed twice."));
+        }
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------ diff
@@ -559,18 +557,18 @@ mod tests {
     }
 
     #[test]
-    fn mask_vals_and_unmask_roundtrip() {
-        let old = patch(json!({"TOKEN": "supersecretvalue", "OTHER": "keep"}));
-        let shown = mask_vals(&old);
-        assert_eq!(shown["TOKEN"], "supe\u{2026}alue");
-        assert!(!shown["TOKEN"].as_str().unwrap().contains("supersecret"));
-        // Sending the masked value back means "unchanged".
-        let back = unmask_vals(&shown, Some(&old));
-        assert_eq!(back["TOKEN"], "supersecretvalue");
-        assert_eq!(back["OTHER"], "keep");
-        // A genuinely new value stays as typed.
-        let edited = patch(json!({"TOKEN": "brandnewtoken"}));
-        assert_eq!(unmask_vals(&edited, Some(&old))["TOKEN"], "brandnewtoken");
+    fn pairs_keep_the_saved_format() {
+        let saved = json!({"TOKEN": "abcdefghijkl", "DEBUG": "1"});
+        let mut rows = pairs(saved.as_object());
+        assert!(rows.iter().all(|r| !r.show), "hidden until asked");
+        assert_eq!(json!(pairs_object(&rows, "Env").unwrap()), saved);
+        rows.push(Pair::default()); // an untouched new row
+        assert_eq!(json!(pairs_object(&rows, "Env").unwrap()), saved);
+        rows[2].value = "x".into();
+        assert!(pairs_object(&rows, "Env").is_err(), "a value needs a name");
+        rows[2].name = "DEBUG".into();
+        assert!(pairs_object(&rows, "Env").is_err(), "names are unique");
+        assert!(pairs(None).is_empty());
     }
 
     #[test]

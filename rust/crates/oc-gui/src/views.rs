@@ -1,10 +1,11 @@
-//! `eframe::App` and the main screen: startup gates, keyboard shortcuts, the
+//! `eframe::App` and the main screen: startup gates, the
 //! title bar and the conversation (messages, tool cards, approvals).
 
 use crate::app::{App, View};
 use crate::logic::{self, Block, Role, ToolUi};
 use crate::theme::{self, pal, Icon, COLUMN};
-use eframe::egui::{self, vec2, Key, Modifiers, RichText, Stroke};
+use crate::transcript;
+use eframe::egui::{self, vec2, RichText, Stroke};
 use egui::collapsing_header::CollapsingState;
 use egui_commonmark::CommonMarkViewer;
 
@@ -34,8 +35,7 @@ impl App {
             self.settings_error_gate(ui);
             return;
         }
-        if self.needs_workspace() && self.view != View::Settings {
-            self.workspace_gate(ui);
+        if self.setup_screen(ui) {
             return;
         }
         self.shortcuts(ui.ctx());
@@ -48,35 +48,7 @@ impl App {
             View::Schedules => self.schedules_panel(ui),
             View::Memory => self.memory_panel(ui),
         }
-    }
-
-    /// Runs before the widgets, so a menu that is open keeps its Escape.
-    fn shortcuts(&mut self, ctx: &egui::Context) {
-        let menu = egui::Popup::is_any_open(ctx)
-            || self.renaming.is_some()
-            || (self.view == View::Chat && !self.slash_menu().is_empty());
-        let press = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
-        if press(Modifiers::COMMAND, Key::N) {
-            self.new_chat();
-        }
-        if press(Modifiers::COMMAND, Key::K) {
-            self.sidebar_open = true;
-            ctx.memory_mut(|m| m.request_focus(crate::sidebar::search_id()));
-        }
-        if press(Modifiers::COMMAND, Key::B) {
-            self.sidebar_open = !self.sidebar_open;
-        }
-        if press(Modifiers::COMMAND, Key::Comma) {
-            self.toggle_settings();
-        }
-        if !menu && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.view != View::Chat {
-                self.view = View::Chat;
-                self.focus_composer = true;
-            } else if self.busy {
-                self.stop();
-            }
-        }
+        self.shortcut_list(ui.ctx());
     }
 
     pub fn toggle_settings(&mut self) {
@@ -116,6 +88,9 @@ impl App {
                     if self.msgs.is_empty() {
                         self.chat_workspace = self.cfg.workspace.clone();
                     }
+                    if self.cfg_error.is_none() {
+                        self.begin_setup();
+                    }
                 }
                 if ui.button("Open folder").clicked() {
                     crate::shell::open_folder(&oc_core::config::data_dir());
@@ -127,29 +102,6 @@ impl App {
                 {
                     self.start_with_new_settings();
                 }
-            });
-        });
-    }
-
-    fn workspace_gate(&mut self, ui: &mut egui::Ui) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.26);
-                ui.label(RichText::new("Welcome to OpenClaude").font(theme::serif(32.0)));
-                ui.add_space(8.0);
-                ui.weak("Choose the project folder to work in. It only touches files inside it.");
-                if !self.cfg.workspace.is_empty() {
-                    ui.weak(format!(
-                        "{} can't be used: it is missing, or too broad to work in.",
-                        self.cfg.workspace
-                    ));
-                }
-                ui.add_space(18.0);
-                if theme::primary_button(ui, "Choose folder\u{2026}").clicked() {
-                    self.pick_workspace();
-                }
-                ui.add_space(8.0);
-                ui.small(RichText::new("You can switch folders at any time.").weak());
             });
         });
     }
@@ -210,12 +162,39 @@ impl App {
         ui.add_space(8.0);
         let msgs = std::mem::take(&mut self.msgs);
         let last = msgs.len() - 1;
+        let width = ui.available_width();
+        let versions: Vec<u64> = msgs.iter().map(transcript::version).collect();
+        // All but the last, which is always drawn: a reply that is still
+        // arriving must not take the place its shorter self had.
+        let known: Vec<Option<f32>> = msgs[..last]
+            .iter()
+            .zip(&versions)
+            .map(|(m, v)| self.heights.get(&m.id, *v, width))
+            .collect();
+        let top = ui.cursor().top();
+        let clip = ui.clip_rect();
+        let near = transcript::visible(
+            &known,
+            clip.top() - clip.height() - top,
+            clip.bottom() + clip.height() - top,
+        );
         for (i, m) in msgs.iter().enumerate() {
-            match m.role {
+            if let Some(&Some(height)) = known.get(i) {
+                if !near.contains(&i) {
+                    ui.add_space(height);
+                    ui.skip_ahead_auto_ids(1);
+                    continue;
+                }
+            }
+            let y = ui.cursor().top();
+            // Ids that don't depend on which other messages were drawn.
+            let id = egui::Id::unique(("message", &self.chat_id, i));
+            ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| match m.role {
                 Role::User => user_bubble(ui, m),
                 Role::Assistant => self.reply(ui, m, i == last),
-            }
+            });
             ui.add_space(12.0);
+            self.heights.set(&m.id, versions[i], ui.cursor().top() - y);
         }
         self.msgs = msgs;
         if self.pending.is_some() {

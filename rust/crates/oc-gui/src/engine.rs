@@ -848,71 +848,20 @@ async fn fetch_models() -> Vec<ModelGroup> {
         if keys.is_empty() && p.local != Some(true) {
             continue;
         }
-        let url = format!("{}/models", p.base_url.trim_end_matches('/'));
-        let mut req = http.get(&url).timeout(std::time::Duration::from_secs(8));
-        if !keys.is_empty() && p.local != Some(true) {
-            req = req.header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bearer {}", keys[0]),
-            );
-        }
-        let group = match req.send().await {
-            Ok(r) if r.status().is_success() => match r.json::<Value>().await {
-                Ok(data) => {
-                    let mut models: Vec<ModelInfo> = data
-                        .get("data")
-                        .and_then(Value::as_array)
-                        .map(|list| {
-                            list.iter()
-                                .filter_map(|m| {
-                                    let raw = m.get("id").and_then(Value::as_str)?;
-                                    let id =
-                                        format!("{}/{}", p.id, raw.trim_start_matches("models/"));
-                                    let reported = m
-                                        .get("context_length")
-                                        .or_else(|| m.get("context_window"))
-                                        .or_else(|| m.get("max_input_tokens"))
-                                        .or_else(|| {
-                                            m.get("top_provider")
-                                                .and_then(|t| t.get("context_length"))
-                                        })
-                                        .and_then(Value::as_u64);
-                                    let reported = reported.filter(|n| *n >= 1000);
-                                    if let Some(n) = reported {
-                                        found.insert(id.clone(), n);
-                                    }
-                                    Some(ModelInfo {
-                                        // #48: override > global > reported > table > 32k,
-                                        // applied per request like the TS route.
-                                        context_window: config::window_for(&cfg, &id, reported),
-                                        id,
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    models.sort_by(|a, b| a.id.cmp(&b.id));
-                    ModelGroup {
-                        name: p.name.clone(),
-                        models,
-                        error: None,
-                    }
-                }
-                Err(e) => ModelGroup {
-                    name: p.name.clone(),
-                    models: vec![],
-                    error: Some(e.to_string()),
-                },
-            },
-            Ok(r) => ModelGroup {
+        let key = keys
+            .first()
+            .filter(|_| p.local != Some(true))
+            .map(String::as_str);
+        let group = match provider_models(&cfg, &http, &p, key, &mut found).await {
+            Ok(models) => ModelGroup {
                 name: p.name.clone(),
-                models: vec![],
-                error: Some(format!("HTTP {}", r.status())),
+                models,
+                error: None,
             },
             Err(e) => ModelGroup {
                 name: p.name.clone(),
                 models: vec![],
-                error: Some(e.to_string()),
+                error: Some(e),
             },
         };
         // A local server that isn't running is simply not offered.
@@ -924,6 +873,56 @@ async fn fetch_models() -> Vec<ModelGroup> {
     // The list is still useful when the sizes can't be saved.
     let _ = config::save_reported_windows(&found);
     out
+}
+
+/// One provider's model list; sizes it reports are added to `found`.
+pub async fn provider_models(
+    cfg: &Config,
+    http: &reqwest::Client,
+    p: &config::Provider,
+    key: Option<&str>,
+    found: &mut BTreeMap<String, u64>,
+) -> Result<Vec<ModelInfo>, String> {
+    let url = format!("{}/models", p.base_url.trim_end_matches('/'));
+    let mut req = http.get(&url).timeout(std::time::Duration::from_secs(8));
+    if let Some(key) = key {
+        req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"));
+    }
+    let r = req.send().await.map_err(|e| e.to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("HTTP {}", r.status()));
+    }
+    let data = r.json::<Value>().await.map_err(|e| e.to_string())?;
+    let mut models: Vec<ModelInfo> = data
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|m| {
+                    let raw = m.get("id").and_then(Value::as_str)?;
+                    let id = format!("{}/{}", p.id, raw.trim_start_matches("models/"));
+                    let reported = m
+                        .get("context_length")
+                        .or_else(|| m.get("context_window"))
+                        .or_else(|| m.get("max_input_tokens"))
+                        .or_else(|| m.get("top_provider").and_then(|t| t.get("context_length")))
+                        .and_then(Value::as_u64);
+                    let reported = reported.filter(|n| *n >= 1000);
+                    if let Some(n) = reported {
+                        found.insert(id.clone(), n);
+                    }
+                    Some(ModelInfo {
+                        // #48: override > global > reported > table > 32k,
+                        // applied per request like the TS route.
+                        context_window: config::window_for(cfg, &id, reported),
+                        id,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(models)
 }
 
 fn now_ms() -> i64 {

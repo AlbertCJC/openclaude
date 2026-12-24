@@ -17,8 +17,10 @@ use tokio::sync::oneshot;
 use crate::engine::{Cmd, Engine, Ev, ModelGroup};
 use crate::logic::{
     self, folder_name, new_id, slash_insert, slash_matches, title_from, ui_from_value, with_refs,
-    Block, ChatFolder, Queue, QueueItem, Recall, Role, ToolUi, UiMsg, HISTORY_CAP, QUEUE_CAP,
+    Block, ChatFolder, ChatLoads, Queue, QueueItem, Recall, Role, ToolUi, UiMsg, HISTORY_CAP,
+    QUEUE_CAP,
 };
+use crate::transcript::Heights;
 use eframe::egui;
 use egui_commonmark::CommonMarkCache;
 
@@ -43,6 +45,8 @@ pub enum View {
 pub enum Bg {
     Plugins(Result<crate::settings::PluginData, String>),
     Memory(Result<Vec<oc_core::memory::Memory>, String>),
+    Chats(Vec<ChatSummary>),
+    Setup(crate::onboarding::SetupMsg),
 }
 
 pub struct App {
@@ -61,6 +65,7 @@ pub struct App {
     pub folder_problem: Option<String>,
     pub msgs: Vec<UiMsg>,
     pub chats: Vec<ChatSummary>,
+    pub chat_loads: ChatLoads,
     pub chat_q: String,
     /// `chats` under their headings, and the midnight that was computed with.
     pub groups: Vec<logic::ChatGroup>,
@@ -97,6 +102,15 @@ pub struct App {
     pub renaming: Option<(String, String)>,
     pub confirm_del: Option<String>,
     pub md_caches: HashMap<String, CommonMarkCache>,
+    /// Heights of the messages that needn't be laid out every frame.
+    pub heights: Heights,
+    /// The guided first start, while it is on screen.
+    pub setup: Option<crate::onboarding::Setup>,
+    /// A menu asked for by its shortcut, until the message box opens it.
+    pub menu_key: Option<crate::shortcuts::Action>,
+    pub show_shortcuts: bool,
+    /// Wakes the window when a background thread has a result.
+    pub ctx: egui::Context,
     /// P4b: which panel owns the main area.
     pub view: View,
     pub st: crate::settings::SettingsUi,
@@ -144,7 +158,8 @@ impl App {
             chat_workspace,
             folder_problem: None,
             msgs: Vec::new(),
-            chats: history::list_summaries(),
+            chats: Vec::new(),
+            chat_loads: Default::default(),
             chat_q: String::new(),
             groups: Vec::new(),
             grouped_at: 0, // grouped on the first frame
@@ -173,6 +188,11 @@ impl App {
             renaming: None,
             confirm_del: None,
             md_caches: HashMap::new(),
+            heights: Default::default(),
+            setup: None,
+            menu_key: None,
+            show_shortcuts: false,
+            ctx: cc.egui_ctx.clone(),
             last_programmatic: None,
             turn_seq: 0,
             view: View::Chat,
@@ -183,6 +203,10 @@ impl App {
             bg_rx,
         };
         app.reset_models();
+        app.refresh_chats();
+        if app.cfg_error.is_none() {
+            app.begin_setup();
+        }
         app.engine.send(Cmd::WatchUpdates);
         app
     }
@@ -254,8 +278,20 @@ impl App {
 
     /// Background-thread results: plugin loads/installs and memory searches.
     pub fn poll_bg(&mut self) {
-        for msg in self.bg_rx.try_iter() {
+        let arrived: Vec<Bg> = self.bg_rx.try_iter().collect();
+        for msg in arrived {
             match msg {
+                Bg::Chats(list) => {
+                    let (list, again) = self.chat_loads.finish(list);
+                    if let Some(list) = list {
+                        self.chats = list;
+                        self.regroup();
+                    }
+                    if again {
+                        self.load_chats();
+                    }
+                }
+                Bg::Setup(msg) => self.on_setup(msg),
                 Bg::Plugins(r) => {
                     self.st.plugin_busy = None;
                     match r {
@@ -603,6 +639,8 @@ impl App {
                             updated: Some(now_ms()),
                             ..Chat::default()
                         });
+                        let id = self.chat_id.clone();
+                        self.edit_row(&id, |c| c.title = Some(arg.to_string()));
                         self.refresh_chats();
                     }
                 }
@@ -738,7 +776,7 @@ impl App {
         self.chat_id = new_id();
         self.window_caps.clear();
         self.chat_workspace = self.cfg.workspace.clone();
-        self.folder_problem = None;
+        self.folder_problem = self.missing_folder();
         self.title.clear();
         self.msgs.clear();
         self.queue = Queue::default();
@@ -751,6 +789,7 @@ impl App {
         self.renaming = None;
         self.confirm_del = None;
         self.md_caches.clear();
+        self.heights.clear();
     }
 
     pub fn open_chat(&mut self, id: &str) {
@@ -767,6 +806,7 @@ impl App {
         let exists = |p: &str| std::path::Path::new(p).is_dir();
         let (folder, problem) =
             match logic::chat_folder(c.workspace.as_deref(), &self.cfg.workspace, exists) {
+                ChatFolder::Ready(ws) if ws.is_empty() => (ws, self.missing_folder()),
                 ChatFolder::Ready(ws) => (ws, None),
                 ChatFolder::Missing(ws) => {
                     let why = format!("This chat's folder no longer exists: {ws}");
@@ -791,12 +831,14 @@ impl App {
         self.confirm_del = None;
         self.recall = Recall::default(); // cursor pointed into the old chat
         self.md_caches.clear();
+        self.heights.clear();
     }
 
     fn reload_messages(&mut self) {
         if let Ok(c) = history::load_chat(&self.chat_id) {
             self.msgs = ui_msgs(&c);
             self.md_caches.clear();
+            self.heights.clear();
         }
     }
 
@@ -805,6 +847,7 @@ impl App {
         self.engine.send(Cmd::Delete {
             chat_id: id.to_string(),
         });
+        self.chat_loads.forget(id);
         self.chats.retain(|c| c.id != id);
         self.regroup();
         self.confirm_del = None;
@@ -827,6 +870,7 @@ impl App {
             self.title = title.to_string();
         }
         self.renaming = None;
+        self.edit_row(id, |c| c.title = Some(title.to_string()));
         self.refresh_chats();
     }
 
@@ -836,15 +880,34 @@ impl App {
             pinned: Some(on),
             ..Chat::default()
         });
-        if let Err(e) = saved {
-            self.note = Some(format!("Not pinned: {e}"));
+        match saved {
+            Ok(()) => self.edit_row(id, |c| c.pinned = on),
+            Err(e) => self.note = Some(format!("Not pinned: {e}")),
         }
         self.refresh_chats();
     }
 
+    /// Read the list again, off the UI thread: it opens every chat file.
     pub fn refresh_chats(&mut self) {
-        self.chats = history::list_summaries();
-        self.regroup();
+        if self.chat_loads.request() {
+            self.load_chats();
+        }
+    }
+
+    fn load_chats(&self) {
+        let (tx, ctx) = (self.bg_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Bg::Chats(history::list_summaries()));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Show a change at once, rather than the old row until the list is read.
+    fn edit_row(&mut self, id: &str, f: impl FnOnce(&mut ChatSummary)) {
+        if let Some(c) = self.chats.iter_mut().find(|c| c.id == id) {
+            f(c);
+            self.regroup();
+        }
     }
 
     pub fn regroup(&mut self) {
@@ -889,6 +952,7 @@ impl App {
         }
         self.refresh_cfg();
         self.new_chat();
+        self.begin_setup();
     }
 
     /// `/trust`: allow this folder's `.claude/settings.json` hooks to run.
@@ -921,6 +985,12 @@ impl App {
 
     pub fn needs_workspace(&self) -> bool {
         self.cfg.workspace.is_empty() || jail::unsafe_workspace(&self.cfg.workspace)
+    }
+
+    /// What to say above the message box while no folder has been chosen.
+    pub fn missing_folder(&self) -> Option<String> {
+        self.needs_workspace()
+            .then(|| "Choose a project folder to start.".to_string())
     }
 
     /// The chosen provider has no key (and isn't local): show the inline
@@ -978,7 +1048,7 @@ impl App {
             );
             return;
         }
-        if self.folder_problem.is_some() {
+        if self.folder_problem.is_some() && !self.msgs.is_empty() {
             let _ = history::save_chat(&Chat {
                 id: self.chat_id.clone(),
                 workspace: Some(dir.clone()),
@@ -993,6 +1063,7 @@ impl App {
         }
         if self.msgs.is_empty() {
             self.chat_workspace = self.cfg.workspace.clone();
+            self.folder_problem = None;
         } else {
             self.new_chat();
         }

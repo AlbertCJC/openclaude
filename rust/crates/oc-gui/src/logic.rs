@@ -8,7 +8,7 @@ use oc_core::context::{self, Entry};
 use oc_core::history::ChatSummary;
 use oc_core::provider::{Msg, ToolCall};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 /// #68: queued messages kept while a turn is busy; the oldest drops first.
 pub const QUEUE_CAP: usize = 5;
@@ -622,6 +622,42 @@ pub fn group_chats(chats: &[ChatSummary], query: &str, midnight: i64) -> Vec<Cha
     groups.into_iter().filter(|g| !g.rows.is_empty()).collect()
 }
 
+/// Loading the chat list off the UI thread: one load at a time, and what was
+/// asked for meanwhile is served by one more.
+#[derive(Default)]
+pub struct ChatLoads {
+    running: bool,
+    again: bool,
+    /// A list has arrived, so an empty one means there are no chats.
+    pub loaded: bool,
+    /// Deleted chats, whose files the engine may not have removed yet.
+    gone: HashSet<String>,
+}
+
+impl ChatLoads {
+    /// True when the caller should start a load now.
+    pub fn request(&mut self) -> bool {
+        self.again |= self.running;
+        !std::mem::replace(&mut self.running, true)
+    }
+
+    pub fn forget(&mut self, id: &str) {
+        self.gone.insert(id.to_string());
+    }
+
+    /// The list to show, and whether to start the next load. A list asked for
+    /// again while it was read may predate that change, so it isn't shown.
+    pub fn finish(&mut self, mut list: Vec<ChatSummary>) -> (Option<Vec<ChatSummary>>, bool) {
+        if std::mem::take(&mut self.again) {
+            return (None, true);
+        }
+        self.running = false;
+        self.loaded = true;
+        list.retain(|c| !self.gone.contains(&c.id));
+        (Some(list), false)
+    }
+}
+
 // ------------------------------------------------------------- chat display
 
 /// What a tool call did, in a few words; `done` is false while it hasn't.
@@ -734,6 +770,36 @@ mod tests {
         // busy or empty: never.
         assert!(!should_drain(true, true, 3, true));
         assert!(!should_drain(false, true, 0, true));
+    }
+
+    // ---- chat list ----
+    fn summary(id: &str) -> ChatSummary {
+        serde_json::from_value(json!({ "id": id })).unwrap()
+    }
+
+    #[test]
+    fn refresh_runs_once_more() {
+        let mut l = ChatLoads::default();
+        assert!(l.request(), "the first starts a load");
+        for _ in 0..3 {
+            assert!(!l.request(), "one at a time");
+        }
+        // The first list may predate what was asked for since: dropped.
+        assert_eq!(l.finish(vec![summary("old")]), (None, true));
+        let (list, again) = l.finish(vec![summary("new")]);
+        assert_eq!(list, Some(vec![summary("new")]));
+        assert!(!again, "exactly one further load");
+        assert!(l.request());
+    }
+
+    #[test]
+    fn a_deleted_chat_does_not_come_back() {
+        let mut l = ChatLoads::default();
+        l.request();
+        l.forget("a");
+        // The engine may not have removed the file yet.
+        let (list, _) = l.finish(vec![summary("a"), summary("b")]);
+        assert_eq!(list, Some(vec![summary("b")]));
     }
 
     // ---- recall (#50) ----
