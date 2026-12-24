@@ -15,6 +15,7 @@ mod engine;
 mod engine_tests;
 mod forms;
 mod logic;
+mod onboarding;
 mod panels;
 mod settings;
 mod shell;

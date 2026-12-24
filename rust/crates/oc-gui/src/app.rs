@@ -46,6 +46,7 @@ pub enum Bg {
     Plugins(Result<crate::settings::PluginData, String>),
     Memory(Result<Vec<oc_core::memory::Memory>, String>),
     Chats(Vec<ChatSummary>),
+    Setup(crate::onboarding::SetupMsg),
 }
 
 pub struct App {
@@ -103,6 +104,8 @@ pub struct App {
     pub md_caches: HashMap<String, CommonMarkCache>,
     /// Heights of the messages that needn't be laid out every frame.
     pub heights: Heights,
+    /// The guided first start, while it is on screen.
+    pub setup: Option<crate::onboarding::Setup>,
     /// Wakes the window when a background thread has a result.
     pub ctx: egui::Context,
     /// P4b: which panel owns the main area.
@@ -174,6 +177,7 @@ impl App {
             confirm_del: None,
             md_caches: HashMap::new(),
             heights: Default::default(),
+            setup: None,
             ctx: cc.egui_ctx.clone(),
             last_programmatic: None,
             turn_seq: 0,
@@ -186,6 +190,9 @@ impl App {
         };
         app.reset_models();
         app.refresh_chats();
+        if app.cfg_error.is_none() {
+            app.begin_setup();
+        }
         app.engine.send(Cmd::WatchUpdates);
         app
     }
@@ -270,6 +277,7 @@ impl App {
                         self.load_chats();
                     }
                 }
+                Bg::Setup(msg) => self.on_setup(msg),
                 Bg::Plugins(r) => {
                     self.st.plugin_busy = None;
                     match r {
@@ -743,7 +751,7 @@ impl App {
         self.chat_id = new_id();
         self.window_caps.clear();
         self.chat_workspace = self.cfg.workspace.clone();
-        self.folder_problem = None;
+        self.folder_problem = self.missing_folder();
         self.title.clear();
         self.msgs.clear();
         self.queue = Queue::default();
@@ -773,6 +781,7 @@ impl App {
         let exists = |p: &str| std::path::Path::new(p).is_dir();
         let (folder, problem) =
             match logic::chat_folder(c.workspace.as_deref(), &self.cfg.workspace, exists) {
+                ChatFolder::Ready(ws) if ws.is_empty() => (ws, self.missing_folder()),
                 ChatFolder::Ready(ws) => (ws, None),
                 ChatFolder::Missing(ws) => {
                     let why = format!("This chat's folder no longer exists: {ws}");
@@ -918,6 +927,7 @@ impl App {
         }
         self.refresh_cfg();
         self.new_chat();
+        self.begin_setup();
     }
 
     /// `/trust`: allow this folder's `.claude/settings.json` hooks to run.
@@ -950,6 +960,12 @@ impl App {
 
     pub fn needs_workspace(&self) -> bool {
         self.cfg.workspace.is_empty() || jail::unsafe_workspace(&self.cfg.workspace)
+    }
+
+    /// What to say above the message box while no folder has been chosen.
+    pub fn missing_folder(&self) -> Option<String> {
+        self.needs_workspace()
+            .then(|| "Choose a project folder to start.".to_string())
     }
 
     /// The chosen provider has no key (and isn't local): show the inline
@@ -1007,7 +1023,7 @@ impl App {
             );
             return;
         }
-        if self.folder_problem.is_some() {
+        if self.folder_problem.is_some() && !self.msgs.is_empty() {
             let _ = history::save_chat(&Chat {
                 id: self.chat_id.clone(),
                 workspace: Some(dir.clone()),
@@ -1022,6 +1038,7 @@ impl App {
         }
         if self.msgs.is_empty() {
             self.chat_workspace = self.cfg.workspace.clone();
+            self.folder_problem = None;
         } else {
             self.new_chat();
         }

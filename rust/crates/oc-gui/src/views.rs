@@ -30,8 +30,7 @@ impl App {
             self.settings_error_gate(ui);
             return;
         }
-        if self.needs_workspace() && self.view != View::Settings {
-            self.workspace_gate(ui);
+        if self.setup_screen(ui) {
             return;
         }
         self.shortcuts(ui.ctx());
@@ -112,6 +111,9 @@ impl App {
                     if self.msgs.is_empty() {
                         self.chat_workspace = self.cfg.workspace.clone();
                     }
+                    if self.cfg_error.is_none() {
+                        self.begin_setup();
+                    }
                 }
                 if ui.button("Open folder").clicked() {
                     crate::shell::open_folder(&oc_core::config::data_dir());
@@ -123,29 +125,6 @@ impl App {
                 {
                     self.start_with_new_settings();
                 }
-            });
-        });
-    }
-
-    fn workspace_gate(&mut self, ui: &mut egui::Ui) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.26);
-                ui.label(RichText::new("Welcome to OpenClaude").font(theme::serif(32.0)));
-                ui.add_space(8.0);
-                ui.weak("Choose the project folder to work in. It only touches files inside it.");
-                if !self.cfg.workspace.is_empty() {
-                    ui.weak(format!(
-                        "{} can't be used: it is missing, or too broad to work in.",
-                        self.cfg.workspace
-                    ));
-                }
-                ui.add_space(18.0);
-                if theme::primary_button(ui, "Choose folder\u{2026}").clicked() {
-                    self.pick_workspace();
-                }
-                ui.add_space(8.0);
-                ui.small(RichText::new("You can switch folders at any time.").weak());
             });
         });
     }
