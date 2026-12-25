@@ -1255,9 +1255,8 @@ impl App {
                 Mode::Auto => "Auto",
                 Mode::Plan => "Plan",
             };
-            self.cur_mut().note = Some(format!(
-                "Mode set to {label} \u{2014} applies to the next turn."
-            ));
+            let note = format!("Mode set to {label} \u{2014} applies to the next turn.");
+            self.cur_mut().note = Some(note);
         }
         true
     }

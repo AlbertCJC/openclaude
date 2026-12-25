@@ -1069,7 +1069,8 @@ fn busy_mode_switch_applies_to_next_turn() {
     // Finish Turn 1 (still running under its snapshotted Ask mode).
     reply.unwrap().send(Decision::Run).unwrap();
     rig.turn_done();
-    assert_eq!(std::fs::read_to_string(rig.ws.path().join("f1.txt")).unwrap(), "a");
+    let f1 = std::fs::read_to_string(rig.ws.path().join("f1.txt")).unwrap();
+    assert_eq!(f1, "a");
 
     // Turn 2 picks up Auto and writes without asking.
     rig.engine.send(Cmd::Send {
@@ -1083,5 +1084,6 @@ fn busy_mode_switch_applies_to_next_turn() {
         mode: Mode::Auto,
     });
     rig.turn_done();
-    assert_eq!(std::fs::read_to_string(rig.ws.path().join("f2.txt")).unwrap(), "b");
+    let f2 = std::fs::read_to_string(rig.ws.path().join("f2.txt")).unwrap();
+    assert_eq!(f2, "b");
 }
