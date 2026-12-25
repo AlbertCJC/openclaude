@@ -1,6 +1,6 @@
 {
   "name": "@albertcjc/openclaude",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "bin": {
     "openclaude": "bin/openclaude.js"
   },
