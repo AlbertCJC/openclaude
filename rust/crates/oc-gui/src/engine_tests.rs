@@ -1028,3 +1028,60 @@ fn waiting_chat_keeps_its_mode() {
     rig.event("c5", "Approval", |e| matches!(e, Ev::Approval { .. }));
     assert!(!rig.ws.path().join("f.txt").exists());
 }
+
+/// Switching mode while a turn is busy saves immediately without changing the
+/// in-flight turn's mode, and takes effect on the next turn.
+#[test]
+fn busy_mode_switch_applies_to_next_turn() {
+    let server = serve(|n, _| match n {
+        1 => call("w1", "write_file", json!({"path":"f1.txt","content":"a"})),
+        2 => text("turn 1 done"),
+        3 => call("w2", "write_file", json!({"path":"f2.txt","content":"b"})),
+        _ => text("turn 2 done"),
+    });
+    let rig = Rig::new(&server);
+    config::update(|c| c.mode = Mode::Ask).unwrap();
+
+    // Turn 1 starts in Ask and pauses for approval.
+    rig.engine.send(Cmd::Send {
+        turn: 1,
+        chat_id: "c1".into(),
+        prompt: "first".into(),
+        skill: None,
+        files: vec![],
+        workspace: rig.ws.path().to_string_lossy().into_owned(),
+        retry: false,
+        mode: Mode::Ask,
+    });
+    let mut reply = None;
+    rig.events_until("Approval", |m| match m.ev {
+        Ev::Approval { reply: r, .. } => {
+            reply = Some(r);
+            true
+        }
+        _ => false,
+    });
+
+    // Mode switch while busy persists to config immediately.
+    config::update(|c| c.mode = Mode::Auto).unwrap();
+    assert_eq!(config::load().unwrap().mode, Mode::Auto);
+
+    // Finish Turn 1 (still running under its snapshotted Ask mode).
+    reply.unwrap().send(Decision::Run).unwrap();
+    rig.turn_done();
+    assert_eq!(std::fs::read_to_string(rig.ws.path().join("f1.txt")).unwrap(), "a");
+
+    // Turn 2 picks up Auto and writes without asking.
+    rig.engine.send(Cmd::Send {
+        turn: 2,
+        chat_id: "c1".into(),
+        prompt: "second".into(),
+        skill: None,
+        files: vec![],
+        workspace: rig.ws.path().to_string_lossy().into_owned(),
+        retry: false,
+        mode: Mode::Auto,
+    });
+    rig.turn_done();
+    assert_eq!(std::fs::read_to_string(rig.ws.path().join("f2.txt")).unwrap(), "b");
+}

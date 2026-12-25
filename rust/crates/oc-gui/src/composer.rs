@@ -204,7 +204,7 @@ impl App {
             }
         });
         if let Some(mode) = pick {
-            self.update_cfg(|c| c.mode = mode);
+            self.set_mode(mode);
         }
     }
 

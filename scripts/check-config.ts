@@ -112,6 +112,31 @@ async function main() {
   assert.match((await (await GET(new Request('http://127.0.0.1/api/config'))).json()).error, /can't be read/);
   assert.strictEqual(fs.readFileSync(file, 'utf8'), '{"keys":');
 
+  // T10: optimistic config queue with serialized resolution and rollback on failure.
+  const { createConfigQueue, applyConfirmed, enqueueOptimistic, resolveOptimistic, rejectOptimistic } = await import('../lib/config-queue');
+  type SimpleCfg = { mode: 'ask' | 'auto' | 'plan'; model: string };
+  const q = createConfigQueue<SimpleCfg>();
+  assert.deepStrictEqual(applyConfirmed(q, { mode: 'ask', model: 'm1' }), { mode: 'ask', model: 'm1' });
+
+  // Rapid mode switches: ask -> auto -> plan; resolving first must not clobber second.
+  const p1 = enqueueOptimistic(q, { mode: 'auto' });
+  assert.strictEqual(p1.next?.mode, 'auto');
+  const p2 = enqueueOptimistic(q, { mode: 'plan' });
+  assert.strictEqual(p2.next?.mode, 'plan');
+  assert.strictEqual(resolveOptimistic(q, p1.id, { mode: 'auto', model: 'm1' }).mode, 'plan');
+  // Second fails: rolls back to latest confirmed ('auto').
+  assert.strictEqual(rejectOptimistic(q, p2.id)?.mode, 'auto');
+
+  // Single failed save rolls back to confirmed ('auto'); two failed saves roll back to confirmed ('auto').
+  const p3 = enqueueOptimistic(q, { mode: 'plan' });
+  assert.strictEqual(p3.next?.mode, 'plan');
+  assert.strictEqual(rejectOptimistic(q, p3.id)?.mode, 'auto');
+  const p4 = enqueueOptimistic(q, { mode: 'ask' });
+  const p5 = enqueueOptimistic(q, { mode: 'plan' });
+  assert.strictEqual(p5.next?.mode, 'plan');
+  assert.strictEqual(rejectOptimistic(q, p4.id)?.mode, 'plan');
+  assert.strictEqual(rejectOptimistic(q, p5.id)?.mode, 'auto');
+
   fs.rmSync(dir, { recursive: true, force: true });
   console.log('config ok');
 }
