@@ -724,7 +724,7 @@ impl App {
                     "auto" => Mode::Auto,
                     _ => Mode::Ask,
                 };
-                self.update_cfg(|c| c.mode = mode);
+                self.set_mode(mode);
             }
             "model" => {
                 if arg.is_empty() {
@@ -1239,6 +1239,26 @@ impl App {
             workspace: workspace.unwrap_or_default(),
             ..self.cfg.clone()
         }
+    }
+
+    /// Switch permission mode. Allowed while busy (e.g. during a pending approval):
+    /// `config::update` saves synchronously under a file lock (rolling back / leaving
+    /// `self.cfg` unchanged on failure), and any in-flight turn keeps its snapshotted
+    /// mode while the next turn picks up the new mode.
+    pub fn set_mode(&mut self, mode: Mode) -> bool {
+        if !self.update_cfg(|c| c.mode = mode) {
+            return false;
+        }
+        if self.cur().busy {
+            let label = match mode {
+                Mode::Ask => "Manual",
+                Mode::Auto => "Auto",
+                Mode::Plan => "Plan",
+            };
+            let note = format!("Mode set to {label} \u{2014} applies to the next turn.");
+            self.cur_mut().note = Some(note);
+        }
+        true
     }
 
     pub fn set_model(&mut self, id: String) {

@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { EFFORTS, type Effort } from './Providers';
 import type { Cfg } from '@/lib/config';
+import { applyConfirmed, createConfigQueue, enqueueOptimistic, rejectOptimistic, resolveOptimistic } from '@/lib/config-queue';
 import { Settings, enablePlugin, type InstalledPlugin, type SettingsTab } from './Settings';
 import { Menu, type MenuItem } from './Menu';
 import { ContextMeter } from './ContextMeter';
@@ -97,24 +98,32 @@ export default function Page() {
     window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k);
   }, []);
   const [modelGroups, setModelGroups] = useState<ModelGroup[] | null>(null); // models from providers with a key (or a running local server)
-  useEffect(() => { fetch('/api/config').then(async r => { const j = await r.json(); if (r.ok) { setCfg(j); if (j.restored) setNote(`Your settings file was damaged, so the last good copy was restored. The damaged file is kept as ${j.restored}.`); } else setNote(j.error); }); }, []);
-  /** Saves a config patch; false when cancelled or rejected (the reason is shown). */
+  const cfgQueue = useRef(createConfigQueue<Cfg>());
+  useEffect(() => { fetch('/api/config').then(async r => { const j = await r.json(); if (r.ok) { setCfg(applyConfirmed(cfgQueue.current, j)); if (j.restored) setNote(`Your settings file was damaged, so the last good copy was restored. The damaged file is kept as ${j.restored}.`); } else setNote(j.error); }); }, []);
+  /** Saves a config patch via a serialized queue; non-protected patches update UI optimistically and roll back on failure. */
   const saveChain = useRef<Promise<boolean>>(Promise.resolve(true));
   const save = (p: Partial<Cfg>): Promise<boolean> => {
+    const isProtected = Object.keys(p).some(k => PROTECTED.includes(k));
+    const opt = isProtected ? null : enqueueOptimistic(cfgQueue.current, p);
+    if (opt?.next) setCfg(opt.next);
     const run = async (): Promise<boolean> => {
       try {
-        if (Object.keys(p).some(k => PROTECTED.includes(k))) {
+        if (isProtected) {
           if (!window.desktop?.confirmConfig) throw new Error('This setting can only be changed in the OpenClaude desktop app.');
           const c = await window.desktop.confirmConfig(p);
-          if (c) setCfg(c);
+          if (c) setCfg(applyConfirmed(cfgQueue.current, c));
           return !!c;
         }
         const r = await fetch('/api/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(p) });
         const body = await r.json();
         if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
-        setCfg(body);
+        setCfg(resolveOptimistic(cfgQueue.current, opt!.id, body));
         return true;
-      } catch (e) { alert(`Settings not saved: ${(e as Error).message}`); return false; }
+      } catch (e) {
+        if (opt) setCfg(rejectOptimistic(cfgQueue.current, opt.id));
+        alert(`Settings not saved: ${(e as Error).message}`);
+        return false;
+      }
     };
     const next = saveChain.current.then(run, run);
     saveChain.current = next;
@@ -258,9 +267,20 @@ export default function Page() {
   const slashQuery = /^\/\S*$/.test(input) ? input.slice(1) : null;
   const menu = slashQuery === null ? [] : allCommands.filter(c => c.name.startsWith(slashQuery) || !!c.name.split(':')[1]?.startsWith(slashQuery));
 
+  // Mode switches are allowed while busy (e.g. during a pending approval): they persist immediately
+  // and apply to the next turn/POST request, since in-flight turns snapshot config in prepareAgent.
+  const setMode = (m: keyof typeof MODES) => {
+    const wasBusy = busy;
+    if (wasBusy) setNote(`Mode set to ${MODES[m].label} — applies to the next turn.`);
+    return save({ mode: m }).then(ok => {
+      if (!ok && wasBusy) setNote('');
+      return ok;
+    });
+  };
+
   const runCommand = (name: string, arg: string) => {
     setNote('');
-    if (name === 'plan' || name === 'auto' || name === 'ask') return save({ mode: name });
+    if (name === 'plan' || name === 'auto' || name === 'ask') return setMode(name);
     if (name === 'model') return arg ? save({ model: arg }) : setNote(`Model: ${cfg?.model}. Usage: /model <provider/model>`);
     if (name === 'effort') return arg in EFFORTS ? save({ effort: arg as Effort }) : setNote(`Usage: /effort ${Object.keys(EFFORTS).join('|')}`);
     if (name === 'clear') return newChat();
@@ -677,7 +697,7 @@ export default function Page() {
                   if (e.key === 'Escape') { setInput(''); return; }
                 }
                 if (e.ctrlKey && e.key.toLowerCase() === 'u') { e.preventDefault(); fileRef.current?.click(); return; }
-                if (e.shiftKey && e.key === 'Tab' && cfg) { e.preventDefault(); save({ mode: NEXT_MODE[cfg.mode] }); return; }
+                if (e.shiftKey && e.key === 'Tab' && cfg) { e.preventDefault(); setMode(NEXT_MODE[cfg.mode]); return; }
                 if (e.key === 'ArrowUp' || e.key === 'ArrowDown') return recall(e);
                 if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
               }} />
@@ -716,7 +736,7 @@ export default function Page() {
                   {MODES[cfg.mode].label}<ChevronUp size={13} />
                 </button>
                 {pop === 'mode' && <Menu title="Mode" items={(Object.keys(MODES) as (keyof typeof MODES)[]).map((m, i) => ({
-                  label: MODES[m].label, desc: MODES[m].desc, checked: m === cfg.mode, num: i + 1, onSelect: () => { setPop(null); save({ mode: m }); },
+                  label: MODES[m].label, desc: MODES[m].desc, checked: m === cfg.mode, num: i + 1, onSelect: () => { setPop(null); setMode(m); },
                 }))} />}
               </div>
               <span className="status" aria-label={busy ? 'Working' : 'Idle'}>{busy ? <LoaderCircle size={16} className="spin" /> : <Circle size={14} />}</span>

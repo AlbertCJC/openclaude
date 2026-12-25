@@ -1,6 +1,6 @@
 # Approval Follow-up Implementation Plan
 
-Status: v0.4.1 (released with T8 data-dir unification/migration). Implemented T1-T6, T8, T9, T11, T12, T13; T10 serialized + awaited (not optimistic). Remaining work tracked in #117 (T7), #119 (T10), #120 (T15), #121 (T16), #122 (L9/L17), #123 (L10), #124 (L14). Gates run: `npm test`, `npm run typecheck`, `npm run lint` (warnings only), `npm run build`, `cargo +stable-x86_64-pc-windows-gnu test --workspace`, `cargo +stable-x86_64-pc-windows-gnu clippy --workspace --all-targets -- -D warnings`, `cargo +stable-x86_64-pc-windows-gnu fmt --check`.
+Status: v0.4.1 (released with T8 data-dir unification/migration). Implemented T1-T6, T8, T9, T10, T11, T12, T13. Remaining work tracked in #117 (T7), #120 (T15), #121 (T16), #122 (L9/L17), #123 (L10), #124 (L14). Gates run: `npm test`, `npm run typecheck`, `npm run lint` (warnings only), `npm run build`, `cargo +stable-x86_64-pc-windows-gnu test --workspace`, `cargo +stable-x86_64-pc-windows-gnu clippy --workspace --all-targets -- -D warnings`, `cargo +stable-x86_64-pc-windows-gnu fmt --check`.
 
 Implemented:
 - T1: `scripts/check-models.ts` expects `32000`.
@@ -10,7 +10,7 @@ Implemented:
 - T5: `scripts/check-chat.ts` asserts resumed stream keeps message id and stale unresolved history does not block a new approval.
 - T6: `rust/.../provider.rs` synthesizes missing tool-call ids; `agent.rs` remaps ids reused across steps while preserving same-response duplicate refusal; tests added.
 - T9: web + Rust run local builtin slash commands before the busy queue.
-- T10: web `save()` is serialized and sends await the pending save (UI still updates on response, not optimistic).
+- T10: web `save()` uses an optimistic config queue (`lib/config-queue.ts`) with serialized `PUT /api/config` saves, rollback on failure, and sends awaiting the pending save; busy-state mode switches are allowed in both web and Rust (`setMode`/`set_mode`), persist immediately, show a "applies to the next turn" note when busy, and take effect on the next turn/request (in-flight turns keep their snapshotted config).
 - T11: `exit_plan_mode` answers only after `save({mode:'auto'})` succeeds.
 - T12: Rust prompt lists only ported tools; Plan mode asks for a final markdown plan instead of `exit_plan_mode`.
 - T13: web Auto description states bash and protected paths still ask.

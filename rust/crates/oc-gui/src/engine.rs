@@ -686,6 +686,7 @@ async fn run_send(
         emit(ev, repaint, Ev::TurnDone { stats: None });
     };
 
+    // Mode is snapshotted once per turn; mode switches while busy apply to the next turn.
     let cfg0 = match config::load() {
         Ok(c) => Config {
             workspace,
@@ -1030,6 +1031,7 @@ fn stricter(a: Mode, b: Mode) -> Mode {
 }
 
 async fn run_compact(chat_id: String, workspace: String, ev: &Tagged, repaint: &Repaint) {
+    // Mode is snapshotted once per turn; mode switches while busy apply to the next turn.
     let cfg0 = match config::load() {
         Ok(c) => Config { workspace, ..c },
         Err(e) => {
