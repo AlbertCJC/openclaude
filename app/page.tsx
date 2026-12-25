@@ -15,6 +15,8 @@ import type { Cfg } from '@/lib/config';
 import { Settings, enablePlugin, type InstalledPlugin, type SettingsTab } from './Settings';
 import { Menu, type MenuItem } from './Menu';
 import { ContextMeter } from './ContextMeter';
+import { ActivityPanel } from './ActivityPanel';
+import { deriveTurnActivity, type ToolTiming, type TurnTiming } from '@/lib/activity';
 import type { CtxStats } from '@/lib/context';
 import type { ModelGroup } from './api/models/route';
 import { COMMANDS, parseCommand, type Command } from '@/lib/commands';
@@ -165,6 +167,21 @@ export default function Page() {
   const [queue, setQueue] = useState<{ text: string; files: FileUIPart[] }[]>([]); // #68: messages submitted while busy
   const [drag, setDrag] = useState(false);
   const taRef = useRef<HTMLTextAreaElement>(null);
+  const toolTimingsRef = useRef<Record<string, ToolTiming>>({});
+  useEffect(() => {
+    const now = Date.now();
+    for (const m of messages) {
+      for (const p of m.parts as any[]) {
+        if (typeof p?.type !== 'string' || !p.type.startsWith('tool-') || !p.toolCallId) continue;
+        const cur = toolTimingsRef.current[p.toolCallId];
+        if (!cur) {
+          toolTimingsRef.current[p.toolCallId] = { startedAt: now, ...(typeof p.state === 'string' && p.state.startsWith('output-') ? { finishedAt: now } : {}) };
+        } else if (!cur.finishedAt && typeof p.state === 'string' && p.state.startsWith('output-')) {
+          cur.finishedAt = now;
+        }
+      }
+    }
+  }, [messages]);
   const answer = (toolCallId: string, tool: string, output: string) => addToolOutput({ tool: tool as any, toolCallId, output: output as any });
 
   const artifacts = useMemo(() => {
@@ -198,11 +215,11 @@ export default function Page() {
     fetch('/api/chats', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: chatId, title: t, updated: Date.now(), messages: saved, workspace: cfg?.workspace }) })
       .then(refreshChats);
   }, [busy, status, messages, chatId, title]); // eslint-disable-line react-hooks/exhaustive-deps -- workspace captured at save time
-  const newChat = () => { stop(); setMessages([]); setQueue([]); setShownId(null); setTitle(''); setChatId(newId()); setView('chat'); hist.current = { i: -1, draft: '' }; };
+  const newChat = () => { stop(); toolTimingsRef.current = {}; setMessages([]); setQueue([]); setShownId(null); setTitle(''); setChatId(newId()); setView('chat'); hist.current = { i: -1, draft: '' }; };
   const openChat = async (id: string) => {
     const c = await fetch(`/api/chats?id=${encodeURIComponent(id)}`).then(r => (r.ok ? r.json() : null));
     if (!c) return setNote('Conversation not found.');
-    stop(); setQueue([]); setChatId(c.id); setTitle(c.title); setMessages(normalizeMessages(c.messages) as any); setShownId(null); setNote(''); setView('chat');
+    stop(); toolTimingsRef.current = {}; setQueue([]); setChatId(c.id); setTitle(c.title); setMessages(normalizeMessages(c.messages) as any); setShownId(null); setNote(''); setView('chat');
     hist.current = { i: -1, draft: '' }; // recall index points into the previous chat's message list
   };
   const [resumeOpen, setResumeOpen] = useState(false);
@@ -536,8 +553,13 @@ export default function Page() {
               <p className="muted">I can read and edit files in your workspace, run commands, search the web, and build artifacts.</p>
             </div>
           )}
-          {messages.map(m => (
+          {messages.map((m, mIdx) => {
+            const isLiveMsg = busy && mIdx === messages.length - 1 && m.role === 'assistant';
+            const timing = (m.metadata as { timing?: TurnTiming } | undefined)?.timing;
+            const activity = m.role === 'assistant' ? deriveTurnActivity(m.parts, timing, toolTimingsRef.current, isLiveMsg) : null;
+            return (
             <div key={m.id} className={m.role === 'user' ? 'user' : 'bot'}>
+              {activity && <ActivityPanel activity={activity} isLive={isLiveMsg} />}
               {m.parts.map((p: any, i) => {
                 if (p.type === 'text') return m.role === 'user'
                   ? <div key={i} className="usertext">{p.text}</div>
@@ -586,21 +608,11 @@ export default function Page() {
                     <AppWindow size={16} /> {p.input.title}<span className="muted">Open</span>
                   </button>
                 );
-                const ok = p.state === 'output-available';
-                const bad = p.state === 'output-error' || p.state === 'output-denied';
-                return (
-                  <details key={i} className={`tool ${bad ? 'bad' : ''}`}>
-                    <summary className="toolrow">
-                      <Icon size={15} /><span>{name}</span>
-                      <code className="ellipsis">{p.input ? JSON.stringify(p.input) : ''}</code>
-                      {ok ? <Check size={15} className="ok" /> : bad ? <X size={15} className="err" /> : <LoaderCircle size={15} className="spin" />}
-                    </summary>
-                    <pre>{p.errorText ?? (p.state === 'output-denied' ? 'Denied' : typeof p.output === 'string' ? p.output : JSON.stringify(p.output, null, 2))}</pre>
-                  </details>
-                );
+                return null;
               })}
             </div>
-          ))}
+            );
+          })}
           {error && <div className="tool bad">{error.message}</div>}
         </div>
 

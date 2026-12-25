@@ -74,6 +74,7 @@ export async function POST(req: Request) {
   let stoppedAt = 0; // steps taken when the step limit, not the model, ended the turn
   const outOfRounds = roundsDone(latestTodos(messages));
   const run = async (force: boolean) => {
+    const startedAt = Date.now();
     const systemWithSkill = skillText ? `${a.system}\n\n# Skill: ${skill ?? 'skill'}\n${skillText}` : a.system;
     const ctx = await fitContext({ chatId: id, messages, cfg: c, model: a.model, system: systemWithSkill, memories: a.memories, toolCount: Object.keys(a.tools).length, force });
     ctx.stats.notice = [a.notice, ctx.stats.notice].filter(Boolean).join('\n') || undefined;
@@ -99,12 +100,16 @@ export async function POST(req: Request) {
       },
     });
     // The context meter: an estimate when the reply starts, the provider's real count for the last step when it ends.
-    const meta = (s: CtxStats) => ({ context: s });
+    const meta = (s: CtxStats, timing?: { startedAt: number; finishedAt?: number }) => ({ context: s, ...(timing ? { timing } : {}) });
     return toUIMessageStream({ stream: result.stream, originalMessages: messages, onError: errText, messageMetadata: ({ part }) => {
-      if (part.type === 'start') return meta(ctx.stats);
-      if (part.type === 'finish' && lastStep?.inputTokens) {
-        const out = lastStep.outputTokens ?? 0; // the reply itself is context for the next turn
-        return meta({ ...ctx.stats, parts: { ...ctx.stats.parts, messages: ctx.stats.parts.messages + out }, used: lastStep.inputTokens + out, real: true });
+      if (part.type === 'start') return meta(ctx.stats, { startedAt });
+      if (part.type === 'finish') {
+        const timing = { startedAt, finishedAt: Date.now() };
+        if (lastStep?.inputTokens) {
+          const out = lastStep.outputTokens ?? 0; // the reply itself is context for the next turn
+          return meta({ ...ctx.stats, parts: { ...ctx.stats.parts, messages: ctx.stats.parts.messages + out }, used: lastStep.inputTokens + out, real: true }, timing);
+        }
+        return { timing };
       }
     } });
   };
