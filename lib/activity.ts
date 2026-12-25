@@ -66,7 +66,7 @@ const IGNORED_TOOLS = new Set(['todo_write', 'ask_user', 'exit_plan_mode', 'crea
 export function mapToolState(state?: string, approval?: { isAutomatic?: boolean }, isLive = true): ActivityStatus {
   if (state === 'output-available') return 'completed';
   if (state === 'output-error' || state === 'output-denied') return 'failed';
-  if (state === 'approval-requested' && !approval?.isAutomatic) return isLive ? 'pending' : 'failed';
+  if (state === 'approval-requested' && !approval?.isAutomatic) return 'pending';
   return isLive ? 'running' : 'failed';
 }
 

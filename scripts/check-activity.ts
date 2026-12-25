@@ -10,6 +10,8 @@ assert.strictEqual(formatDuration(3_660_000), '1h 1m');
 
 assert.strictEqual(mapToolState('input-streaming', undefined, true), 'running');
 assert.strictEqual(mapToolState('approval-requested', { isAutomatic: false }, true), 'pending');
+// The stream ends while an approval is open, so the chat isn't live but the tool is still waiting.
+assert.strictEqual(mapToolState('approval-requested', undefined, false), 'pending');
 assert.strictEqual(mapToolState('output-available', undefined, false), 'completed');
 assert.strictEqual(mapToolState('output-error', undefined, false), 'failed');
 assert.strictEqual(mapToolState('output-denied', undefined, false), 'failed');
