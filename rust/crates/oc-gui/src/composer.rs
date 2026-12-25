@@ -549,6 +549,7 @@ impl App {
                     .margin(egui::Margin::symmetric(4, 2))
                     .desired_rows(2)
                     .desired_width(f32::INFINITY)
+                    .return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
                     .show(ui)
             })
             .inner;
