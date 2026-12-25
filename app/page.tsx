@@ -661,7 +661,7 @@ export default function Page() {
                 if (menu.length) {
                   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setMenuIdx(n => (n + (e.key === 'ArrowDown' ? 1 : menu.length - 1)) % menu.length); return; }
                   const c = menu[menuIdx % menu.length];
-                  if (e.key === 'Tab' || (e.key === 'Enter' && input !== `/${c.name}`)) { e.preventDefault(); setInput(`/${c.name}${c.args ? ' ' : ''}`); return; }
+                  if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && input !== `/${c.name}`)) { e.preventDefault(); setInput(`/${c.name}${c.args ? ' ' : ''}`); return; }
                   if (e.key === 'Escape') { setInput(''); return; }
                 }
                 if (e.ctrlKey && e.key.toLowerCase() === 'u') { e.preventDefault(); fileRef.current?.click(); return; }
