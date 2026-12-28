@@ -23,6 +23,7 @@ use crate::context::{
 use crate::diff::{shown_path, MAX_DIFF_BYTES};
 use crate::hooks::{self, HookEvent, HookResult};
 use crate::jail::{self, jail, unsafe_workspace, with_workspace};
+use crate::judge;
 use crate::mcp::{self, McpServer, McpStatus};
 use crate::memory::{self, Embed};
 use crate::plugins;
@@ -1101,13 +1102,30 @@ async fn run_call_inner(
     if ctx.headless && decision == Decision::Ask {
         decision = Decision::Denied("Scheduled run: no one to approve".to_string());
     }
+    if decision == Decision::Review {
+        decision = match prepared.client.get() {
+            Some(client) => {
+                let mut said: Vec<String> = prepared
+                    .prior
+                    .iter()
+                    .filter_map(|m| match m {
+                        Msg::User { content } => Some(content.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                said.push(ctx.user_prompt.clone());
+                judge::judge(client, &said, &prepared.workspace, &call.name, &input).await
+            }
+            None => Decision::Ask,
+        };
+    }
     let target = write_target(&call.name, &input);
     match decision {
         // Denied calls never execute — and never reach PostToolUse, like the
         // AI SDK's rejected toolApproval.
         Decision::Denied(reason) => return (reason, Denied),
         Decision::Run => {}
-        Decision::Ask => {
+        Decision::Ask | Decision::Review => {
             if used.contains(&call.id) {
                 return ("This tool approval was already used.".to_string(), Denied);
             }
@@ -1116,7 +1134,9 @@ async fn run_call_inner(
                 Decision::Run => {}
                 Decision::Denied(reason) => return (reason, Denied),
                 // A callback answers yes or no; anything else is not an approval.
-                Decision::Ask => return ("Approval was not answered.".to_string(), Denied),
+                Decision::Ask | Decision::Review => {
+                    return ("Approval was not answered.".to_string(), Denied)
+                }
             }
             used.insert(call.id.clone());
             // The answer was about the file as it was when asked.
@@ -1811,6 +1831,53 @@ mod tests {
         assert_eq!(tool_msg["content"], "Approval was not answered.");
         // The approval id was not consumed: a later call may still ask.
         assert_eq!(*script.asked.lock().unwrap(), vec!["call_u".to_string()]);
+    }
+
+    /// Auto: the safety check's answer decides a command, and the user is asked
+    /// only when it gives none (check-judge).
+    #[tokio::test]
+    async fn auto_lets_the_safety_check_decide() {
+        for (answer, runs, asks) in [
+            ("ALLOW", true, 0),
+            ("BLOCK: not part of the task", false, 0),
+            ("not sure", false, 1),
+        ] {
+            let ws = workspace();
+            let mock = spawn_mock(Arc::new(move |r: &crate::test_support::Record| {
+                let body: Value = serde_json::from_str(&r.body).unwrap();
+                let msgs = body["messages"].as_array().unwrap();
+                let reply = if msgs[0]["content"] == judge::JUDGE_SYSTEM {
+                    let shown = msgs[1]["content"].as_str().unwrap();
+                    assert!(shown.contains("make the file") && shown.contains("echo ok> ran.txt"));
+                    text_turn(answer)
+                } else if msgs.iter().any(|m| m["role"] == "tool") {
+                    text_turn("done")
+                } else {
+                    tool_turn(&[("call_j", "bash", json!({ "command": "echo ok> ran.txt" }))])
+                };
+                (200, "text/event-stream".into(), reply)
+            }));
+            let cfg = Config {
+                mode: crate::config::Mode::Auto,
+                ..config(&ws)
+            };
+            let prepared = prepare(&cfg, "make the file", PrepareOpts::default())
+                .await
+                .expect("prepare");
+            let script = Script::new(vec![Decision::Denied("no".into())]);
+            run_turn(
+                &ChatClient::new(mock.base_url.clone(), vec![], true, "x"),
+                &prepared,
+                "make the file",
+                Effort::Medium,
+                &script.cb(),
+                &mut |_| {},
+            )
+            .await
+            .expect("turn");
+            assert_eq!(ws.path().join("ran.txt").exists(), runs, "{answer}");
+            assert_eq!(script.asked.lock().unwrap().len(), asks, "{answer}");
+        }
     }
 
     /// Headless (scheduled) runs: anything that would ask is denied instead,

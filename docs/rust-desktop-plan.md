@@ -123,6 +123,7 @@ Next/npx path or is structurally impossible in-process), **cut** (not implemente
 | check-config: patch validation, PROTECTED classification, `mask` (the GUI edits MCP values as hidden rows, so it has no `unmask`; web keeps its assertion), workspace guard, `catalog`/unknown-field strip | ported-in-Rust-P4b (`oc-gui::forms`; P6 extended `protected_classification` to all 7 fields) |
 | check-config: HTTP status codes (400/403), `x-oc-admin` timing-safe match, masked `GET /api/config` response | web-only — Next route handlers; the Rust GUI gates the same `PROTECTED` list in-process (`forms::protected_changed` + native confirm) and writes `config.json` directly |
 | selfcheck: approval-policy rows (#9/#28/#29/#75) | ported-in-Rust-P0 (`oc-core::policy`) |
+| check-judge: Auto's safety check and Bypass mode | ported (`judge::tests`, `policy::tests::bypass_runs_all_but_rules_and_data_dir`, `agent::tests::auto_lets_the_safety_check_decide`); the `--allow-bypass` gate is web-only, the desktop shows a native confirm |
 | check-chat: #20 approval pause/resume, replay-once refusal | ported-in-Rust-P1 (`oc-core::agent`) |
 | check-chat: unanswered-answer refusal ("not an approval") | ported-in-Rust-P6 (`agent::tests::unanswered_approval_is_not_an_approval`) |
 | check-chat: HMAC-signed approval parts — forged signature / edited-input refusal | web-only (structural divergence) — Rust approvals are in-process callbacks; there is no signed payload to forge and the executed input is the pending call's own (documented in the `agent.rs` header) |

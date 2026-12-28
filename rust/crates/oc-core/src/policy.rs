@@ -3,7 +3,7 @@
 //! selfcheck assertions.
 
 use crate::config::Mode;
-use crate::jail::{bash_auto_allowed, touches_protected};
+use crate::jail::{bash_auto_allowed, touches_data, touches_protected};
 use serde_json::Value;
 use std::sync::OnceLock;
 
@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 pub enum Decision {
     Run,
     Ask,
+    /// Auto: `judge::judge` decides instead of the user.
+    Review,
     Denied(String),
 }
 
@@ -169,7 +171,8 @@ pub struct PolicyCtx {
 
 const PLAN_READONLY: &str = "Plan mode is read-only";
 
-/// Approval decision after PreToolUse hooks: Run = run, Ask = ask, Denied = refused.
+/// Approval decision after PreToolUse hooks: Run = run, Ask = ask, Review = the
+/// safety check decides, Denied = refused.
 /// Order is exact — see lib/agent.ts; the README "Approval policy" table is the spec.
 pub fn approval_policy(name: &str, input: &Value, c: &PolicyCtx) -> Decision {
     // #75: deny rules beat everything — plan mode, protected folders, skill
@@ -177,7 +180,21 @@ pub fn approval_policy(name: &str, input: &Value, c: &PolicyCtx) -> Decision {
     if let Some(rule) = c.deny_rules.iter().find(|r| rule_matches(name, input, r)) {
         return Decision::Denied(format!("Denied by permission rule: {rule}"));
     }
-    // Schedules create unattended persistence: always ask, in every mode (#28).
+    // Bypass: the user confirmed that nothing asks, except their own ask rules
+    // and commands that name the folder with the API keys.
+    if c.mode == Mode::Bypass {
+        let asks =
+            touches_data(name, input) || c.ask_rules.iter().any(|r| rule_matches(name, input, r));
+        return if asks { Decision::Ask } else { Decision::Run };
+    }
+    // In Auto a separate model call decides instead of the user. Nobody could
+    // answer when it is unsure in a headless run, so those keep the plain rules.
+    let ask = if c.mode == Mode::Auto && !c.headless {
+        Decision::Review
+    } else {
+        Decision::Ask
+    };
+    // Schedules create unattended persistence: always ask, in every other mode (#28).
     if name == "schedule_create" || name == "schedule_delete" {
         return if c.mode == Mode::Plan {
             Decision::Denied(PLAN_READONLY.to_string())
@@ -199,7 +216,7 @@ pub fn approval_policy(name: &str, input: &Value, c: &PolicyCtx) -> Decision {
     if name == "web_fetch" {
         let url = input.get("url").and_then(Value::as_str).unwrap_or("");
         return if c.headless || !host_in_prompt(url, &c.user_prompt) {
-            Decision::Ask
+            ask
         } else {
             Decision::Run
         };
@@ -222,7 +239,7 @@ pub fn approval_policy(name: &str, input: &Value, c: &PolicyCtx) -> Decision {
         return if bash_auto_allowed(cmd, &c.allow_bash) {
             Decision::Run
         } else {
-            Decision::Ask
+            ask
         };
     }
     if c.mode == Mode::Auto {
@@ -305,12 +322,16 @@ mod tests {
             );
         }
 
-        // Row 3: web_fetch of any other host asks, headless asks too.
+        // Row 3: web_fetch of any other host: ask / ask / safety check; headless asks.
         let foreign = json!({ "url": "https://attacker.com/x" });
-        for c in [plan(), ask(), base()] {
+        for (c, want) in [
+            (plan(), Decision::Ask),
+            (ask(), Decision::Ask),
+            (base(), Decision::Review),
+        ] {
             assert_eq!(
                 approval_policy("web_fetch", &foreign, &c),
-                Decision::Ask,
+                want,
                 "foreign host"
             );
         }
@@ -442,7 +463,7 @@ mod tests {
             "prefix needs a word boundary"
         );
 
-        // Row 9: bash not matching: deny / ask / ask.
+        // Row 9: bash not matching: deny / ask / safety check.
         assert_eq!(
             approval_policy("bash", &json!({ "command": "rm x" }), &writing(plan())),
             Decision::Denied(PLAN_READONLY.into())
@@ -453,7 +474,16 @@ mod tests {
         );
         assert_eq!(
             approval_policy("bash", &json!({ "command": "rm x" }), &writing(base())),
-            Decision::Ask
+            Decision::Review
+        );
+        let headless = PolicyCtx {
+            headless: true,
+            ..writing(base())
+        };
+        assert_eq!(
+            approval_policy("bash", &json!({ "command": "rm x" }), &headless),
+            Decision::Ask,
+            "a scheduled run is never left to the safety check"
         );
 
         // Row 10: job read/stop always run.
@@ -469,6 +499,43 @@ mod tests {
                 "kill_job"
             );
         }
+    }
+
+    /// Bypass: nothing asks except deny/ask rules and the data dir (check-judge).
+    #[test]
+    fn bypass_runs_all_but_rules_and_data_dir() {
+        let by = PolicyCtx {
+            mode: Mode::Bypass,
+            ..writing(base())
+        };
+        for (name, input) in [
+            ("bash", json!({ "command": "rm -rf build" })),
+            ("write_file", json!({ "path": ".git/config" })),
+            ("web_fetch", json!({ "url": "https://other.example" })),
+            ("schedule_create", json!({})),
+            ("mcp__a__b", json!({})),
+        ] {
+            assert_eq!(approval_policy(name, &input, &by), Decision::Run, "{name}");
+        }
+        let keys = format!("type {}", crate::config::data_dir().display());
+        assert_eq!(
+            approval_policy("bash", &json!({ "command": keys }), &by),
+            Decision::Ask
+        );
+        let push = json!({ "command": "git push" });
+        let ruled = PolicyCtx {
+            ask_rules: strs(&["Bash(git push*)"]),
+            ..by.clone()
+        };
+        assert_eq!(approval_policy("bash", &push, &ruled), Decision::Ask);
+        let ruled = PolicyCtx {
+            deny_rules: strs(&["Bash(git push*)"]),
+            ..by
+        };
+        assert_eq!(
+            approval_policy("bash", &push, &ruled),
+            denied("Bash(git push*)")
+        );
     }
 
     /// #75: deny beats allowBash, skill grants and auto; ask rules force a

@@ -30,6 +30,7 @@ const PORT = Number(process.env.PORT) || 0;
 const STATE = path.join(process.env.OPENCLAUDE_DATA, 'server.json'); // {pid, url} of the running background server
 const deny = res => { res.writeHead(403, { 'Content-Type': 'text/plain' }); res.end('forbidden'); };
 const args = process.argv.slice(2);
+if (args.includes('--allow-bypass')) process.env.OC_ALLOW_BYPASS = '1'; else delete process.env.OC_ALLOW_BYPASS; // see mayBypass in lib/config.ts
 const background = process.platform === 'win32' && !args.includes('--foreground');
 
 function open(url) {
@@ -51,6 +52,7 @@ if (background && !args.includes('--serve')) {
   const s = running();
   if (s) {
     console.log('OpenClaude is already running (see the tray icon).');
+    if (args.includes('--allow-bypass')) console.log('To use --allow-bypass, quit it from the tray icon first, then start it again.');
     if (!args.includes('--no-open')) open(s.url);
     process.exit(0);
   }

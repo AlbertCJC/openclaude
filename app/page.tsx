@@ -32,9 +32,10 @@ const TOOL_ICON: Record<string, typeof Wrench> = {
   bash: Terminal, bash_output: Terminal, kill_job: Terminal, notebook_edit: FileText, diagnostics: Search, skill: Wrench, web_fetch: Globe, web_search: Search, create_artifact: AppWindow, todo_write: ListTodo, task: Bot,
 };
 const MODES = {
-  auto: { label: 'Auto', desc: 'Edits run without asking; bash and protected paths still ask' },
+  auto: { label: 'Auto', desc: 'Works without asking; an AI safety check blocks risky commands' },
   ask: { label: 'Manual', desc: 'Always ask before making changes' },
   plan: { label: 'Plan', desc: 'Create a plan before making changes' },
+  bypass: { label: 'Bypass permissions', desc: 'Runs everything with no safety check' },
 } as const;
 const RECENT_KEY = 'oc_recent_models';
 const shortModel = (m: string) => m.split('/').slice(1).join('/');
@@ -46,7 +47,8 @@ const loadHistory = (): string[] => {
     return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
   } catch { return []; }
 };
-const NEXT_MODE = { ask: 'auto', auto: 'plan', plan: 'ask' } as const;
+const NEXT_MODE = { ask: 'auto', auto: 'plan', plan: 'ask', bypass: 'ask' } as const; // Shift+Tab never turns Bypass on
+const BYPASS_WARNING = 'Turn on Bypass permissions?\n\nOpenClaude will run every command, edit and web request without asking and without a safety check. A bad instruction hidden in a file or web page could delete files or send your data out.\n\nUse it only on a project you have backed up. Your deny and ask rules still apply.';
 
 type Artifact = { id: string; title: string; html: string };
 type ChatMeta = { id: string; title: string; updated: number; workspace?: string; pinned?: boolean };
@@ -270,6 +272,7 @@ export default function Page() {
   // Mode switches are allowed while busy (e.g. during a pending approval): they persist immediately
   // and apply to the next turn/POST request, since in-flight turns snapshot config in prepareAgent.
   const setMode = (m: keyof typeof MODES) => {
+    if (m === 'bypass' && cfg?.mode !== 'bypass' && !confirm(BYPASS_WARNING)) return Promise.resolve(false);
     const wasBusy = busy;
     if (wasBusy) setNote(`Mode set to ${MODES[m].label} — applies to the next turn.`);
     return save({ mode: m }).then(ok => {
@@ -280,7 +283,7 @@ export default function Page() {
 
   const runCommand = (name: string, arg: string) => {
     setNote('');
-    if (name === 'plan' || name === 'auto' || name === 'ask') return setMode(name);
+    if (name === 'plan' || name === 'auto' || name === 'ask' || name === 'bypass') return setMode(name);
     if (name === 'model') return arg ? save({ model: arg }) : setNote(`Model: ${cfg?.model}. Usage: /model <provider/model>`);
     if (name === 'effort') return arg in EFFORTS ? save({ effort: arg as Effort }) : setNote(`Usage: /effort ${Object.keys(EFFORTS).join('|')}`);
     if (name === 'clear') return newChat();

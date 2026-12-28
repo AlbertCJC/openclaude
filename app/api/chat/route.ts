@@ -58,11 +58,13 @@ export async function POST(req: Request) {
   const c = await loadConfig();
   const last = messages.at(-1);
   const prompt = last?.role === 'user' ? last.parts.map(p => (p.type === 'text' ? p.text : '')).join('') : '';
+  // For Auto's safety check: an approval resumes the turn without a new user message, so it can't rely on `prompt`.
+  const said = messages.filter(m => m.role === 'user').slice(-5).map(m => m.parts.map(p => (p.type === 'text' ? p.text : '')).join(''));
   let a;
   const meta = last?.role === 'user' ? (last.metadata as { skill?: string; skillText?: string } | undefined) : undefined;
   const skill = meta?.skill; // grants that skill's allowed-tools this turn
   const skillText = meta?.skillText; // skill body, delivered to the model via the system prompt (kept out of the visible chat)
-  try { a = await prepareAgent(c, prompt, { skill, chatId: id }); } catch (e) { return new Response((e as Error).message, { status: 400 }); }
+  try { a = await prepareAgent(c, prompt, { skill, chatId: id, said }); } catch (e) { return new Response((e as Error).message, { status: 400 }); }
   if (a.blocked) return new Response(`Blocked by UserPromptSubmit hook: ${a.blocked}`, { status: 400 });
 
   let stoppedAt = 0; // steps taken when the step limit, not the model, ended the turn

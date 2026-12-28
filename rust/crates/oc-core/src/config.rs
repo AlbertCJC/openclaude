@@ -61,6 +61,7 @@ pub enum Mode {
     Ask,
     Auto,
     Plan,
+    Bypass,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]

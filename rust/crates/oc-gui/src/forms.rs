@@ -183,7 +183,8 @@ fn as_mode(key: &str, v: &Value) -> Result<Mode, String> {
         Some("ask") => Ok(Mode::Ask),
         Some("auto") => Ok(Mode::Auto),
         Some("plan") => Ok(Mode::Plan),
-        _ => Err(bad(key, "must be one of ask, auto, plan")),
+        Some("bypass") => Ok(Mode::Bypass),
+        _ => Err(bad(key, "must be one of ask, auto, plan, bypass")),
     }
 }
 

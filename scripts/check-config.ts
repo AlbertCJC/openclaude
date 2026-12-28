@@ -32,6 +32,21 @@ async function main() {
   assert.strictEqual((await put({ mcpServers: { x: { command: 1 } } })).status, 400);
   assert.strictEqual((await put([1])).status, 400);
   assert.strictEqual((await put({ mode: 'auto' })).status, 200);
+  // Bypass needs the desktop confirm or --allow-bypass; a plain API call can't turn it on, but can save it unchanged or leave it.
+  assert.strictEqual((await put({ mode: 'bypass' })).status, 403);
+  assert.strictEqual(stored().mode, 'auto');
+  assert.strictEqual((await put({ mode: 'bypass' }, process.env.OC_ADMIN)).status, 200);
+  assert.strictEqual((await put({ mode: 'bypass' })).status, 200);
+  assert.strictEqual((await put({ mode: 'auto' })).status, 200);
+  process.env.OC_ALLOW_BYPASS = '1';
+  assert.strictEqual((await put({ mode: 'bypass' })).status, 200);
+  delete process.env.OC_ALLOW_BYPASS;
+  // Turned on in the desktop app, read by a browser server started without the flag: it runs as Auto there.
+  const token = process.env.OC_ADMIN; delete process.env.OC_ADMIN;
+  assert.strictEqual((await (await GET()).json()).mode, 'auto');
+  process.env.OC_ADMIN = token;
+  assert.strictEqual((await (await GET()).json()).mode, 'bypass');
+  assert.strictEqual((await put({ mode: 'auto' })).status, 200);
 
   // #30: protected fields need the admin header sent after the confirm dialog.
   for (const patch of [{ allowBash: ['git status'] }, { hooks: { PreToolUse: [] } }, { trustedWorkspaces: ['C:/'] },

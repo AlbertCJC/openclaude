@@ -2,8 +2,9 @@ export type Command = { name: string; args?: string; desc: string; skill?: boole
 
 export const COMMANDS: Command[] = [
   { name: 'plan', desc: 'Plan mode: read-only, then propose a plan' },
-  { name: 'auto', desc: 'Auto-edit mode: edits without asking' },
+  { name: 'auto', desc: 'Auto mode: works without asking; an AI safety check blocks risky commands' },
   { name: 'ask', desc: 'Ask before every edit' },
+  { name: 'bypass', desc: 'Bypass permissions: runs everything, no safety check' },
   { name: 'model', args: '<provider/model>', desc: 'Switch model' },
   { name: 'effort', args: 'low|medium|high|xhigh|max', desc: 'Set reasoning effort' },
   { name: 'clear', desc: 'Start a new conversation' },

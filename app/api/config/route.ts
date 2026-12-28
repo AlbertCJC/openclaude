@@ -1,5 +1,5 @@
 import { unsafeWorkspace } from '@/lib/tools';
-import { loadConfig, saveConfig, takeRestoreNotice, mask, ConfigPatch, PROTECTED, isAdmin, PROVIDERS, SEARCH_PROVIDERS, type Config } from '@/lib/config';
+import { loadConfig, saveConfig, takeRestoreNotice, mask, ConfigPatch, PROTECTED, isAdmin, mayBypass, PROVIDERS, SEARCH_PROVIDERS, type Config } from '@/lib/config';
 import type { McpServer } from '@/lib/mcp';
 import { readFile } from 'fs/promises';
 import * as path from 'path';
@@ -71,6 +71,8 @@ export async function PUT(req: Request) {
   const changed = PROTECTED.filter(k => k in next && JSON.stringify(next[k]) !== JSON.stringify(old[k]));
   if (changed.length && !isAdmin(req))
     return Response.json({ error: `${changed.join(', ')} can only be changed from the desktop app, after confirming.` }, { status: 403 });
+  if (next.mode === 'bypass' && old.mode !== 'bypass' && !mayBypass(req))
+    return Response.json({ error: 'Bypass mode is off here. Quit OpenClaude and start it with --allow-bypass, or turn it on in the desktop app.' }, { status: 403 });
 
   const c: Config = { ...old, ...next };
   await saveConfig(c);

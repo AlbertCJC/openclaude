@@ -1,7 +1,7 @@
 import { generateText, isStepCount, tool, type ToolSet } from 'ai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { z } from 'zod';
-import { bashAutoAllowed, setWorkspace, unsafeWorkspace, tools as baseTools, touchesProtected, WRITE_TOOLS } from './tools';
+import { bashAutoAllowed, setWorkspace, unsafeWorkspace, tools as baseTools, touchesData, touchesProtected, WRITE_TOOLS } from './tools';
 import { resolveModel, type Config } from './config';
 import { buildSystem, DOC_CUT, PROMPT_SIZES } from './systemPrompt';
 import { getMcp } from './mcp';
@@ -10,6 +10,7 @@ import { listAgents, type AgentDef } from './agents';
 import { CC_NAMES, loadHooks, runHooks } from './hooks';
 import { pluginLayers } from './plugins';
 import { addSchedule, deleteSchedule, listSchedules } from './schedule';
+import { judge } from './judge';
 import { chatWindow, firstNotice, readOutput } from './context';
 import { loadChat } from './history';
 import { addMemory, embedderFor, KINDS, recall, searchMemory } from './memory';
@@ -65,12 +66,16 @@ type PolicyCtx = Pick<Config, 'mode' | 'allowBash' | 'denyRules' | 'askRules'> &
 // SessionStart (#76): chats already started this process, like the route's approval bookkeeping.
 const SESSION_STARTED = new Set<string>();
 
-/** Approval decision after PreToolUse hooks: undefined = run, 'user-approval' = ask, or denied. */
+/** Approval decision after PreToolUse hooks: undefined = run, 'user-approval' = ask, 'review' = the safety check decides (Auto), or denied. */
 export function approvalPolicy(name: string, input: unknown, c: PolicyCtx) {
   // #75: deny rules beat everything — plan mode, protected folders, skill grants, allowBash, auto.
   const denied = (c.denyRules ?? []).find(r => ruleMatches(name, input, r));
   if (denied) return { type: 'denied' as const, reason: `Denied by permission rule: ${denied}` };
-  // Schedules create unattended persistence: always ask, in every mode (#28).
+  // Bypass: the user confirmed that nothing asks, except their own ask rules and commands that name the folder with the API keys.
+  if (c.mode === 'bypass') return touchesData(name, input) || (c.askRules ?? []).some(r => ruleMatches(name, input, r)) ? 'user-approval' as const : undefined;
+  // In Auto a separate model call decides instead of the user. Nobody could answer when it is unsure in a headless run, so those keep the plain rules.
+  const ask = c.mode === 'auto' && !c.headless ? 'review' as const : 'user-approval' as const;
+  // Schedules create unattended persistence: always ask, in every other mode (#28).
   if (name === 'schedule_create' || name === 'schedule_delete') return c.mode === 'plan' ? { type: 'denied' as const, reason: 'Plan mode is read-only' } : 'user-approval' as const;
   // #75: ask rules force the prompt even in auto (or under allowBash/skill grants); plan mode still denies its writes.
   if ((c.askRules ?? []).some(r => ruleMatches(name, input, r)))
@@ -78,13 +83,13 @@ export function approvalPolicy(name: string, input: unknown, c: PolicyCtx) {
   // web_fetch can exfiltrate via the URL (#29): ask in headless runs, and for hosts the user didn't name.
   if (name === 'web_fetch') {
     const url = String((input as { url?: string })?.url ?? '');
-    return c.headless || !hostInPrompt(url, c.userPrompt) ? 'user-approval' as const : undefined;
+    return c.headless || !hostInPrompt(url, c.userPrompt) ? ask : undefined;
   }
   if (!c.isWrite) return undefined;
   if (c.mode === 'plan') return { type: 'denied' as const, reason: 'Plan mode is read-only' };
   if (touchesProtected(name, input)) return 'user-approval' as const;
   if (skillAllows(name, input, c.allowedTools)) return undefined; // turn-scoped; never past plan mode or protected paths
-  if (name === 'bash') return bashAutoAllowed(String((input as { command?: string })?.command ?? ''), c.allowBash) ? undefined : 'user-approval' as const;
+  if (name === 'bash') return bashAutoAllowed(String((input as { command?: string })?.command ?? ''), c.allowBash) ? undefined : ask;
   return c.mode === 'auto' ? undefined : 'user-approval' as const;
 }
 
@@ -105,7 +110,7 @@ export function taskSystem(agents: AgentDef[], agent: string | undefined, fallba
 }
 
 /** Everything a chat turn (interactive or scheduled) needs. Throws a user-facing Error on bad config. */
-export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?: boolean; skill?: string; chatId?: string } = {}) {
+export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?: boolean; skill?: string; chatId?: string; said?: string[] } = {}) {
   if (!c.workspace || unsafeWorkspace(c.workspace)) throw new Error('Open a project folder first. Your home folder or a drive root is too broad to work in.');
   setWorkspace(c.workspace);
   const { model } = makeModel(c);
@@ -203,7 +208,11 @@ export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?
   const toolApproval = async ({ toolCall }: { toolCall: { toolName: string; input: unknown } }) => {
     const pre = await runHooks(hooks, 'PreToolUse', { tool_name: toolCall.toolName, tool_input: toolCall.input }, c.workspace);
     if (pre.blocked) return { type: 'denied' as const, reason: pre.blocked };
-    return approvalPolicy(toolCall.toolName, toolCall.input, { ...c, isWrite: isWrite(toolCall.toolName), userPrompt, headless: opts.headless, allowedTools });
+    const decision = approvalPolicy(toolCall.toolName, toolCall.input, { ...c, isWrite: isWrite(toolCall.toolName), userPrompt, headless: opts.headless, allowedTools });
+    if (decision !== 'review') return decision;
+    const verdict = await judge(model, opts.said ?? [userPrompt], c.workspace, toolCall.toolName, toolCall.input);
+    if (!verdict) return 'user-approval' as const;
+    return verdict.allow ? undefined : { type: 'denied' as const, reason: `Auto mode's safety check blocked this: ${verdict.reason}. Find a safer way, or tell the user what you need; they can run it in Manual mode.` };
   };
 
   const promptHook = userPrompt ? await runHooks(hooks, 'UserPromptSubmit', { prompt: userPrompt }, c.workspace) : { blocked: null, context: '' };

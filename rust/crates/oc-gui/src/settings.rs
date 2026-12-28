@@ -852,8 +852,8 @@ impl App {
         theme::section(ui, "Default approval mode");
         ui.label(
             RichText::new(
-                "Manual asks for every write, Auto runs most tools without asking, Plan only \
-                 plans.",
+                "Manual asks for every write, Auto lets an AI safety check decide, Plan only plans, \
+                 Bypass runs everything unchecked.",
             )
             .weak(),
         );
@@ -864,17 +864,23 @@ impl App {
                 Mode::Ask => "Manual",
                 Mode::Auto => "Auto",
                 Mode::Plan => "Plan",
+                Mode::Bypass => "Bypass permissions",
             })
             .show_ui(ui, |ui| {
                 for (m, label) in [
                     (Mode::Ask, "Manual"),
                     (Mode::Auto, "Auto"),
                     (Mode::Plan, "Plan"),
+                    (Mode::Bypass, "Bypass permissions"),
                 ] {
                     changed |= ui.selectable_value(&mut mode, m, label).clicked();
                 }
             });
-        if changed {
+        let confirmed = mode != Mode::Bypass
+            || self.cfg.mode == Mode::Bypass
+            || !changed
+            || crate::shell::confirm_bypass();
+        if changed && confirmed {
             let mut patch = serde_json::Map::new();
             patch.insert(
                 "mode".into(),
@@ -883,6 +889,7 @@ impl App {
                         Mode::Ask => "ask",
                         Mode::Auto => "auto",
                         Mode::Plan => "plan",
+                        Mode::Bypass => "bypass",
                     }
                     .into(),
                 ),
