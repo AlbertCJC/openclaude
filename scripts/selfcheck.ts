@@ -4,6 +4,8 @@ import { promises as fs } from 'fs';
 import { existsSync } from 'fs';
 import os from 'os';
 import path from 'path';
+import { NextRequest } from 'next/server';
+import { middleware } from '../middleware';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { authorized } = require('../desktop/auth.js');
 
@@ -190,6 +192,19 @@ async function main() {
   assert(!authorized(rq({ cookie: 'oc_token=a' }), T, 5000));
   assert(!authorized(rq({ host: 'evil.com:5000' }), T, 5000));
   assert(!authorized(rq({ origin: 'https://evil.com' }), T, 5000));
+
+  // #143: a DNS-rebound page reaches 127.0.0.1 but still sends its own name as Host.
+  const status = (headers: Record<string, string>) => middleware(new NextRequest('http://127.0.0.1:3000/api/config', { headers }))?.status;
+  for (const host of ['attacker.com', 'attacker.com:3000', '127.0.0.1.attacker.com', 'localhost.attacker.com:3000']) {
+    assert.strictEqual(status({ host }), 403, host);
+    assert.strictEqual(status({ host, origin: `http://${host}` }), 403, `${host} with its own origin`);
+  }
+  assert.strictEqual(status({}), 403, 'missing host');
+  for (const name of ['127.0.0.1', 'localhost', '[::1]']) for (const host of [name, `${name}:3000`]) {
+    assert.strictEqual(status({ host }), undefined, host);
+    assert.strictEqual(status({ host, origin: `http://${host}` }), undefined, `${host} with its own origin`);
+    assert.strictEqual(status({ host, origin: 'http://attacker.com:3000' }), 403, `${host} from another origin`);
+  }
 
   await fs.rm(ws, { recursive: true, force: true });
   await fs.rm(dataDir, { recursive: true, force: true });
