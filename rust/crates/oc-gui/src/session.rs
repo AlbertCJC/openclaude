@@ -660,6 +660,67 @@ mod tests {
         assert!(delay.is_some_and(|d| !d.is_zero()), "{delay:?}");
     }
 
+    /// Draws a few frames; returns how many texts starting with `prefix` are
+    /// wholly in view.
+    fn rows_in_view(r: &mut Rig, prefix: &str) -> usize {
+        use eframe::egui::{pos2, Rect, Shape};
+        let ctx = r.app.ctx.clone();
+        let mut shapes = Vec::new();
+        for _ in 0..4 {
+            let input = eframe::egui::RawInput {
+                screen_rect: Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(1180.0, 780.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| r.app.render(ui));
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        shapes
+            .iter()
+            .filter(|s| match &s.shape {
+                Shape::Text(t) => {
+                    t.galley.text().starts_with(prefix)
+                        && s.clip_rect.contains_rect(t.visual_bounding_rect())
+                }
+                _ => false,
+            })
+            .count()
+    }
+
+    /// A search with one hit shrinks a list; the next one must get the room back.
+    #[test]
+    fn filtered_menus_grow_back() {
+        let mut r = rig();
+        r.app.setup = None;
+        crate::theme::install(&r.app.ctx);
+
+        r.app.cur_mut().composer = "/".into();
+        let all = rows_in_view(&mut r, "/");
+        assert!(all > 3, "{all} commands in view");
+        r.app.cur_mut().composer = "/bypass".into();
+        rows_in_view(&mut r, "/");
+        r.app.cur_mut().composer = "/".into();
+        assert_eq!(rows_in_view(&mut r, "/"), all, "commands");
+        r.app.cur_mut().composer.clear();
+
+        let model = |i: usize| crate::engine::ModelInfo {
+            id: format!("p/nemo-{i}"),
+            context_window: 32_000,
+        };
+        r.app.models = Some(vec![crate::engine::ModelGroup {
+            name: "P".into(),
+            models: (0..20).map(model).collect(),
+            error: None,
+        }]);
+        r.app.menu_key = Some(crate::shortcuts::Action::ModelMenu);
+        let all = rows_in_view(&mut r, "nemo-");
+        assert!(all > 3, "{all} models in view");
+        r.app.model_q = "mo-19".into();
+        assert_eq!(rows_in_view(&mut r, "nemo-"), 1);
+        r.app.model_q = "mo".into();
+        assert_eq!(rows_in_view(&mut r, "nemo-"), all, "models");
+    }
+
     #[test]
     fn failed_retry_shows_the_old_reply_again() {
         let mut r = rig();
