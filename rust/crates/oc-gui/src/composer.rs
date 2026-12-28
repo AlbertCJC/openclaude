@@ -252,6 +252,7 @@ impl App {
         }
         let mut pick = None;
         let mut refresh = false;
+        let mut searched = false;
         Popup::menu(&r)
             .width(360.0)
             .close_behavior(CloseOnClickOutside)
@@ -266,15 +267,22 @@ impl App {
                                 .margin(egui::Margin::symmetric(8, 5))
                                 .desired_width(f32::INFINITY),
                         );
+                        searched = search.changed();
                         if opening {
                             search.request_focus();
                         }
                     });
                 });
                 ui.add_space(4.0);
-                egui::ScrollArea::vertical()
+                // A popup offers only its last height, so without a minimum the
+                // list could never grow back after a search with few hits.
+                let mut list = egui::ScrollArea::vertical()
                     .max_height(340.0)
-                    .show(ui, |ui| pick = self.model_list(ui));
+                    .min_scrolled_height(340.0);
+                if searched {
+                    list = list.vertical_scroll_offset(0.0);
+                }
+                list.show(ui, |ui| pick = self.model_list(ui));
                 if pick.is_some() {
                     ui.close();
                 }
