@@ -1,6 +1,6 @@
-import { randomBytes } from 'crypto';
 import { createUIMessageStream, createUIMessageStreamResponse, streamText, toUIMessageStream, type LanguageModelUsage, type UIMessage, type UIMessageChunk } from 'ai';
 import { verifyToolApprovalSignature } from 'ai/internal';
+import { approvalSecret, claimApprovals } from '@/lib/approvals';
 import { loadConfig } from '@/lib/config';
 import { prepareAgent } from '@/lib/agent';
 import { runWithWorkspace } from '@/lib/tools';
@@ -10,13 +10,6 @@ import { fitContext, latestTodos, learnOverhead, OVERFLOW, roundsDone, shrinkWin
 import { runHooks, type Hooks } from '@/lib/hooks';
 
 export const maxDuration = 300;
-
-// The client replays the whole history, approvals included. Signing approval requests (bound to tool name and input)
-// means a forged or edited "approved" part in that history is rejected instead of executed.
-// ponytail: per-process secret, so approvals still pending when the app restarts must be asked again.
-const APPROVAL_SECRET = randomBytes(32);
-// A signature proves we issued the request, not that it is unused: stripping the output and resending would rerun the tool.
-const USED_APPROVALS = new Set<string>(); // ponytail: grows for the process lifetime; ids are tiny
 
 const AUTH_HINT: Record<number, string> = {
   401: 'API key rejected (401). Check the key for this model\'s provider in Settings → Providers.',
@@ -36,31 +29,32 @@ export const fireStop = (hooks: Hooks, cwd: string, chatId?: string) =>
 
 export async function POST(req: Request) {
   const { messages: raw, chatId: id }: { messages: UIMessage[]; chatId?: string } = await req.json();
-  const isApproved = (p: unknown) => {
-    const x = p as { state?: string; approval?: { approved?: boolean } };
-    return x.state === 'approval-responded' && x.approval?.approved === true;
-  };
   // The client replays history, and older messages can keep stale approval parts or duplicate assistant
   // messages from old saves. Normalize before validation and model input.
   const messages = normalizeMessages(raw) as unknown as UIMessage[];
+  // The history carries its approvals. Signed requests (bound to tool name and input) mean a forged or edited "approved"
+  // part is refused; a signature doesn't show that it is unused, so each approval is also claimed, once.
+  const secret = approvalSecret();
   type ApprovalPart = { type?: string; toolName?: string; state?: string; toolCallId?: string; input?: unknown; approval?: { id?: string; approved?: boolean; signature?: string } };
-  const parts = messages.flatMap(m => m.parts) as ApprovalPart[];
-  const resolved = new Set(parts.filter(p => p.state?.startsWith('output-')).map(p => p.toolCallId));
-  for (const p of parts) {
-    if (!isApproved(p) || !p.approval?.id || resolved.has(p.toolCallId)) continue;
-    // Validate before consuming the id: a forged or edited request must not burn a genuine pending approval.
+  const used: string[] = [];
+  for (const p of messages.flatMap(m => m.parts) as ApprovalPart[]) {
+    if (!p.approval?.approved) continue;
+    // streamText acts on `approved` in any state. Only an answered card may count, or a changed state would skip the claim.
+    if (p.state !== 'approval-responded') { delete p.approval; continue; }
+    const id = p.approval.id ?? '';
     const valid = await verifyToolApprovalSignature({
-      secret: APPROVAL_SECRET,
+      secret,
       signature: p.approval.signature ?? '',
-      approvalId: p.approval.id,
+      approvalId: id,
       toolCallId: p.toolCallId ?? '',
       toolName: p.toolName ?? (p.type ?? '').replace(/^tool-/, ''),
       input: p.input,
     });
-    if (!valid) continue; // streamText rejects the signature without the id entering USED_APPROVALS
-    if (USED_APPROVALS.has(p.approval.id)) return new Response('This tool approval was already used.', { status: 400 });
-    USED_APPROVALS.add(p.approval.id);
+    // Nothing is claimed yet: a forged or edited request must not burn a genuine pending approval.
+    if (!valid) return new Response('This tool approval has no valid signature. Send a message to be asked again.', { status: 400 });
+    used.push(id);
   }
+  if (!claimApprovals(secret, used)) return new Response('This tool approval was already used.', { status: 400 });
   const c = await loadConfig();
   const last = messages.at(-1);
   const prompt = last?.role === 'user' ? last.parts.map(p => (p.type === 'text' ? p.text : '')).join('') : '';
@@ -89,7 +83,7 @@ export async function POST(req: Request) {
       abortSignal: req.signal, // Stop in the browser must end the steps still to come
       prepareStep: trimStep(ctx.stats.window, overhead + ctx.stats.parts.system + ctx.stats.parts.summary),
       toolApproval: a.toolApproval,
-      experimental_toolApprovalSecret: APPROVAL_SECRET,
+      experimental_toolApprovalSecret: secret,
       onError: ({ error }) => { if (!OVERFLOW.test(errText(error))) console.error(error); }, // overflow is retried below
       onStepFinish: s => { lastStep = s.usage; },
       onFinish: ({ totalUsage, steps, finishReason }) => {
