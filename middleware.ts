@@ -1,6 +1,7 @@
 // Blocks cross-site and DNS-rebound calls to /api/* (matters for `next dev`; the desktop server also requires a token, see desktop/auth.js).
 import { NextResponse, type NextRequest } from 'next/server';
 
+// Compare the name, never resolve it: a rebound attacker.com resolves to 127.0.0.1, but the browser still sends its own name as Host (#143).
 const LOCAL = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
 export function middleware(req: NextRequest) {
