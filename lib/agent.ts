@@ -108,10 +108,11 @@ export function taskSystem(agents: AgentDef[], agent: string | undefined, fallba
 export async function prepareAgent(c: Config, userPrompt = '', opts: { headless?: boolean; skill?: string; chatId?: string } = {}) {
   if (!c.workspace || unsafeWorkspace(c.workspace)) throw new Error('Open a project folder first. Your home folder or a drive root is too broad to work in.');
   setWorkspace(c.workspace);
-  const { model, provider } = makeModel(c);
+  const { model } = makeModel(c);
   // ponytail: medium = provider default; some providers reject reasoning_effort on non-reasoning models.
   // OpenAI-compatible APIs top out at 'xhigh' (and many only at 'high'), so max sends xhigh too; per-provider caps if users hit rejections.
-  const providerOptions = c.effort === 'medium' ? {} : { [provider.id]: { reasoningEffort: c.effort === 'max' ? 'xhigh' : c.effort } };
+  // The key is `openaiCompatible`, not provider.id: the SDK reads it for every provider name, and warns on ids with _ or - (#120).
+  const providerOptions: Record<string, { reasoningEffort: string }> = c.effort === 'medium' ? {} : { openaiCompatible: { reasoningEffort: c.effort === 'max' ? 'xhigh' : c.effort } };
 
   let embedder: ReturnType<typeof embedderFor> | undefined;
   const embed = () => (embedder ??= embedderFor(c).catch(() => undefined));
