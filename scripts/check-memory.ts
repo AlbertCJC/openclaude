@@ -9,6 +9,8 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-mem-'));
 process.env.OPENCLAUDE_DATA = dir; // DATA is read at module load
 
 async function main() {
+  const warnings: string[] = [], emitWarning = process.emitWarning;
+  process.on('warning', w => warnings.push(w.message));
   const m = await import('../lib/memory');
   const ws = 'W';
   const port = await m.addMemory('The dev server runs on port 3000', { workspace: ws });
@@ -47,6 +49,25 @@ async function main() {
   for (let i = 0; i < 40; i++) await m.addMemory(`capybara note ${i} ${'x'.repeat(150)}`, { workspace: ws });
   const text = await m.recall('capybara', { workspace: ws, max: 2000 });
   assert(text.length > 0 && text.length <= 2000, String(text.length));
+
+  // #124: loading node:sqlite is silent, every other warning still gets through.
+  assert.strictEqual(process.emitWarning, emitWarning, 'process.emitWarning was not restored');
+  process.emitWarning('unrelated', 'ExperimentalWarning');
+  await new Promise(r => setImmediate(r));
+  assert(warnings.includes('unrelated') && !warnings.some(w => /sqlite/i.test(w)), JSON.stringify(warnings));
+
+  // The Rust engine opens the same memory.db: same schema, and embeddings stored as little-endian f32.
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  const rust = /const SCHEMA: &str = "([^"]+)"/.exec(fs.readFileSync(path.join(__dirname, '../rust/crates/oc-core/src/memory.rs'), 'utf8'));
+  assert(rust, 'SCHEMA not found in memory.rs');
+  const ours = new DatabaseSync(path.join(dir, 'memory.db')), theirs = new DatabaseSync(':memory:');
+  theirs.exec(rust[1]);
+  const schema = (d: typeof ours) => d.prepare('SELECT type, name, sql FROM sqlite_master ORDER BY name').all()
+    .map(x => [x.type, x.name, String(x.sql).replace(/\s+/g, ' ')]);
+  assert.deepStrictEqual(schema(ours), schema(theirs), 'memory schema differs from the Rust engine');
+  const { embedding } = ours.prepare('SELECT embedding FROM memories WHERE id = ?').get(both) as { embedding: Uint8Array };
+  assert.deepStrictEqual([0, 4, 8, 12].map(i => Buffer.from(embedding).readFloatLE(i)), [0, 1, 1, Math.fround(0.01)]);
+  ours.close();
 
   assert(m.forgetMemory(both) && !m.forgetMemory(both));
   console.log('memory ok');

@@ -8,6 +8,7 @@ import os from 'os';
 import path from 'path';
 import type { AddressInfo } from 'net';
 import { pathToFileURL } from 'url';
+import type { UIMessage, UIMessageChunk } from 'ai';
 import { normalizeMessages } from '../lib/messages';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-chat-'));
@@ -236,6 +237,49 @@ async function main() {
   await (await chat([user, fresh])).text();
   assert(took('r5.txt'), 'no approval works after a damaged secret');
   if (process.platform !== 'win32') assert.strictEqual(fs.statSync(path.join(store, 'secret')).mode & 0o777, 0o600);
+
+  // 10. #121: a tool that throws reads the same to the model and in the saved message, also after an approval, so the
+  //    history sent back is the one the model reasoned about. A failed request still gets the friendly text.
+  {
+    const { readUIMessageStream } = await import('ai');
+    const thinkThen = (id: string, turn: string) => sse([{ choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: `thinking ${id}` }, finish_reason: null }] }]).replace('data: [DONE]\n\n', '') + turn;
+    const turns = [askTurn('err_1', 'read_file', { path: 'missing.txt' }), thinkThen('r1', askTurn('err_2', 'edit_file', { path: 'note.txt', old_string: 'absent', new_string: 'x' })),
+      thinkThen('r2', textTurn), textTurn];
+    const seen: Record<string, string>[] = []; // per request: tool call id → result text the model got
+    model.removeAllListeners('request');
+    model.on('request', async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      seen.push(Object.fromEntries(JSON.parse(body).messages.filter((m: { role: string }) => m.role === 'tool').map((m: { tool_call_id: string; content: string }) => [m.tool_call_id, m.content])));
+      const turn = turns.shift();
+      res.writeHead(turn ? 200 : 401, { 'Content-Type': turn ? 'text/event-stream' : 'application/json' });
+      res.end(turn ?? '{"error":{"message":"raw provider text"}}');
+    });
+    const warned: string[] = [];
+    globalThis.AI_SDK_LOG_WARNINGS = ({ warnings }) => { for (const w of warnings) if (w.type === 'other') warned.push(w.message); };
+    // Builds the assistant message from the stream the way the page does.
+    const reply = async (messages: UIMessage[]) => {
+      const events = (await (await chat(messages)).text()).split('\n').filter(l => l.startsWith('data: {')).map(l => JSON.parse(l.slice(6)) as UIMessageChunk);
+      const last = messages.at(-1);
+      let message: UIMessage | undefined;
+      for await (const m of readUIMessageStream({ message: last?.role === 'assistant' ? last : undefined, stream: new ReadableStream<UIMessageChunk>({ start(c) { events.forEach(e => c.enqueue(e)); c.close(); } }) })) message = m;
+      assert(message, JSON.stringify(events).slice(0, 500));
+      return message;
+    };
+    const ask = user as UIMessage;
+    const pausedReply = await reply([ask]);
+    const resumedReply = await reply([ask, { ...pausedReply, parts: pausedReply.parts.map(p => 'state' in p && p.state === 'approval-requested' ? { ...p, state: 'approval-responded', approval: { ...p.approval, approved: true } } as UIMessage['parts'][number] : p) }]);
+    await reply([ask, resumedReply, { ...ask, id: 'u2' }]);
+    assert.strictEqual(seen.length, 4, `unexpected model calls: ${JSON.stringify(seen)}`);
+    assert(/ENOENT/.test(seen[1].err_1) && /old_string found 0 times/.test(seen[2].err_2), `tools did not fail as scripted: ${JSON.stringify(seen)}`);
+    assert.deepStrictEqual(resumedReply.parts.filter(p => p.type === 'reasoning').map(p => p.text), ['thinking r1', 'thinking r2']);
+    assert.deepStrictEqual(seen[2], { err_1: seen[1].err_1, err_2: seen[2].err_2 }, 'approval resume changed a tool error the model had read');
+    assert.deepStrictEqual(seen[3], seen[2], 'the next message changed a tool error the model had read');
+    assert.deepStrictEqual(warned.filter(w => /error text sent to the UI/.test(w)), []);
+    globalThis.AI_SDK_LOG_WARNINGS = undefined;
+    const rejected = await (await chat([user])).text();
+    assert(/API key rejected \(401\)/.test(rejected) && !/raw provider text/.test(rejected), rejected.slice(0, 500));
+  }
 
   model.close();
   fs.rmSync(dir, { recursive: true, force: true });

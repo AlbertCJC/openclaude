@@ -95,7 +95,9 @@ export async function POST(req: Request) {
     });
     // The context meter: an estimate when the reply starts, the provider's real count for the last step when it ends.
     const meta = (s: CtxStats, timing?: { startedAt: number; finishedAt?: number }) => ({ context: s, ...(timing ? { timing } : {}) });
-    return toUIMessageStream({ stream: result.stream, originalMessages: messages, onError: errText, messageMetadata: ({ part }) => {
+    // #121: errText is for failed requests. A failed tool call keeps the text the model read, or the history sent back
+    // no longer matches the reasoning in it and providers that check (Anthropic preserved thinking) reject the chat.
+    return toUIMessageStream({ stream: result.stream, originalMessages: messages, onError: errText, redactToolErrors: false, messageMetadata: ({ part }) => {
       if (part.type === 'start') return meta(ctx.stats, { startedAt });
       if (part.type === 'finish') {
         const timing = { startedAt, finishedAt: Date.now() };

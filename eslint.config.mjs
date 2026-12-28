@@ -20,6 +20,7 @@ const eslintConfig = [
       "release/**",
       "dist-desktop/**",
       "data/**",
+      "rust/target/**",
       "next-env.d.ts",
     ],
   },
