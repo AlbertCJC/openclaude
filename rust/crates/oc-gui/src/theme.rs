@@ -397,6 +397,22 @@ pub fn nav_row(ui: &mut Ui, icon: Option<Icon>, text: &str, selected: bool) -> R
 
 /// A small text button with a chevron that opens a menu.
 pub fn chip(ui: &mut Ui, icon: Option<Icon>, text: &str, menu: bool) -> Response {
+    chip_in(ui, icon, text, menu, None)
+}
+
+/// A menu chip in the error colour, for a state the user should not forget.
+pub fn danger_chip(ui: &mut Ui, text: &str) -> Response {
+    let color = pal(ui).err;
+    chip_in(ui, None, text, true, Some(color))
+}
+
+fn chip_in(
+    ui: &mut Ui,
+    icon: Option<Icon>,
+    text: &str,
+    menu: bool,
+    fixed: Option<Color32>,
+) -> Response {
     let p = pal(ui);
     let font = FontId::proportional(13.0);
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, p.muted);
@@ -412,7 +428,7 @@ pub fn chip(ui: &mut Ui, icon: Option<Icon>, text: &str, menu: bool) -> Response
         ui.painter()
             .rect_filled(rect, 8, p.border.gamma_multiply(0.7));
     }
-    let color = if lit { p.text } else { p.muted };
+    let color = fixed.unwrap_or(if lit { p.text } else { p.muted });
     let mut x = rect.left() + 8.0;
     if let Some(icon) = icon {
         paint_icon(ui.painter(), pos2(x + 6.0, rect.center().y), icon, color);

@@ -67,12 +67,11 @@ export function touchesProtected(name: string, input: unknown) {
   if (['write_file', 'edit_file', 'notebook_edit'].includes(name))
     return path.relative(ws(), path.resolve(ws(), String(i.path ?? ''))).split(/[\\/]/)
       .some(seg => CODE_DIRS.includes(seg.toLowerCase().replace(/[. ]+$/, '')));
-  if (name === 'bash') {
-    const cmd = String(i.command ?? '');
-    return CODE_DIR_IN_CMD.test(cmd) || dataDirs().some(d => fold(cmd).includes(fold(d)));
-  }
-  return false;
+  return name === 'bash' && (CODE_DIR_IN_CMD.test(String(i.command ?? '')) || touchesData(name, input));
 }
+/** A command that names the app data dir (API keys, settings) asks even in Bypass. File tools can't reach it at all (jail). */
+export const touchesData = (name: string, input: unknown) =>
+  name === 'bash' && dataDirs().some(d => fold(String((input as { command?: unknown } | null)?.command ?? '')).includes(fold(d)));
 
 async function walk(dir: string, out: string[] = [], depth = 0): Promise<string[]> {
   if (depth > 6 || out.length > 2000) return out;

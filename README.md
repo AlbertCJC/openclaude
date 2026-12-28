@@ -30,7 +30,7 @@ Optional: type `/init` to have it write a `CLAUDE.md` describing the project.
 ## 4. Chat
 
 - Describe a task and press Enter. It will read files, run commands and edit code step by step.
-- **Mode** (next to the model): *Auto* runs whatever the approval table below allows, *Manual* asks before every change, *Plan* stays read-only until it proposes a plan you approve.
+- **Mode** (next to the model): *Auto* works without asking while an AI check blocks risky commands, *Manual* asks before every change, *Plan* stays read-only until it proposes a plan you approve, *Bypass permissions* runs everything unchecked (see the approval table).
 - Type `/` to see all commands, such as `/model`, `/clear`, `/resume`, `/compact`, `/schedule`, `/trust` and `/help`.
 - Send while it's working: messages queue (up to 5) and go out one at a time as replies finish. Press `↑` on the first line of the box (or `↓` on the last) to walk back through what you sent.
 - The counter next to the send button shows how full the context window is; click it for a breakdown by part. Older messages are summarized automatically at 75%, and `/compact` summarizes them on demand. The size comes from the provider's model list; when it reports none, set it in Settings → Model. If a model still says a chat is too long, only that chat gets a smaller window.
@@ -74,24 +74,28 @@ The writes are `write_file`, `edit_file`, `bash` and `notebook_edit`; everything
 
 What runs unattended depends on the tool and the permission mode. This table is the spec; `approvalPolicy` in `lib/agent.ts` implements it:
 
-| Tool / case | Plan | Ask | Auto |
-|---|---|---|---|
-| Reads and other non-writes (`read_file`, `grep`, `web_search`, `bash_output`, `memory_save`, skills) | run | run | run |
-| `web_fetch` of a host named in your prompt | run | run | run |
-| `web_fetch` of any other host, or any fetch in a headless/scheduled run | ask | ask | ask |
-| `schedule_create` / `schedule_delete` | deny | ask | ask |
-| Write covered by a loaded skill's `allowed-tools` | deny | run | run |
-| Writes outside protected folders | deny | ask | run |
-| Writes to protected folders (`.claude`, `.git`, `.husky`, `.vscode`, app data) | deny | ask | ask |
-| `bash` matching a pattern in **Allow commands** | deny | run | run |
-| `bash` not matching | deny | ask | ask |
-| `kill_job` (stops a job the agent started) | run | run | run |
+| Tool / case | Plan | Ask | Auto | Bypass |
+|---|---|---|---|---|
+| Reads and other non-writes (`read_file`, `grep`, `web_search`, `bash_output`, `memory_save`, skills) | run | run | run | run |
+| `web_fetch` of a host named in your prompt | run | run | run | run |
+| `web_fetch` of any other host | ask | ask | AI check | run |
+| Any `web_fetch` in a headless/scheduled run | ask | ask | ask | n/a |
+| `schedule_create` / `schedule_delete` | deny | ask | ask | run |
+| Write covered by a loaded skill's `allowed-tools` | deny | run | run | run |
+| Writes outside protected folders | deny | ask | run | run |
+| Writes to protected folders (`.claude`, `.git`, `.husky`, `.vscode`) | deny | ask | ask | run |
+| `bash` matching a pattern in **Allow commands** | deny | run | run | run |
+| `bash` not matching | deny | ask | AI check (ask when headless) | run |
+| `bash` naming the app data folder (API keys, settings) | deny | ask | ask | ask |
+| `kill_job` (stops a job the agent started) | run | run | run | run |
 
-- Protected writes always ask, whatever a skill's `allowed-tools` grants.
-- **Deny/ask rules** (#75): `denyRules` / `askRules` in Settings → Permissions take `Tool(pattern)` entries — a bare tool name (`Bash`) matches every call, a glob pattern matches the bash command or the file path (`Read(secrets/**)`, `Bash(rm *)`, `Bash(git add:*)`); other tools match by name only. Deny beats everything else (plan mode, allow commands, skill grants, auto); ask rules force the approval prompt even in Auto. Both are protected settings: changing them needs the desktop confirm, like Allow commands.
+- **AI check** (Auto): a separate call to the chat's own model reads the command or address, together with your latest messages, and answers allow or block. Allowed calls run. Blocked ones don't, and the agent is told why so it can find another way; you are not asked. If the check gives no clear answer, fails or takes over 45 seconds, you are asked as before. Each check is one extra model request, and it can be wrong: it lowers the risk, it is not a sandbox. Files the agent writes and MCP tools run in Auto without a check. Put commands you trust in **Allow commands** to skip it, and what must never run in deny rules.
+- **Bypass** runs everything without asking and without a check. Only your deny and ask rules and the app data folder still apply. Commands are not confined to the project folder, so use it only on a project you have backed up. The desktop app asks you to confirm it; the browser version offers it only when started with `openclaude --allow-bypass` (under `npm run dev` or `npm start`, set `OC_ALLOW_BYPASS=1`) and otherwise treats it as Auto. Scheduled prompts never run in Bypass.
+- Outside Bypass, protected writes always ask, whatever a skill's `allowed-tools` grants.
+- **Deny/ask rules** (#75): `denyRules` / `askRules` in Settings → Permissions take `Tool(pattern)` entries — a bare tool name (`Bash`) matches every call, a glob pattern matches the bash command or the file path (`Read(secrets/**)`, `Bash(rm *)`, `Bash(git add:*)`); other tools match by name only. Deny beats everything else (plan mode, allow commands, skill grants, auto); ask rules force the approval prompt even in Auto and Bypass. Both are protected settings: changing them needs the desktop confirm, like Allow commands.
 - MCP tools count as writes unless their server is marked *trust read-only hints* (Settings → MCP).
 - In a headless run anything that would ask is denied instead.
-- Known gap (#73): the "host must appear in your prompt" exfiltration guard applies to `web_fetch` only. `bash` (curl/wget) and MCP HTTP tools are not checked against your prompt — they rely on this approval table (`bash` asks outside Allow commands; MCP tools ask as writes).
+- Known gap (#73): the "host must appear in your prompt" exfiltration guard applies to `web_fetch` only. `bash` (curl/wget) and MCP HTTP tools are not checked against your prompt — they rely on this approval table (`bash` asks outside Allow commands, or goes through the AI check in Auto; MCP tools ask as writes).
 
 ## Settings
 

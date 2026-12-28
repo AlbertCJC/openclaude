@@ -718,10 +718,11 @@ impl App {
 
     fn run_builtin(&mut self, name: &str, arg: &str) {
         match name {
-            "plan" | "auto" | "ask" => {
+            "plan" | "auto" | "ask" | "bypass" => {
                 let mode = match name {
                     "plan" => Mode::Plan,
                     "auto" => Mode::Auto,
+                    "bypass" => Mode::Bypass,
                     _ => Mode::Ask,
                 };
                 self.set_mode(mode);
@@ -1246,6 +1247,10 @@ impl App {
     /// `self.cfg` unchanged on failure), and any in-flight turn keeps its snapshotted
     /// mode while the next turn picks up the new mode.
     pub fn set_mode(&mut self, mode: Mode) -> bool {
+        if mode == Mode::Bypass && self.cfg.mode != Mode::Bypass && !crate::shell::confirm_bypass()
+        {
+            return false;
+        }
         if !self.update_cfg(|c| c.mode = mode) {
             return false;
         }
@@ -1254,6 +1259,7 @@ impl App {
                 Mode::Ask => "Manual",
                 Mode::Auto => "Auto",
                 Mode::Plan => "Plan",
+                Mode::Bypass => "Bypass permissions",
             };
             let note = format!("Mode set to {label} \u{2014} applies to the next turn.");
             self.cur_mut().note = Some(note);

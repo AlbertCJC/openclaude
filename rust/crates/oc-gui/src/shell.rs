@@ -93,6 +93,23 @@ pub fn confirm(window: &eframe::Frame, question: &str) -> bool {
         == rfd::MessageDialogResult::Yes
 }
 
+/// The one way into Bypass mode: a native dialog, so nothing the agent runs can
+/// answer it through the app's settings.
+pub fn confirm_bypass() -> bool {
+    rfd::MessageDialog::new()
+        .set_title("Turn on Bypass permissions?")
+        .set_description(
+            "OpenClaude will run every command, edit and web request without asking and without \
+             a safety check. A bad instruction hidden in a file or web page could delete files or \
+             send your data out.\n\nUse it only on a project you have backed up. Your deny and ask \
+             rules still apply.",
+        )
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::OkCancel)
+        .show()
+        == rfd::MessageDialogResult::Ok
+}
+
 // ------------------------------------------------------------------ tray
 
 #[cfg(windows)]

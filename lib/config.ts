@@ -35,7 +35,7 @@ export type Config = {
   custom: Provider[];                  // Custom providers (base URL + keys)
   model: string;                       // "<provider-id>/<model-id>"
   workspace: string;
-  mode: 'ask' | 'auto' | 'plan';
+  mode: 'ask' | 'auto' | 'plan' | 'bypass';
   effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   mcpServers: Record<string, McpServer>;
   hooks: Record<string, unknown[]>;    // Claude Code settings.json hook format also accepted
@@ -68,7 +68,7 @@ const McpSchema = z.union([
 /** What PUT /api/config accepts: any subset of Config, nothing else. */
 export const ConfigPatch = z.object({
   keys: z.record(z.string(), z.array(z.string())), custom: z.array(ProviderSchema), model: z.string(), workspace: z.string(),
-  mode: z.enum(['ask', 'auto', 'plan']), effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']), mcpServers: z.record(z.string(), McpSchema),
+  mode: z.enum(['ask', 'auto', 'plan', 'bypass']), effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']), mcpServers: z.record(z.string(), McpSchema),
   hooks: z.record(z.string(), z.array(z.unknown())), trustedWorkspaces: z.array(z.string()), allowBash: z.array(z.string()),
   denyRules: z.array(z.string()), askRules: z.array(z.string()),
   search: z.enum(['auto', 'brave', 'tavily', 'duckduckgo']),
@@ -84,6 +84,12 @@ export function isAdmin(req: Request) {
   const got = Buffer.from(req.headers.get('x-oc-admin') ?? '');
   return want.length > 0 && got.length === want.length && timingSafeEqual(got, want);
 }
+
+/** Bypass mode is switched on by a person at the keyboard: the desktop confirm, or starting the server with --allow-bypass.
+ *  The page's own confirm doesn't count, since a command the agent runs could call the API without it. */
+export const mayBypass = (req: Request) => process.env.OC_ALLOW_BYPASS === '1' || isAdmin(req);
+/** The desktop app shares this config file: a Bypass turned on there must not reach a server that wasn't started for it. */
+const bypassHere = () => process.env.OC_ALLOW_BYPASS === '1' || !!((globalThis as { __ocAdmin?: string }).__ocAdmin ?? process.env.OC_ADMIN);
 
 /** Canonical data dir, identical to Rust oc-core::config::data_dir and bin/openclaude.js. */
 export function resolveDataDir(env: Record<string, string | undefined> = process.env, home = os.homedir()): string {
@@ -220,6 +226,7 @@ export async function loadConfig(): Promise<Config> {
   const raw = await readConfig();
   const rawKeys = raw.keys ?? {};
   const c: Config = { ...DEFAULTS, ...raw, keys: mapKeys(rawKeys, decrypt) };
+  if (c.mode === 'bypass' && !bypassHere()) c.mode = 'auto';
   // migrate: plaintext -> current format (enc: with OC_KEY, enc2: without); enc2 -> enc: once OC_KEY appears.
   const kc = keyCrypto();
   const stale = (k: string) => (!k.startsWith(ENC) && !k.startsWith(ENC2)) || (!!kc && k.startsWith(ENC2) && decrypt(k) !== k);

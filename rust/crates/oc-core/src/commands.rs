@@ -44,8 +44,17 @@ pub fn builtin_commands() -> Vec<Command> {
     };
     vec![
         cmd("plan", None, "Plan mode: read-only, then propose a plan"),
-        cmd("auto", None, "Auto-edit mode: edits without asking"),
+        cmd(
+            "auto",
+            None,
+            "Auto mode: works without asking; an AI safety check blocks risky commands",
+        ),
         cmd("ask", None, "Ask before every edit"),
+        cmd(
+            "bypass",
+            None,
+            "Bypass permissions: runs everything, no safety check",
+        ),
         cmd("model", Some("<provider/model>"), "Switch model"),
         cmd(
             "effort",
@@ -142,7 +151,7 @@ mod tests {
     #[test]
     fn parse_slash_commands() {
         let all = builtin_commands();
-        assert_eq!(builtin_commands().len(), 19);
+        assert_eq!(builtin_commands().len(), 20);
         assert_eq!(
             parse_command("/model open_router/x", &all),
             Some(("model".into(), "open_router/x".into()))
@@ -170,6 +179,7 @@ mod tests {
                 "plan",
                 "auto",
                 "ask",
+                "bypass",
                 "model",
                 "effort",
                 "clear",

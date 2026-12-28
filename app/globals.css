@@ -132,7 +132,7 @@ a { color:var(--accent); }
 .under { display:flex; align-items:center; gap:6px; padding:6px 4px 0; font-size:13px; }
 .chip { display:inline-flex; align-items:center; gap:6px; border:0; background:transparent; padding:3px 8px; font-size:13px; max-width:260px; }
 .chip:hover { background:var(--panel); }
-.chip.mode-plan { color:var(--ok); } .chip.mode-auto { color:var(--warn); }
+.chip.mode-plan { color:var(--ok); } .chip.mode-auto { color:var(--warn); } .chip.mode-bypass { color:var(--err); font-weight:600; }
 .status { display:inline-flex; color:var(--muted); padding:0 4px; }
 .status .spin { color:#5b8def; }
 .slashmenu { position:absolute; bottom:calc(100% - 4px); left:max(20px, calc(50% - 380px)); right:max(20px, calc(50% - 380px)); background:var(--raise); border:1px solid var(--border-strong); border-radius:12px; padding:4px; display:flex; flex-direction:column; max-height:320px; overflow:auto; z-index:3; box-shadow:0 8px 24px rgba(0,0,0,.18); }

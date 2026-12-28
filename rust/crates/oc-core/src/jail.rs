@@ -273,10 +273,19 @@ pub fn touches_protected(name: &str, input: &Value) -> bool {
         if re.is_match(cmd) {
             return true;
         }
-        let fcmd = fold(cmd);
-        return data_dirs().iter().any(|d| fcmd.contains(&fold(&lossy(d))));
+        return touches_data(name, input);
     }
     false
+}
+
+/// A command that names the app data dir (API keys, settings) asks even in
+/// Bypass. File tools can't reach it at all (`jail`).
+pub fn touches_data(name: &str, input: &Value) -> bool {
+    if name != "bash" {
+        return false;
+    }
+    let cmd = fold(input.get("command").and_then(Value::as_str).unwrap_or(""));
+    data_dirs().iter().any(|d| cmd.contains(&fold(&lossy(d))))
 }
 
 // ---- blocked addresses (Node net.BlockList parity) -----------------------

@@ -1026,7 +1026,8 @@ fn stricter(a: Mode, b: Mode) -> Mode {
     match (a, b) {
         (Mode::Plan, _) | (_, Mode::Plan) => Mode::Plan,
         (Mode::Ask, _) | (_, Mode::Ask) => Mode::Ask,
-        _ => Mode::Auto,
+        (Mode::Auto, _) | (_, Mode::Auto) => Mode::Auto,
+        (Mode::Bypass, Mode::Bypass) => Mode::Bypass,
     }
 }
 

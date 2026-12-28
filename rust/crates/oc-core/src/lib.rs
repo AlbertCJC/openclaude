@@ -12,6 +12,7 @@ pub mod diff;
 pub mod history;
 pub mod hooks;
 pub mod jail;
+pub mod judge;
 pub mod plugins;
 pub mod policy;
 pub mod prompt;

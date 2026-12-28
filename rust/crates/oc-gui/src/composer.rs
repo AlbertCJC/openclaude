@@ -186,14 +186,20 @@ impl App {
 
     fn mode_menu(&mut self, ui: &mut egui::Ui) {
         use oc_core::config::Mode;
-        const MODES: [(Mode, &str, &str); 3] = [
+        const MODES: [(Mode, &str, &str); 4] = [
             (Mode::Ask, "Manual", "Asks before every change"),
-            (Mode::Auto, "Auto", "Runs what the approval rules allow"),
+            (Mode::Auto, "Auto", "An AI check blocks risky commands"),
             (Mode::Plan, "Plan", "Reads only, changes nothing"),
+            (Mode::Bypass, "Bypass permissions", "No safety check at all"),
         ];
         let now = self.cfg.mode;
         let label = MODES.iter().find(|m| m.0 == now).map_or("", |m| m.1);
-        let r = theme::chip(ui, None, label, true).on_hover_text("Mode (Ctrl+Shift+M)");
+        let chip = if now == Mode::Bypass {
+            theme::danger_chip(ui, label)
+        } else {
+            theme::chip(ui, None, label, true)
+        };
+        let r = chip.on_hover_text("Mode (Ctrl+Shift+M)");
         self.menu_shortcut(&r, Action::ModeMenu);
         let mut pick = None;
         Popup::menu(&r).width(270.0).show(|ui| {
