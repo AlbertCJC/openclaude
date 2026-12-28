@@ -126,6 +126,7 @@ Next/npx path or is structurally impossible in-process), **cut** (not implemente
 | check-chat: #20 approval pause/resume, replay-once refusal | ported-in-Rust-P1 (`oc-core::agent`) |
 | check-chat: unanswered-answer refusal ("not an approval") | ported-in-Rust-P6 (`agent::tests::unanswered_approval_is_not_an_approval`) |
 | check-chat: HMAC-signed approval parts — forged signature / edited-input refusal | web-only (structural divergence) — Rust approvals are in-process callbacks; there is no signed payload to forge and the executed input is the pending call's own (documented in the `agent.rs` header) |
+| check-chat: signing secret and used approvals kept across a restart, record bounded by replacing the secret (#122) | web-only — `lib/approvals.ts`; a Rust approval lives and ends inside its turn, so there is nothing to sign, keep or replay after a restart |
 | check-context: split/shrink/facts/trim units, compaction, summary reuse on the next turn, force-compact, PreCompact hook flow (#19), overflow halving, `learn_overhead` | ported-in-Rust-P1/P2 (`oc-core::context`) |
 | check-context: overflow retry once, then `/compact` user copy instead of the provider's raw error (#48) | ported-in-Rust-P4a (`oc-gui::logic`; P6 added the copy asserts) |
 | check-context: `read_output` ids and sections, old tool inputs shortened last, open tasks kept through compaction, bounded rounds | ported (`oc-core::context`, `agent::tests::rounds_go_on_only_with_progress`) |
