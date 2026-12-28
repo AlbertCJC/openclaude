@@ -1,7 +1,7 @@
 // Long-term memory across chats: one SQLite file, FTS5 keyword search + optional embeddings, fused with RRF.
 import { existsSync, mkdirSync } from 'fs';
 import path from 'path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { embed, generateText, type LanguageModel } from 'ai';
 import { DATA, type Config } from './config';
 
@@ -11,10 +11,20 @@ export const KINDS = ['fact', 'decision', 'preference', 'todo'] as const;
 
 const FILE = path.join(DATA, 'memory.db');
 let db: DatabaseSync | undefined;
+// Node 22 warns that node:sqlite is experimental the first time it loads. A static import would load it before any code here
+// runs, so load it on first use and drop that one warning; emitWarning is only replaced for this synchronous call.
+function loadSqlite() {
+  const emit = process.emitWarning;
+  process.emitWarning = ((w: string | Error, ...rest: unknown[]) => {
+    if (rest[0] === 'ExperimentalWarning' && String(w).startsWith('SQLite ')) return;
+    Reflect.apply(emit, process, [w, ...rest]);
+  }) as typeof process.emitWarning;
+  try { return process.getBuiltinModule('node:sqlite'); } finally { process.emitWarning = emit; }
+}
 function open() {
   if (db) return db;
   mkdirSync(DATA, { recursive: true });
-  db = new DatabaseSync(FILE);
+  db = new (loadSqlite().DatabaseSync)(FILE);
   db.exec(`
     CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY, text TEXT NOT NULL, kind TEXT NOT NULL, workspace TEXT NOT NULL,
       chat_id TEXT, created_at INTEGER NOT NULL, superseded_by INTEGER, embedding BLOB, embed_model TEXT);
