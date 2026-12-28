@@ -11,7 +11,6 @@
     ".next/",
     "!.next/cache/",
     "!.next/diagnostics/",
-    "public/",
     "skills/",
     "THIRD_PARTY_NOTICES.md",
     "next.config.mjs"
