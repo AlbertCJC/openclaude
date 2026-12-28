@@ -70,6 +70,39 @@ async function main() {
   assert(both['a/m'] === 10000 && both['b/m'] === 20000 && both['good/beta'] === 64000, JSON.stringify(both));
 
   server.close();
+
+  // #120: effort reaches the body as reasoning_effort for any provider id, without the SDK's deprecated-key warning.
+  const { generateText } = await import('ai');
+  const { prepareAgent } = await import('../lib/agent');
+  const ids = ['nvidia_nim', 'groq', 'my_lan_box', 'my-lan-box'];
+  const cfg = { ...c, custom: ids.slice(2).map(id => prov(id)), keys: Object.fromEntries(ids.map(id => [id, ['k']])), memory: false };
+  const realFetch = globalThis.fetch;
+  let sent: Record<string, unknown> = {};
+  let reply = () => Response.json({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }] });
+  globalThis.fetch = (async (_u: RequestInfo | URL, init?: RequestInit) => { sent = JSON.parse(String(init?.body)); return reply(); }) as typeof fetch;
+  const ask = async (id: string, effort: typeof c.effort) => {
+    const { model, providerOptions } = await prepareAgent({ ...cfg, model: `${id}/m`, effort });
+    return generateText({ model, providerOptions, prompt: 'hi', maxRetries: 0 });
+  };
+  try {
+    for (const id of ids) for (const [effort, want] of [['low', 'low'], ['high', 'high'], ['max', 'xhigh'], ['medium', undefined]] as const) {
+      const { warnings } = await ask(id, effort);
+      assert.strictEqual(sent.reasoning_effort, want, `${id} ${effort}`);
+      assert.strictEqual('reasoning_effort' in sent, effort !== 'medium', `${id} ${effort}`);
+      assert.deepStrictEqual(warnings ?? [], [], `${id} ${effort}`);
+    }
+    // A model that rejects the field: the provider's own words reach the user, and medium works.
+    const ok = reply;
+    reply = () => (sent.reasoning_effort ? Response.json({ error: { message: 'reasoning_effort is not supported' } }, { status: 400 }) : ok());
+    await assert.rejects(ask('nvidia_nim', 'high'), /reasoning_effort is not supported/);
+    assert.strictEqual((await ask('nvidia_nim', 'medium')).text, 'ok');
+    // DNS failure: the message names the host, and is marked retryable (the SDK retries it by default).
+    reply = () => { throw new TypeError('fetch failed', { cause: new Error('getaddrinfo ENOTFOUND integrate.api.nvidia.com') }); };
+    await assert.rejects(ask('nvidia_nim', 'medium'), (e: Error & { isRetryable?: boolean }) =>
+      e.message === 'Cannot connect to API: getaddrinfo ENOTFOUND integrate.api.nvidia.com' && e.isRetryable === true);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
   console.log('models ok');
 }
 main().then(() => process.exit(0), e => { console.error(e); process.exit(1); });
